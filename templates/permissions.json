@@ -19,6 +19,8 @@
       "Bash(~/.claude/skills/maxxfactory-run/bin/state *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/state *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/eta *)",
+      "Bash(~/.claude/skills/maxxfactory-run/bin/eta-guard *)",
+      "Bash({HOME}/.claude/skills/maxxfactory-run/bin/eta-guard *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/eta *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/linear *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/linear *)",

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""eta-guard: no message to the owner without the ETA while a run is active. A Claude Code `Stop` hook.
+
+  eta-guard                     # the hook: reads the Stop event (JSON on stdin), exit 0 lets the turn end, exit 2 sends
+                                # the coordinator back with the lines to show (stderr)
+  eta-guard install [--project] # register it in the user settings (~/.claude/settings.json), or with --project in
+                                # <repo>/.claude/settings.local.json; idempotent
+  eta-guard uninstall [--project]
+  eta-guard status              # where it is registered
+
+Why (2026-11-29): the rule "every update shows the bars and the ETA" was prose in a skill, and a coordinator in a long
+session dropped it for whole stretches, so the owner had to ask for the date. Prose is lost at the first compaction;
+a hook is not.
+
+The hook blocks the end of a turn only when all of this holds: the session's directory is inside a project
+(`.maxxfactory/state.json`); the project has tickets in flight or queued, and its pipeline clock is running or a
+ticket is in flight; the last message has no progress bar with its ETA text (a line with `█` or `░` and one of
+`ETA`, `no credible ETA`, `no ETA`, `done`, `waiting on owner`); and the turn is not already a continuation asked
+for by a stop hook (`stop_hook_active`), so it can never loop. What it sends back is the output of `bin/eta`: the
+RUN line, one bar per milestone, the overall bar, then the REPLAN, ACCELERATE and ASK OWNER lines.
+Any error inside the hook lets the turn end: a broken guard must never hold a session.
+"""
+import json, os, re, subprocess, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+SELF = os.path.realpath(__file__)
+BAR = re.compile(r'[█░]')
+WHEN = re.compile(r'\bETA\b|no credible ETA|no ETA|\bdone\b|waiting on owner')
+
+
+def has_eta(text):
+    return any(BAR.search(line) and WHEN.search(line) for line in str(text or '').splitlines())
+
+
+def settings_path(project):
+    if project:
+        import autopilot_lib as lib
+        return os.path.join(lib.find_repo(), '.claude', 'settings.local.json')
+    return os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'settings.json')
+
+
+def registered(d):
+    return [h for g in ((d.get('hooks') or {}).get('Stop') or []) for h in (g.get('hooks') or [])
+            if 'eta-guard' in str(h.get('command', ''))]
+
+
+def cmd_install(project, remove=False):
+    p = settings_path(project)
+    try:
+        d = json.load(open(p)) if os.path.exists(p) else {}
+    except ValueError:
+        sys.exit('eta-guard: %s is not valid JSON: fix it first' % p)
+    stop = d.setdefault('hooks', {}).setdefault('Stop', [])
+    for g in stop:
+        g['hooks'] = [h for h in (g.get('hooks') or []) if 'eta-guard' not in str(h.get('command', ''))]
+    stop[:] = [g for g in stop if g.get('hooks')]
+    if not remove:
+        stop.append({'hooks': [{'type': 'command', 'command': SELF, 'timeout': 60}]})
+    if not stop:
+        d['hooks'].pop('Stop')
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(d, f, indent=2); f.write('\n')
+    os.replace(tmp, p)
+    print('eta-guard: %s %s' % ('removed from' if remove else 'registered in', p))
+
+
+def cmd_status():
+    for project in (False, True):
+        try:
+            p = settings_path(project)
+        except SystemExit:
+            continue
+        on = os.path.exists(p) and bool(registered(json.load(open(p))))
+        print('%s: %s' % (p, 'registered' if on else 'not registered'))
+
+
+def hook():
+    ev = json.load(sys.stdin)
+    if ev.get('stop_hook_active'):
+        return 0
+    import autopilot_lib as lib
+    repo = lib.find_repo(required=False, start=ev.get('cwd') or os.getcwd())
+    if not repo:
+        return 0
+    st = lib.load_state(repo)
+    inflight, queue = lib.open_tickets(st)
+    if not (inflight or queue) or not (inflight or lib.clock_alive(repo)):
+        return 0
+    if has_eta(ev.get('last_assistant_message')):
+        return 0
+    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta')], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
+                       capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
+    lines = [x for x in p.stdout.splitlines() if x.strip()]
+    if p.returncode or not lines:
+        return 0
+    sys.stderr.write('A run is active and your message to the owner shows no ETA. Add, at the end of your message, the RUN '
+                     'line and every bar below, verbatim (never a date from memory). Then say what you do about each '
+                     'ACCELERATE line, and put each ASK OWNER line to the owner as a question.\n\n' + '\n'.join(lines[:60]) + '\n')
+    return 2
+
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if a and a[0] in ('-h', '--help'):
+        print(__doc__); sys.exit(0)
+    if a and a[0] in ('install', 'uninstall'):
+        cmd_install('--project' in a, remove=a[0] == 'uninstall'); sys.exit(0)
+    if a and a[0] == 'status':
+        cmd_status(); sys.exit(0)
+    try:
+        sys.exit(hook())
+    except Exception:
+        sys.exit(0)

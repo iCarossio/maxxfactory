@@ -51,6 +51,21 @@ every date and counted as `(+N waiting on owner)`. A ticket in flight outside th
                        A partial page (hasNextPage true) is refused. A proposed milestone in state stays.
                        No blockedBy field means open Linear tickets share one stage (a note on stderr).
                        This reading writes no ETA history.
+Measured durations (2026-11-29). Once the project has merged 8 tickets, a ticket's duration is never below what
+this project measured (`lib.ticket_history`, from the pipeline log: start to merge, every round included): a queued
+ticket takes at least size x the mean measured minutes per size unit; a ticket in flight for e minutes takes at least
+the mean of what was left to the tickets that also ran longer than e (half of e again when none did). The
+coordinator's `est` can only raise it. Why: on a project of about 300 tickets the median ticket took 87 minutes and
+the mean 312; estimates sat at the median, were set again at every round, and the date moved 116 hours in 122.
+Track record. Every reading is checked against the schedule's own past (`eta-history.jsonl`, readings of the same
+model): how far the date moved over the last 6 to 48 hours, per hour of real time. Under 0.15 h per hour the date
+stands. From 0.15 to 0.8 the date shown is the schedule stretched by that rate (left / (1 - rate)), with the
+schedule's own date and the movement beside it. At 0.8 or more there is no date: `no credible ETA`, with the
+movement, and a REPLAN line naming what feeds it (tickets past round 5, tickets added, tickets held).
+ACCELERATE lines (after the REPLAN lines) name what would shorten the run now, each with its command: automation
+left off (auto_merge, auto_start, stacked starts), approved tickets not merged, tickets held outside the clock,
+tickets past round 5, and ready tickets not started, the ones with most work behind them first. `ASK OWNER:` lines
+are the decisions only the owner can take; the coordinator asks them in its next message.
 Proposed milestones (state.json `proposed_milestones`, set by `bin/milestone add` before approval) are added on a
 what-if schedule and printed with "(proposed) ... (awaiting approval)"; such a reading writes no history and no slip.
 ETA_STATE=<file> reads that state instead (a what-if schedule: `bin/milestone add --dry-run`); no history is written.
@@ -357,7 +372,36 @@ per_unit = (active / 60) / work * float(S.get('parallel', 2)) if work else 60.0
 if S.get('per_unit_min'): per_unit = float(S['per_unit_min'])
 
 
-def minutes(t):
+# Measured durations of this project's merged tickets, in minutes per size unit (see the docstring).
+HIST_DONE, HIST_OPEN = lib.ticket_history(M, now)
+EMP = sorted(h['minutes'] / max(size(h['ticket']), 0.25) for h in HIST_DONE) if len(HIST_DONE) >= 8 else []
+EMP_MEAN = sum(EMP) / len(EMP) if EMP else None
+
+
+def elapsed(t):
+    """Minutes since the ticket first started (pipeline log), else since it entered its stage."""
+    at = HIST_OPEN.get(t)
+    if at is None:
+        try:
+            at = lib.parse_time(inflight[t]['stage_at'])
+        except (KeyError, TypeError, ValueError):
+            return 0.0
+    return max(0.0, (now - at).total_seconds() / 60)
+
+
+def measured(t):
+    """The least a ticket takes by this project's own record, or None before 8 merged tickets."""
+    if not EMP:
+        return None
+    sz = max(size(t), 0.25)
+    if t not in inflight:
+        return sz * EMP_MEAN
+    e = elapsed(t) / sz
+    tail = [u - e for u in EMP if u > e]
+    return sz * (sum(tail) / len(tail) if tail else 0.5 * e)
+
+
+def planned(t):
     e = est.get(t)
     if e and t not in inflight:  # not started yet: the full estimate, no countdown
         return float(e['min'])
@@ -366,6 +410,11 @@ def minutes(t):
         return max(left, 0.15 * float(e['min']))
     frac = float(inflight[t].get('remaining', 0.5)) if t in inflight else 1.0
     return size(t) * frac * per_unit
+
+
+def minutes(t):
+    m = measured(t)
+    return max(planned(t), m) if m is not None else planned(t)
 
 
 stages, seen = [], set()
@@ -422,20 +471,49 @@ except (OSError, ValueError):
 # Slip: compare with the oldest reading taken 60-180 min ago.
 if RUN and RUN['state'] not in ('RUNNING', 'STOPPED'):
     SKIP_HISTORY = True  # nothing moves: a reading would only record the clock
-past = [h for h in hist if 60 <= (now - dt.datetime.fromisoformat(h['at'])).total_seconds() / 60 <= 180]
+past = [h for h in hist if h.get('model') == 2 and 60 <= (now - dt.datetime.fromisoformat(h['at'])).total_seconds() / 60 <= 180]  # same model only
 if past and not SKIP_HISTORY:
     ref = past[0]
     slip = (end - dt.datetime.fromisoformat(ref['end'])).total_seconds() / 60
     if slip > 30:
         replan.append(f"ETA slipped {slip:+.0f} min since {dt.datetime.fromisoformat(ref['at']).astimezone():%H:%M}: "
                       "find what added time, then look for work to start in parallel")
+# Track record: how far the schedule's date moved per hour of real time, over the last 6 to 48 hours of readings made
+# with this model. `end` (the schedule) is what the history keeps; the date shown is corrected by it below.
+MODEL = 2  # 2: measured durations. A change of model moves the date once; readings of another model are not compared.
+SCHED_END, SLIP_RATE, SLIP_MOVED, SLIP_SPAN, CONVERGING, STRETCH = end, 0.0, 0.0, 0.0, True, 1.0
+n_scope = len(done) + len(inflight) + len(queue)
+if not SKIP_HISTORY:
+    win = [h for h in hist if h.get('model') == MODEL and 6 <= (now - dt.datetime.fromisoformat(h['at'])).total_seconds() / 3600 <= 48]
+    if win and total_end > 60:
+        ref = win[0]
+        SLIP_SPAN = (now - dt.datetime.fromisoformat(ref['at'])).total_seconds() / 3600
+        SLIP_MOVED = (end - dt.datetime.fromisoformat(ref['end'])).total_seconds() / 3600
+        SLIP_RATE = max(0.0, SLIP_MOVED / SLIP_SPAN)
+        if SLIP_RATE >= 0.8:
+            CONVERGING = False
+        elif SLIP_RATE >= 0.15:
+            STRETCH = 1 / (1 - SLIP_RATE)
+        if SLIP_RATE >= 0.15:
+            late = [t for t in sched_inflight if isinstance(inflight[t], dict) and int(inflight[t].get('round') or 1) > 5]
+            held = [t for t in sched_inflight if isinstance(inflight[t], dict)
+                    and inflight[t].get('stage') not in lib.PIPELINE_DRIVEN + ('approved', 'triage', 'stuck')]
+            added = n_scope - int(ref['scope']) if ref.get('scope') is not None else None
+            causes = [x for x in (f"{len(late)} ticket(s) past round 5 ({', '.join(late[:5])})" if late else '',
+                                  f"{added} ticket(s) added since" if added and added > 0 else '',
+                                  f"{len(held)} held outside the clock ({', '.join(held[:5])})" if held else '') if x]
+            replan.append(f"the ETA moved {SLIP_MOVED:+.0f} h in the last {SLIP_SPAN:.0f} h ({SLIP_RATE:.2f} h per hour): "
+                          + ('; '.join(causes) if causes else 'tickets take longer than planned')
+                          + ('. No date is credible until that stops: cut scope, split or escalate the late tickets, or ask the owner'
+                             if not CONVERGING else ''))
 if not SKIP_HISTORY and (not hist or (now - dt.datetime.fromisoformat(hist[-1]['at'])).total_seconds() > 300):
     try:
         with open(hist_path, 'a') as f:
             f.write(json.dumps({'at': now.isoformat(), 'end': end.astimezone(dt.timezone.utc).isoformat(),
-                                'total': round(total)}) + '\n')
+                                'total': round(total), 'model': MODEL, 'scope': n_scope, 'done': len(done)}) + '\n')
     except OSError:
         pass
+end = (now + dt.timedelta(minutes=total_end * STRETCH)).astimezone()  # the date shown: the schedule, stretched by its own record
 # Serial tail: consecutive single-item stages. Each must truly depend on the one before it.
 run, worst = [], []
 for st, _ in plan:
@@ -472,9 +550,25 @@ elif sched_queue and len(inflight) < target:
                   "start an independent ticket, or the independent part of one")
 # A ticket the coordinator drives by hand (a stage outside the clock: hold, plan, ...) has no rounds to count: without
 # `est` its duration is a constant, so the ETA moves forward at every reading and never arrives.
-guess = [t for t in sched_inflight if t not in est and isinstance(inflight[t], dict)
-         and inflight[t].get('stage') not in lib.PIPELINE_DRIVEN + ('approved', 'triage', 'stuck')]
-for t in guess:
+def off_clock(t):
+    return isinstance(inflight[t], dict) and inflight[t].get('stage') not in lib.PIPELINE_DRIVEN + ('approved', 'triage', 'stuck')
+
+
+def est_age_h(t):
+    try:
+        return (now - dt.datetime.fromisoformat(est[t]['at'])).total_seconds() / 3600
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+guess = [t for t in sched_inflight if t not in est and off_clock(t)]
+# An estimate set hours ago on a ticket nothing drives says nothing about when it ends: the date is a guess too.
+stale = [t for t in sched_inflight if t in est and off_clock(t) and est_age_h(t) > 6]
+for t in stale:
+    replan.append(f"{t} ({inflight[t].get('stage', '?')}) is outside the clock and its estimate is {est_age_h(t):.0f} h old: "
+                  "put it back in the clock (bin/pipeline start or retry), say who it waits for (state.json owner_wait), or drop it")
+guess += stale
+for t in [t for t in guess if t not in stale]:
     replan.append(f"{t} ({inflight[t].get('stage', '?')}) is driven by hand and has no estimate, so the ETA is a guess "
                   f"that never counts down: bin/state set est.{t} '{{\"min\": <minutes left>, \"at\": \"{now.isoformat(timespec='seconds')}\"}}'")
 for t in sched_inflight:
@@ -482,7 +576,61 @@ for t in sched_inflight:
     if e:
         over = (now - dt.datetime.fromisoformat(e['at'])).total_seconds() / 60 - float(e['min'])
         if over > 30:
-            replan.append(f"{t} is {over:.0f} min past its estimate: find out why, then set `est` again")
+            replan.append(f"{t} is {over:.0f} min past its estimate: find out why (the date no longer rests on it: a ticket never counts for less than this project measured)")
+
+
+# What would shorten the run now (ACCELERATE), and what only the owner can decide (ASK OWNER).
+accelerate, ask_owner = [], []
+if not WHAT_IF and not WITH_MCP and (inflight or queue):
+    pcfg = S.get('pipeline') or {}
+    for key, on, what in (('auto_merge', False, 'approved tickets wait for the coordinator to merge them'),
+                          ('auto_start', False, 'unblocked tickets wait for the coordinator to start them'),
+                          ('stack', True, 'a ticket waits for the review and merge of its blocker before it starts')):
+        if not pcfg.get(key, on):
+            accelerate.append(f"pipeline.{key} is off ({what}): bin/state set pipeline.{key} true")
+    appr = [t for t in inflight if isinstance(inflight[t], dict) and inflight[t].get('stage') == 'approved']
+    if appr and not pcfg.get('auto_merge'):
+        accelerate.append(f"{len(appr)} approved, not merged ({', '.join(appr[:6])}): bin/pipeline merge <ISSUE> ... now")
+    late = sorted([t for t in sched_inflight if isinstance(inflight[t], dict) and int(inflight[t].get('round') or 1) > 5],
+                  key=lambda t: -int(inflight[t].get('round') or 1))
+    if late:
+        accelerate.append(f"{len(late)} past round 5 ({', '.join('%s r%s' % (t, inflight[t].get('round')) for t in late[:6])}): more rounds of the same "
+                          "rarely converge. Per ticket: split what is still failing into its own ticket, give it to a higher tier, "
+                          "or settle the disputed finding yourself (a decision)")
+        ask_owner.append(f"{', '.join(late[:6])} {'is' if len(late) == 1 else 'are'} past round 5: keep going, cut the acceptance criterion that does not converge, or drop the ticket?")
+    held = [t for t in sched_inflight if off_clock(t)]
+    if held:
+        accelerate.append(f"{len(held)} in flight outside the clock ({', '.join('%s %s' % (t, inflight[t].get('stage', '?')) for t in held[:6])}): "
+                          "nothing moves them. Restart each (bin/pipeline start or retry), or record who it waits for")
+    # Ready and not started: every blocker merged. The ones with the most open work behind them first.
+    open_set = set(sched_inflight) | set(sched_queue)
+    behind = {}
+    for t in open_set:
+        for b in blockers.get(t, []):
+            behind.setdefault(b, set()).add(t)
+
+    def reach(t, seen=None):
+        seen = set() if seen is None else seen
+        for x in behind.get(t, ()):
+            if x not in seen:
+                seen.add(x); reach(x, seen)
+        return seen
+    ready = [t for t in sched_queue if all(b in done or b not in open_set for b in blockers.get(t, []))]
+    ready.sort(key=lambda t: -len(reach(t)))
+    if ready:
+        accelerate.append(f"{len(ready)} ready and not started, most work behind them first: "
+                          + ', '.join('%s (%d behind)' % (t, len(reach(t))) for t in ready[:6])
+                          + ": start them in that order (bin/pipeline wt + start, or pipeline.auto_start)")
+    for t, why in list(owner.items())[:8]:
+        if t in (S.get('owner_wait') or {}) or t in (S.get('blocked') or []):
+            ask_owner.append(f"{t} waits on you: {why}")
+    if not CONVERGING:
+        ask_owner.append("the date keeps moving: which of the remaining scope can be cut or moved after the release?")
+
+
+def guess_note():
+    ne, held = [t for t in guess if t not in stale], [t for t in guess if t in stale]
+    return ''.join([', guess: ' + ', '.join(ne) + ' not estimated' if ne else '', ', guess: ' + ', '.join(held) + ' held' if held else ''])
 
 
 def no_eta():
@@ -494,8 +642,14 @@ def no_eta():
 
 def eta_text(end_at, minutes_left, n_owner=0, what_if=False):
     s = None if what_if else no_eta()  # a proposed milestone keeps its what-if date
+    sched_at = (now + dt.timedelta(minutes=minutes_left)).astimezone()
+    if not s and not CONVERGING and not what_if:
+        s = (f"no credible ETA: the schedule says {sched_at:%a %H:%M %Z}, but that date moved {SLIP_MOVED:+.0f} h "
+             f"in the last {SLIP_SPAN:.0f} h")
     if not s:
-        s = f"ETA {'~' if guess else ''}{end_at:%a %H:%M %Z} (±{spread(minutes_left)} min{', guess: ' + ', '.join(guess) + ' not estimated' if guess else ''})"
+        s = f"ETA {'~' if guess else ''}{end_at:%a %H:%M %Z} (±{spread(minutes_left * STRETCH)} min{guess_note()})"
+        if STRETCH > 1 and not what_if:
+            s += f"  [schedule alone: {sched_at:%a %H:%M}; it moved {SLIP_MOVED:+.0f} h in the last {SLIP_SPAN:.0f} h]"
     if n_owner and s != 'done':
         s += f"  (+{n_owner} waiting on owner)"
     return s
@@ -535,8 +689,8 @@ if milestones:
         open_ = [t for t in items if t in item_end]
         m_end = max([item_end[t] for t in open_] or [0.0])
         n_own = len([t for t in f + q if t in owner])
-        dated = bool(open_) and (mid in proposed_ids or not no_eta())
-        m_at = (now + dt.timedelta(minutes=m_end)).astimezone()
+        dated = bool(open_) and (mid in proposed_ids or (not no_eta() and CONVERGING))
+        m_at = (now + dt.timedelta(minutes=m_end * (1 if mid in proposed_ids else STRETCH))).astimezone()
         if not f and not q:
             when = 'done'
         elif open_:
@@ -557,7 +711,8 @@ if '--json' in sys.argv:
     out = {'alerts': [lib.alert_line(a) for a in alerts] + spotlight, 'at': now.astimezone().isoformat(), 'end': end.isoformat(), 'minutes': round(total_end),
            'spread_min': spread(total_end), 'pct': round(pct, 4), 'done': len(done), 'inflight': len(inflight),
            'todo': len(queue), 'milestones': [dict(r, end=r['end'] and r['end'].isoformat()) for r in rows],
-           'replan': replan, 'when': overall_when, 'run': RUN and {k: RUN[k] for k in ('state', 'why', 'line')},
+           'replan': replan, 'accelerate': accelerate, 'ask_owner': ask_owner, 'when': overall_when,
+           'schedule_end': SCHED_END.isoformat(), 'slip_rate': round(SLIP_RATE, 3), 'converging': CONVERGING, 'run': RUN and {k: RUN[k] for k in ('state', 'why', 'line')},
            'owner_wait': owner}
     if WITH_MCP:
         out['mcp'] = MCP_NOTE
@@ -582,6 +737,10 @@ print(f"[{bar(pct)}] {pct:.0%}  {len(done)} done, {len(inflight)} in flight, {le
       f"{overall_when}")
 for r in replan:
     print(f"REPLAN: {r}")
+for r in accelerate:
+    print(f"ACCELERATE: {r}")
+for r in ask_owner:
+    print(f"ASK OWNER: {r}")
 if '-v' in sys.argv:
     t0 = now
     for st, d in plan:

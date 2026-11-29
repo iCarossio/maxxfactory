@@ -37,6 +37,8 @@ maxxfactory exists because cheap models write good code when the work is planned
 - **Planning with the brain.** Thinking is done by the strongest models; typing by cheaper ones. A Tier 0 frontier model plans the project; a Tier 1 flagship (the coordinator) runs it and writes every ticket's brief; Tier 2 models implement and review it. The brain never writes code, the hands never decide scope.
 - **KPIs.** No plan starts without measurable expectations: each KPI has a target and a way to measure it (a command, a query, a count, a date). "Works well" is refused.
 - **Definition of done.** Every ticket carries its acceptance criteria and its checks (`CHECKS:` line). Done means the checks pass, a reviewer approved with no blocking finding, and the work is one commit on the project branch.
+- **A date that owns up.** The ETA rests on what this project measured (a ticket from start to merge, every round), never on an estimate alone, and every reading is checked against the schedule's own past: a date that keeps moving is stretched by its rate of movement, and past 0.8 hours per hour it is replaced by `no credible ETA` and the reasons. No message goes to the owner without it while a run is active (`bin/eta-guard`).
+- **Tier profiles.** A project runs on the `standard` tiers or, at the owner's choice when it starts, on `max`: Tier 0 plans and Tier 1 implements, fixes and reviews (state.json `tier_profile`).
 - **Deadlines.** Every plan and milestone has a date. The ETA is a schedule of the remaining tickets (stages that run in parallel, one after the other), shown as one progress bar per milestone and mirrored on Linear.
 - **The agents do the maximum themselves.** Planning starts from what they can already do (`bin/access scan`: CLIs logged in, MCP servers, tokens). What a CLI, an MCP tool or an API can do, they do; the owner is asked for access (a login, a token with exact scopes), not for clicks. What only a human can do is listed with the reason, asked in one batch and verified with a command before the first ticket starts; secrets go through `! pbcopyenv NAME`, never the chat.
 - **Nothing stops on a prompt.** Every outward action of the run (publish, deploy, DNS, mail) is anticipated at planning (`bin/permit suggest` plus a walk of every ticket), approved once in the plan's `Pre-authorized actions` table and, with the owner's consent, added to the allowed commands of the machine; the coordinator then runs it itself. Paying and deleting stay with the owner.
@@ -123,7 +125,8 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/premortem` | pre-mortem of a plan by flagship models of other vendors |
 | `bin/milestone` | milestones in `state.json` and Linear, each with its progress bar and ETA: `list`, `seed`, `add` (a new milestone, or tickets into an existing one), `adopt`, `recompute`, `sync`, `tidy`, `proposed` |
 | `bin/idea` | parks, lists and promotes ideas in the "Ideas (unscheduled)" milestone |
-| `bin/eta` | progress bar and ETA of the project (`-v` adds the schedule) |
+| `bin/eta` | progress bar and ETA of the project (`-v` adds the schedule), from the project's measured ticket durations and corrected by the schedule's own track record; then what to re-plan, what would accelerate the run and what to ask the owner |
+| `bin/eta-guard` | Stop hook: while a run is active, a message without the bars and the ETA is sent back with them (`install`, `status`) |
 | `bin/decision` | the sourced decision log in `PLAN.md` |
 | `bin/state` | locked edits of `.maxxfactory/state.json` |
 | `bin/alert` | lists, raises and resolves CRITICAL alerts |

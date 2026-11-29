@@ -920,7 +920,58 @@ def roles(r):
             out[role] = [0] + out[role]
     impl = min(out['implement'])
     out['escalate'] = [max(2, impl - 1)]  # one level up, never Tier 1
+    # Tier profile of the project (2026-11-29): state.json `tier_profile`, chosen by the owner when the project
+    # starts. `standard` (default): the roles above. `max`: planning stays Tier 0 and every ticket role moves up to
+    # Tier 1 (implementation, fixes, escalation and code reviews), for a project where rounds cost more than quota.
+    # Implementer and reviewer of a ticket are still never the same model.
+    if project_profile() == 'max':
+        for role in ('implement', 'fix', 'escalate', 'review'):
+            out[role] = [1]
     return out
+
+
+TIER_PROFILES = ('standard', 'max')
+
+
+def project_profile(repo=None):
+    """state.json `tier_profile` of the current project: 'standard' (default) or 'max'. An unknown value is 'standard'."""
+    repo = repo or find_repo(required=False)
+    p = (load_state(repo) if repo else {}).get('tier_profile')
+    return p if p in TIER_PROFILES else 'standard'
+
+
+def ticket_history(repo, now_=None):
+    """[{'ticket', 'minutes', 'rounds', 'start', 'end'}] of the tickets this project merged, and {ticket: start} of
+    those started and not merged, read from the pipeline log (`<MM-DD HH:MM:SS> <ISSUE> r1: started`, `<ISSUE>: auto
+    start`, `<ISSUE> r<n>: MERGED`). The measured wall time of a whole ticket, every round included: the one
+    duration an ETA can stand on. The log has no year: a line is read as the latest such date not in the future."""
+    now_ = now_ or now()
+    path = pdir(repo, 'pipeline', 'pipeline.log')
+    started, done = {}, []
+    try:
+        lines = open(path, errors='ignore').read().splitlines()
+    except OSError:
+        return [], {}
+    rx = re.compile(r'^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) (\S+?):? (?:r(\d+): )?(started|auto start|MERGED)\b')
+    local = now_.astimezone()
+    for line in lines:
+        m = rx.match(line)
+        if not m:
+            continue
+        mo, d, h, mi, s, t, r, what = m.groups()
+        try:
+            at = local.replace(month=int(mo), day=int(d), hour=int(h), minute=int(mi), second=int(s), microsecond=0)
+        except ValueError:
+            continue
+        if at > local + dt.timedelta(days=1):
+            at = at.replace(year=at.year - 1)
+        if what == 'MERGED':
+            if t in started:
+                done.append({'ticket': t, 'minutes': max(1.0, (at - started.pop(t)).total_seconds() / 60), 'rounds': int(r or 1),
+                             'end': at.isoformat()})
+        else:
+            started.setdefault(t, at)
+    return done, started
 
 
 def role_of(pool_name):

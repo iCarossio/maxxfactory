@@ -576,7 +576,7 @@ check "eta: overload suppresses idle lanes" "$(ETA_LOAD=999 AUTOPILOT_REPO=$ER $
 python3 -c "
 import datetime as d,json
 n=d.datetime.now(d.timezone.utc)
-open('$ER/.autopilot/eta-history.jsonl','w').write(json.dumps({'at':(n-d.timedelta(minutes=90)).isoformat(),'end':(n-d.timedelta(minutes=30)).isoformat(),'total':60})+'\n')"
+open('$ER/.autopilot/eta-history.jsonl','w').write(json.dumps({'at':(n-d.timedelta(minutes=90)).isoformat(),'end':(n-d.timedelta(minutes=30)).isoformat(),'total':60,'model':2})+'\n')"
 check "eta: slip against a reading 90 min ago flagged" "$(ETA_LOAD=0 AUTOPILOT_REPO=$ER $H/bin/eta | grep -c 'REPLAN: ETA slipped')" "1"
 cat > $ER/.autopilot/state.json <<EOF
 {"branch": "$EB", "queue": ["A", "B", "C"], "inflight": {}, "done": [], "per_unit_min": 60,
@@ -708,7 +708,7 @@ check "recompute: stages match the hand-computed fixture" "$(J $MR/.autopilot/st
 check "recompute: size-weighted critical path" "$(J $MR/.autopilot/state.json "' '.join(d['critical_path'])")" "ENG-1 ENG-2 ENG-3 ENG-5"
 check "recompute: queue in stage order" "$(J $MR/.autopilot/state.json "' '.join(d['queue'])")" "ENG-1 ENG-4 ENG-2 ENG-3 ENG-5"
 EO=$(ETA)
-check "eta: 3 milestones -> 3 bars then the overall line" "$(echo "$EO" | grep -vE '^(REPLAN|RUN: )' | cut -c1-10 | tr '\n' '|')" "Foundation|Core      |Polish    |[░░░░░░░░░|"
+check "eta: 3 milestones -> 3 bars then the overall line" "$(echo "$EO" | grep -vE '^(REPLAN|ACCELERATE|ASK OWNER|RUN: )' | cut -c1-10 | tr '\n' '|')" "Foundation|Core      |Polish    |[░░░░░░░░░|"
 check "eta: no out-of-step signal once recomputed" "$(echo "$EO" | grep -c 'out of step')" "0"
 check "eta --json: per-milestone ETAs, cross-milestone dependency" "$(ETA --json | python3 -c "import json,sys;print(*[(m['id'], m['minutes'], m['total']) for m in json.load(sys.stdin)['milestones']])")" "('m1', 180, 2) ('m2', 360, 1) ('m3', 480, 2)"
 # Fake Linear: ENG-1..5 exist, with the same blocks relations as the state.
@@ -1580,4 +1580,50 @@ echo blocker-final > p.txt && git add -A && git -c user.email=t@t -c user.name=t
 OUT=$(cd $SCR/rbrepo-t1 && STACK_DROP=1 $H/bin/rebase-wt $SCR/rbrepo-t1 $RWB 2>&1)
 check "rebase-wt STACK_DROP: the stack commit is left behind, the blocker's merged version wins, the ticket's own work stays uncommitted" "$(echo "$OUT" | grep -c '^REBASED') $(cat $SCR/rbrepo-t1/p.txt) $(git -C $SCR/rbrepo-t1 rev-list --count $RWB..HEAD) $(git -C $SCR/rbrepo-t1 status --porcelain | tr -d ' ?')" "1 blocker-final 0 own.txt"
 unset AUTOPILOT_REPO PIPELINE_SYNC PIPELINE_RUN_MODEL PIPELINE_REVIEW
+echo "--- ETA on measured durations and its own track record; ACCELERATE and ASK OWNER; eta-guard; tier profile"
+E2=$SCR/eta2; mkdir -p $E2/.autopilot/pipeline && cd $E2 && git init -q && echo x > a && git add -A && git -c user.email=t@t -c user.name=t commit -qm init
+E2B=$(git branch --show-current)
+E2S() { printf '{"branch": "%s", "per_unit_min": 60, "done": ["d1","d2","d3","d4","d5","d6","d7","d8"], %s}\n' "$E2B" "$1" > $E2/.autopilot/state.json; }
+E2E() { ETA_LOAD=0 AUTOPILOT_REPO=$E2 $H/bin/eta "$@"; }
+E2J() { E2E --json | python3 -c "import json,sys;d=json.load(sys.stdin);print($1)"; }
+E2S '"queue": ["Q1", "Q2"], "inflight": {}'
+check "eta: before 8 merged tickets are measured, the plan's own numbers" "$(E2J "d['minutes'], d['slip_rate'], d['converging']")" "120 0.0 True"
+python3 -c "
+import datetime as d
+n=d.datetime.now()-d.timedelta(hours=30)
+f=lambda t: t.strftime('%m-%d %H:%M:%S')
+for i in range(1,9):
+    print('%s d%d r1: started (/x)' % (f(n), i)); print('%s d%d r4: MERGED (COMMITTED abc d%d)' % (f(n+d.timedelta(minutes=200)), i, i))" > $E2/.autopilot/pipeline/pipeline.log
+rm -f $E2/.autopilot/eta-history.jsonl
+check "eta: a queued ticket never counts for less than the project measured (200 min each, not 60)" "$(E2J "d['minutes']")" "400"
+E2S '"queue": ["Q1", "Q2"], "inflight": {}, "est": {"Q1": {"min": 10, "at": "2026-01-01T00:00:00+00:00"}, "Q2": {"min": 500, "at": "2026-01-01T00:00:00+00:00"}}'
+check "eta: an estimate can add time, never take measured time away" "$(E2J "d['minutes']")" "700"
+E2S '"queue": ["Q1", "Q2"], "inflight": {}'
+HROW() { python3 -c "
+import json,sys,datetime as d
+n=d.datetime.now(d.timezone.utc)
+print(json.dumps(dict({'at': (n-d.timedelta(hours=float(sys.argv[1]))).isoformat(), 'end': (n+d.timedelta(minutes=float(sys.argv[2]))).isoformat(), 'total': 1}, **json.loads(sys.argv[3]))))" "$@"; }
+HROW 10 -9999 '{}' > $E2/.autopilot/eta-history.jsonl
+check "track record: readings of an older model are not compared" "$(E2J "d['slip_rate'], d['converging']")" "0.0 True"
+HROW 10 220 '{"model": 2, "scope": 9}' > $E2/.autopilot/eta-history.jsonl
+check "track record: the date moved 3 h in 10 h -> the date shown is stretched (400 / 0.7), the schedule's own date beside it" "$(E2J "d['slip_rate'], d['converging'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/600)") $(E2E | grep -c 'ETA .*\[schedule alone: .*; it moved +3 h in the last 10 h\]') $(E2E | grep -c 'REPLAN: the ETA moved +3 h in the last 10 h (0.30 h per hour): 1 ticket(s) added since')" "0.3 True 57 1 1"
+HROW 10 -170 '{"model": 2, "scope": 10}' > $E2/.autopilot/eta-history.jsonl
+check "track record: 0.8 h per hour or more -> no date, said plainly, and the owner is asked what to cut" "$(E2J "d['converging'], d['milestones']") $(E2E | grep -c 'no credible ETA: the schedule says .*, but that date moved +10 h in the last 10 h') $(E2E | grep -c 'No date is credible until that stops') $(E2E | grep -c '^ASK OWNER: the date keeps moving')" "False [] 1 1 1"
+rm -f $E2/.autopilot/eta-history.jsonl
+E2S '"queue": ["Q1", "Q2", "Q3"], "blockers": {"Q2": ["Q1"], "Q3": ["Q2"]}, "owner_wait": {"Q3": "sign the copy"}, "inflight": {"L": {"stage": "implement", "round": 7, "wt": "/nonexistent"}, "A1": {"stage": "approved", "round": 1, "wt": "/nonexistent"}, "HD": {"stage": "hold"}}, "est": {"HD": {"min": 60, "at": "2026-01-01T00:00:00+00:00"}}'
+OUT=$(E2E)
+check "ACCELERATE: automation left off, approved not merged, past round 5, held outside the clock, ready tickets by work behind them" "$(echo "$OUT" | grep -c '^ACCELERATE: pipeline.auto_merge is off\|^ACCELERATE: pipeline.auto_start is off') $(echo "$OUT" | grep -c '^ACCELERATE: 1 approved, not merged (A1)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 past round 5 (L r7)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 in flight outside the clock (HD hold)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 ready and not started, most work behind them first: Q1 (1 behind)')" "2 1 1 1 1"
+check "ASK OWNER: the decisions that are the owner's; an old estimate on a held ticket makes the date a guess" "$(echo "$OUT" | grep -c '^ASK OWNER: L is past round 5: keep going, cut') $(echo "$OUT" | grep -c '^ASK OWNER: Q3 waits on you: sign the copy') $(echo "$OUT" | grep -c 'REPLAN: HD (hold) is outside the clock and its estimate is')" "1 1 1"
+G() { printf '%s' "$1" | $H/bin/eta-guard 2>$SCR/guard.err; echo $?; }
+check "eta-guard: a run is active and the message has no ETA -> sent back with the bars" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Four tickets are running.\"}") $(grep -c 'shows no ETA' $SCR/guard.err) $(grep -c '^RUN: \|[█░]' $SCR/guard.err | awk '{print ($1 >= 2)}') $(grep -c '^ACCELERATE: ' $SCR/guard.err | awk '{print ($1 >= 1)}')" "2 1 1 1"
+check "eta-guard: a message with the bar and its ETA passes; a continuation asked by a stop hook is never blocked again" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Status\\n[███░░] 60%  3 done  |  ETA Mon 10:00 EST (±20 min)\"}") $(G "{\"cwd\": \"$E2\", \"stop_hook_active\": true, \"last_assistant_message\": \"x\"}") $(G "not json")" "0 0 0"
+E2S '"queue": [], "inflight": {}'
+check "eta-guard: no run, no project, nothing asked" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"x\"}") $(G "{\"cwd\": \"/\", \"last_assistant_message\": \"x\"}")" "0 0"
+CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard install >/dev/null; CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard install >/dev/null
+check "eta-guard install: one Stop hook in the user settings, idempotent; uninstall removes it" "$(J $SCR/ccg/settings.json "len(d['hooks']['Stop']), d['hooks']['Stop'][0]['hooks'][0]['type'], d['hooks']['Stop'][0]['hooks'][0]['command'].endswith('/bin/eta-guard')") $(CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard uninstall >/dev/null; J $SCR/ccg/settings.json "'Stop' in d['hooks']")" "1 command True False"
+TP() { (cd $1 && python3 -c "import os,sys;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as l;r=l.roles({});print(r['implement'],r['fix'],r['escalate'],r['review'],r['plan_review'])"); }
+check "tier profile standard: the default roles" "$(TP $E2)" "[2] [2] [2] [2] [0, 1]"
+E2S '"queue": [], "inflight": {}, "tier_profile": "max"'
+check "tier profile max: Tier 1 implements, fixes and reviews in this project; planning stays Tier 0 first; another project is untouched" "$(TP $E2) | $(TP $SCR/repo3)" "[1] [1] [1] [1] [0, 1] | [2] [2] [2] [2] [0, 1]"
+check "templates: a new project starts on the standard profile with auto merge and auto start on" "$(J $H/templates/state.json "d['tier_profile'], d['pipeline']")" "standard {'auto_merge': True, 'auto_start': True}"
 echo "=== $PASS passed, $FAIL failed"
