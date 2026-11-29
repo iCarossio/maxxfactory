@@ -14,8 +14,10 @@ a hook is not.
 
 The hook blocks the end of a turn only when all of this holds: the session's directory is inside a project
 (`.maxxfactory/state.json`); the project has tickets in flight or queued, and its pipeline clock is running or a
-ticket is in flight; the last message has no progress bar with its ETA text (a line with `█` or `░` and one of
-`ETA`, `no credible ETA`, `no ETA`, `done`, `waiting on owner`); and the turn is not already a continuation asked
+ticket is in flight; the last message lacks a progress bar with its ETA text (a line with `█` or `░` and one of
+`ETA`, `no credible ETA`, `no ETA`, `done`, `waiting on owner`) for the whole project or for any milestone that is
+not finished (2026-11-29: updates showed the nearest milestone and the total, and the owner could not see the
+others; finished milestones may be left out); and the turn is not already a continuation asked
 for by a stop hook (`stop_hook_active`), so it can never loop. What it sends back is the output of `bin/eta`: the
 RUN line, one bar per milestone, the overall bar, then the REPLAN, ACCELERATE and ASK OWNER lines.
 Any error inside the hook lets the turn end: a broken guard must never hold a session.
@@ -28,8 +30,24 @@ BAR = re.compile(r'[█░]')
 WHEN = re.compile(r'\bETA\b|no credible ETA|no ETA|\bdone\b|waiting on owner')
 
 
+def bar_lines(text):
+    return [line for line in str(text or '').splitlines() if BAR.search(line) and WHEN.search(line)]
+
+
 def has_eta(text):
-    return any(BAR.search(line) and WHEN.search(line) for line in str(text or '').splitlines())
+    return bool(bar_lines(text))
+
+
+def missing_milestones(text, repo):
+    """Names of the open milestones that have no bar line in the message."""
+    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta'), '--json'], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
+                       capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
+    try:
+        rows = json.loads(p.stdout).get('milestones') or []
+    except ValueError:
+        return []
+    lines = bar_lines(text)
+    return [r['name'] for r in rows if r.get('status') == 'open' and not any(r['name'] in line for line in lines)]
 
 
 def settings_path(project):
@@ -88,15 +106,19 @@ def hook():
     inflight, queue = lib.open_tickets(st)
     if not (inflight or queue) or not (inflight or lib.clock_alive(repo)):
         return 0
-    if has_eta(ev.get('last_assistant_message')):
+    msg = ev.get('last_assistant_message')
+    missing = missing_milestones(msg, repo) if has_eta(msg) else None
+    if missing == []:
         return 0
     p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta')], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
                        capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
     lines = [x for x in p.stdout.splitlines() if x.strip()]
     if p.returncode or not lines:
         return 0
-    sys.stderr.write('A run is active and your message to the owner shows no ETA. Add, at the end of your message, the RUN '
-                     'line and every bar below, verbatim (never a date from memory). Then say what you do about each '
+    what = ('shows no ETA' if missing is None else
+            'leaves out the bar of %d milestone(s) that are not finished (%s)' % (len(missing), ', '.join(missing)))
+    sys.stderr.write('A run is active and your message to the owner ' + what + '. Add, at the end of your message, the RUN '
+                     'line, the bar of EVERY milestone that is not at 100% and the overall bar below, verbatim (never a date from memory, never only the nearest milestone). Then say what you do about each '
                      'ACCELERATE line, and put each ASK OWNER line to the owner as a question.\n\n' + '\n'.join(lines[:60]) + '\n')
     return 2
 
