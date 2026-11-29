@@ -251,6 +251,7 @@ The owner's policy (README, "Tiers"); `run-model` and `bin/review` enforce it, y
 | Plan review, pre-mortem, milestone adversarial review | 0, else 1 (logged) | another vendor than the planner | `POOL=plan_review bin/review`, `bin/premortem`, `bin/milestone add` |
 | Express ticket: implement and fix | 1 | drawn, never an entry flagged `no_implement` | the pipeline (`--role express_implement`) |
 | Express ticket: review the final diff | 1 | two vendors, neither the implementer's, in parallel | the pipeline (`POOL=express_review bin/review ... 2`) |
+| Direct ticket (state.json `lanes` = `direct`, the owner's choice) | 1 | one implementer, one reviewer of another vendor, once; the same implementer fixes; then the full checks decide, with no second review | the pipeline |
 | Implement, fix | 3 | drawn | `run-model run implement` (`--role fix` for a fix round) |
 | Review each round of code | 2 | drawn, never an implementer of the ticket | `bin/review` (one reviewer) |
 | Implement rounds 4 and 5 of a ticket (escalation) | 2 | drawn, automatic past `escalate_after_round` (3) | `run-model run implement` (same command; the round comes from the brief name or `--round`) |

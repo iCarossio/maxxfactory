@@ -61,6 +61,10 @@ blocker's review: its worktree is created on a snapshot of the blocker's worktre
 The ticket's own diff (review base, changed files) starts at that commit. Nothing unreviewed reaches the project
 branch: the ticket is never approved nor merged before its blocker is merged, the stack commit is dropped then, and
 what the blocker's fix rounds changed meets the ticket's work in that rebase (a conflict is a merge round).
+Direct lane (2026-11-29, the owner's choice for a change that qualifies for Express; state.json `lanes` = `direct`):
+most of the work stays with one Tier 1 model. It implements; one Tier 1 reviewer of another vendor reads the diff
+once; if that review asks for changes, the same implementer applies them, and the fix is not reviewed again: the
+full checks decide (pass: approved; fail: a fix round, then the checks again, up to `max_rounds`).
 Express lane (2026-11-25): a ticket listed in state.json `lanes` as `express` (written by `bin/milestone add` for a
 small change with no risk flag) is implemented by a Tier 1 model (role express_implement, every round) and each
 review is two Tier 1 reviewers of two vendors, none the implementer's, in parallel (role express_review); when only
@@ -469,11 +473,13 @@ def mkbrief(kind, t, n, wt, findings=None):
 def run_args(t, v):
     """(run name, extra run-model args) of the ticket's current round: the run name is the brief and output basename."""
     r = rnd(v)
-    express = v.get('lane') == 'express'  # Express lane: a Tier 1 implementer in every round, never escalated
+    express = v.get('lane') in lib.FAST_LANES  # Express and Direct lanes: a Tier 1 implementer in every round, never escalated
     if v.get('stage') == 'merge' or (v.get('stage') == 'stuck' and v.get('stuck_from') == 'merge'):
         return '%s-impl-%sm%s' % (t, r, v.get('merges', 1)), ['--role', 'express_implement' if express else 'fix', '--no-escalate']
     if express:
-        return '%s-impl-%s' % (t, r), ['--role', 'express_implement']
+        # Direct lane: the fix goes back to the model that wrote the change (it falls through the draw only if that one is out).
+        first = (lib.implementers_of(M, t)[0] or [None])[0] if v.get('lane') == 'direct' and r > 1 else None
+        return '%s-impl-%s' % (t, r), ['--role', 'express_implement'] + (['--prefer', first] if first else [])
     return '%s-impl-%s' % (t, r), (['--role', 'fix'] if r > 1 else [])
 
 
@@ -676,6 +682,14 @@ def start_job(t, r, wt, expect, review_only=False):
 
 def rebase(t, v, st, c):
     r, wt = rnd(v), wt_of(st, t, v)
+    if v.get('lane') == 'direct' and v.get('reviewed'):
+        # Direct lane: the one review is spent. The fix is not reviewed again: the full checks decide (stage final
+        # rebases, runs them, then approves; a failure is a fix round that comes back here).
+        if os.path.exists(final_path(t, r)):
+            os.remove(final_path(t, r))
+        if transition(t, 'rebase', r, stage='final', tries=0):
+            log('%s r%s: direct lane, review already given -> full checks decide' % (t, r))
+        return
     if jobs_running() >= c['max_jobs']:
         return  # stays in `rebase` until a check slot frees up (status: waiting for a check slot)
     p = subprocess.run([tool('rebase-wt'), wt, st['branch']], capture_output=True, text=True, env=rb_env(st, v), stdin=subprocess.DEVNULL)
@@ -831,6 +845,8 @@ def on_review(t, v, st, c):
         fp = os.path.join(OUT, '%s-findings-%s.md' % (t, r))
         body = open(fp).read() if os.path.exists(fp) else '(the reviewer asked for changes; no findings file)'
         fix_round(t, v, st, c, 'Blocking review findings to fix:\n\n' + body, 'changes')
+        if v.get('lane') == 'direct':
+            transition(t, 'implement', None, reviewed=True)  # the one review of the Direct lane has been given
     elif rc == '3':
         stuck(t, 'review', r, 'bin/review exit 3: a reviewer changed the history or the tree could not be restored; inspect %s '
               '(%s)' % (wt_of(st, t, v), os.path.relpath(lib.pdir(M, 'out', 'review-%s-%s.txt' % (t, r)), M)))
@@ -1210,8 +1226,9 @@ def cmd_job(t, r, review_only, final=False):
     with open(os.path.join(OUT, 'review-%s-%s.txt' % (t, r)), 'w') as rv:
         # Express lane: the final diff is read by two Tier 1 reviewers of two vendors at once (bin/review runs them in parallel).
         express = v.get('lane') == 'express'
+        fast = v.get('lane') in lib.FAST_LANES  # Direct: one Tier 1 reviewer, once
         rc = subprocess.run([tool('review'), t, str(r), brief, '2' if express else '1'], cwd=M,
-                            env=env(WT=wt, POOL=v.get('pool') or ('express_review' if express else None),
+                            env=env(WT=wt, POOL=v.get('pool') or ('express_review' if fast else None),
                                     MIN_REVIEWS=str(max(1, min(2, int(c.get('express_min_reviews') or 1)))) if express else None),
                             stdin=subprocess.DEVNULL, stdout=rv, stderr=subprocess.STDOUT).returncode
     mark('REVIEW_RC %s' % rc); mark('DONE')
@@ -1305,7 +1322,7 @@ def cmd_start(t, a):
     linear_in_progress(t)
     dispatch(t, entry['wt'], *run_args(t, entry))
     print('STARTED %s round 1 in %s%s%s' % (t, entry['wt'], (' (stacked on %s)' % on) if on else '',
-                                          ' (Express lane)' if entry.get('lane') == 'express' else ''))
+                                          ' (%s lane)' % entry['lane'].capitalize() if entry.get('lane') in lib.FAST_LANES else ''))
 
 
 def cmd_fix(t, findings):

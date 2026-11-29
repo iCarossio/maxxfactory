@@ -73,8 +73,8 @@ PLAN = ROLE in lib.PLAN_ROLES
 if POOL == 'plan_review':
     _tf = lib.pdir(M, 'tickets', iss + '.md')
     _rec = (state.get('plan_reviewed') or {}).get(iss) or {}
-    if (state.get('lanes') or {}).get(iss) == 'express':
-        print('SKIPPED %s: Express lane, no per-ticket plan review (two reviewers read the final diff)' % iss); sys.exit(0)
+    if (state.get('lanes') or {}).get(iss) in lib.FAST_LANES:
+        print('SKIPPED %s: Express lane, no per-ticket plan review (the final diff is reviewed)' % iss); sys.exit(0)
     if _rec.get('sha') and os.path.exists(_tf) and lib.file_digest(_tf) == _rec['sha']:
         print('SKIPPED %s: ticket file unchanged since the milestone plan review (%s)' % (iss, _rec.get('review') or 'approved plan')); sys.exit(0)
 

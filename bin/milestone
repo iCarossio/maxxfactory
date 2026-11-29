@@ -50,6 +50,9 @@ Lanes (2026-11-25, `lib.spec_lane`): the first thing `add` does is size the work
             of the spec become the ordered steps of ONE ticket; no pre-mortem (b) and no plan review (c); it runs in
             one worktree with one Tier 1 implementer, the full checks and two Tier 1 reviewers of two vendors on the
             final diff, in parallel (state.json `lanes`, read by bin/pipeline).
+  direct    the owner's choice ("lane": "direct" with "lane_why") for a change that qualifies for Express: one Tier 1
+            implementer, ONE Tier 1 review, one fix by the same implementer, then the full checks decide (bin/pipeline
+            "Direct lane"). Never computed, refused under a risk flag.
   standard  at most 5 tickets, no risk flag: plan review (c) only.
   full      anything else, any risk flag, or a spec without "risk": pre-mortem (b) and plan review (c), as before.
   "risk" lists the flags that apply (auth, secrets, data-migration, payments, irreversible; [] when none). The spec
@@ -144,8 +147,9 @@ IDENT = re.compile(r'^[A-Z][A-Z0-9]*-\d+$')
 SLUG = re.compile(r'^[a-z0-9][a-z0-9-]*$')
 SML = {'XS': 0.5, 'S': 1.0, 'M': 2.0, 'L': 3.0, 'XL': 5.0}
 NEEDS_APPROVAL = 3
-REVIEW_MINUTES = {'express': 0, 'standard': 15, 'full': 40}  # allowance for the planning reviews of a lane, added to its ETA
-LANE_STEPS = {'express': 'one ticket, one worktree, Tier 1 implementer, 2 Tier 1 reviewers in parallel; no pre-mortem, no plan review',
+REVIEW_MINUTES = {'direct': 0, 'express': 0, 'standard': 15, 'full': 40}  # allowance for the planning reviews of a lane, added to its ETA
+LANE_STEPS = {'direct': 'one ticket, one worktree, one Tier 1 implementer, one Tier 1 review, one fix by the same implementer, then the full checks decide',
+              'express': 'one ticket, one worktree, Tier 1 implementer, 2 Tier 1 reviewers in parallel; no pre-mortem, no plan review',
               'standard': 'plan review, then the pipeline', 'full': 'pre-mortem and plan review, then the pipeline'}
 
 
@@ -582,7 +586,7 @@ def make_review_worktree(repo, mid):
 
 def parts_lines(parts, applied, lane=None, by=None):
     """The Express parts of a plan, for the owner: the groups, and what each skipped ticket lacks."""
-    if lane and lane['lane'] == 'express': return []
+    if lane and lane['lane'] in lib.FAST_LANES: return []
     out = []
     if parts.get('why'): return [f'Express parts: none ({parts["why"]})']
     if not parts['parts']:
@@ -616,8 +620,8 @@ def lane_etas(repo, st, mid, full_spec, lane, applied=None):
     """[(lane name, text)] for every lane the spec could take (its computed lane and the heavier ones): the ETA of
     the milestone on a what-if schedule, plus the allowance for that lane's planning reviews."""
     out = []
-    for name in lib.LANES[lib.LANES.index(lane['computed']):]:
-        sp = lib.express_spec(full_spec) if name == 'express' else (applied or full_spec)  # `applied`: Express parts merged
+    for name in lib.LANES[min(lib.LANES.index(lane['computed']), lib.LANES.index(lane['lane'])):]:
+        sp = lib.express_spec(full_spec) if name in lib.FAST_LANES else (applied or full_spec)  # `applied`: Express parts merged
         errs, resolved = validate(sp, st, repo, mid)
         if errs:
             out.append((name, f'not valid as {len(sp["tickets"])} tickets: {errs[0]}')); continue
@@ -676,7 +680,7 @@ def cmd_add(a):
     full_spec = spec
     parts = {'parts': [], 'skipped': {}, 'errors': [], 'why': None}
     want_parts = spec.get('express_parts')
-    if lane['lane'] == 'express': spec = lib.express_spec(spec)  # the tickets become the steps of one ticket
+    if lane['lane'] in lib.FAST_LANES: spec = lib.express_spec(spec)  # the tickets become the steps of one ticket
     else:  # a bigger plan: the sub-parts that are safe for Express (applied only when the spec opts in)
         parts = lib.express_parts(spec, want_parts if isinstance(want_parts, list) else None)
         if parts['errors']:
@@ -748,11 +752,13 @@ def cmd_add(a):
         a.skip_premortem = f'{lane["lane"].capitalize()} lane ({"; ".join(lane["why"])}): no pre-mortem'
     if lane['lane'] == 'express' and not a.skip_review:
         a.skip_review = 'Express lane: no plan review; two Tier 1 reviewers of two vendors read the final diff'
+    if lane['lane'] == 'direct' and not a.skip_review:
+        a.skip_review = 'Direct lane: no plan review; one Tier 1 reviewer reads the diff once, then the full checks decide'
     run_pm = not applied and (stale or not status.get('premortem')) and not a.skip_premortem
     run_rv = not applied and (stale or not status.get('review')) and not a.skip_review
     # Facts before opinions: nothing is sent to a reviewer, and no Express change is approved, before the rehearsal.
     rh_kind, rh_text = rehearsal_of(spec)
-    if not applied and rh_kind is None and (run_pm or run_rv or (lane['lane'] == 'express' and not status.get('decision'))):
+    if not applied and rh_kind is None and (run_pm or run_rv or (lane['lane'] in lib.FAST_LANES and not status.get('decision'))):
         die(rh_text)
     status['rehearsal'] = {'skipped': rh_text} if rh_kind == 'skipped' else {'given': rh_kind == 'ok'}
     facts = (f'{lane_line(lane)} Scale the review to that size: give the findings that are real, however few; do not pad '
@@ -762,7 +768,7 @@ def cmd_add(a):
                  'reviewers on the final diff, no plan review of their own. Check each one: steps that carry a risk (auth, '
                  'secrets, data migration, payments, an irreversible outward action), that are not small, or that do not '
                  'belong together make it unsafe for Express: a major finding, name the ticket to take out.\n\n')
-                if lane['lane'] != 'express' and any(t.get('express') for t in spec['tickets']) else '')
+                if lane['lane'] not in lib.FAST_LANES and any(t.get('express') for t in spec['tickets']) else '')
              + ('The rehearsal in the section below was run by the planner on this repository: treat its result as settled '
                 'and look for what a run cannot find.\n\n' if rh_kind == 'ok' else f'No rehearsal was run ({rh_text}).\n\n'))
     review_wt = None
@@ -855,7 +861,7 @@ def cmd_add(a):
     if not status.get('decision'):
         skipped = [f'{k} skipped: {status[k]["skipped"]}' for k in ('premortem', 'review') if status[k].get('skipped')]
         if status.get('rehearsal', {}).get('skipped'): skipped.append(f'rehearsal skipped: {status["rehearsal"]["skipped"]}')
-        xp = [t['slug'] for t in spec['tickets'] if t.get('express')] if lane['lane'] != 'express' else []
+        xp = [t['slug'] for t in spec['tickets'] if t.get('express')] if lane['lane'] not in lib.FAST_LANES else []
         if xp: skipped.append('Express parts: ' + ', '.join(xp))
         why = '; '.join([spec.get('why') or (spec.get('description') or '').split('. ')[0], f'lane {lane["lane"]}: {"; ".join(lane["why"])}'] + skipped).strip('; ')
         rc, out, err = run(repo, [os.path.join(BIN, 'decision'), 'add', '--change', (f'milestone {spec["name"]}: {len(spec["tickets"])} tickets added ({mid})' if into else
@@ -893,7 +899,7 @@ def cmd_add(a):
         write_text(plan_path, insert_section(open(plan_path).read(), mid, render_section(spec, mid, ids, meta, lane=lane), after=into))
         # The ticket files, as approved. With a plan review behind them, their digest lets bin/review skip the
         # per-ticket plan review while a file is unchanged; an Express ticket is never plan-reviewed (state `lanes`).
-        reviewed, written = {}, status['review'].get('path') or lane['lane'] == 'express'
+        reviewed, written = {}, status['review'].get('path') or lane['lane'] in lib.FAST_LANES
         for t in spec['tickets'] if written else []:
             tf = lib.pdir(repo, 'tickets', ids[t['slug']] + '.md')
             if not os.path.exists(tf):
@@ -927,7 +933,8 @@ def cmd_add(a):
                 s['sizes'][ids[t['slug']]] = units(t.get('estimate', 1))
             if reviewed: s.setdefault('plan_reviewed', {}).update(reviewed)
             for t in spec['tickets']:
-                if lane['lane'] == 'express' or t.get('express') is True: s.setdefault('lanes', {})[ids[t['slug']]] = 'express'
+                if lane['lane'] in lib.FAST_LANES or t.get('express') is True:
+                    s.setdefault('lanes', {})[ids[t['slug']]] = lane['lane'] if lane['lane'] in lib.FAST_LANES else 'express'
             (s.get('proposed_milestones') or {}).pop(mid, None)
             return apply_schedule(s)
 

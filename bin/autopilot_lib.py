@@ -1267,7 +1267,8 @@ MAX_TICKET_TOUCHES = 8       # files or modules one ticket may change
 # all of that kind: no size cap and no `touches` count cap. A mixed ticket declares `lines` (the lines someone has to
 # think about) and `mechanical_lines` (the rest): only `lines` counts. The plan review checks the claim.
 # Lanes (2026-11-25): the process is sized to the work before anything else runs (`spec_lane`, bin/milestone add).
-LANES = ('express', 'standard', 'full')
+LANES = ('direct', 'express', 'standard', 'full')
+FAST_LANES = ('direct', 'express')  # one ticket, a Tier 1 implementer, no pre-mortem and no plan review
 EXPRESS_MAX_LINES = 600      # non-mechanical changed lines of the whole spec
 STANDARD_MAX_TICKETS = 5
 # A risk flag forces the Full lane whatever the size. `risk` in the spec declares them ([] when none applies; a spec
@@ -1289,6 +1290,10 @@ RISK_FLAGS = {
 def spec_lane(spec):
     """The lane of a milestone spec (or of a batch of tickets): how much process the work gets.
 
+      direct    never computed: the owner's choice for a change that qualifies for Express (2026-11-29). Most of the
+                work stays with one Tier 1 model: it implements, ONE Tier 1 reviewer of another vendor reads the
+                diff once, the same implementer applies that review's findings, and the full checks decide. No
+                second review. Needs `"lane": "direct"` and `"lane_why"`; refused while a risk flag is active.
       express   at most EXPRESS_MAX_LINES non-mechanical lines in all, every ticket sized in `lines`, no risk flag:
                 one ticket, one worktree, one Tier 1 implementer, the full checks, two Tier 1 reviewers of two
                 vendors on the final diff in parallel. No pre-mortem, no plan review.
@@ -1356,8 +1361,8 @@ def spec_lane(spec):
                 errors.append('lane %r is refused: %s' % (want, why[0]))
             elif not str(spec.get('lane_why') or '').strip():
                 errors.append('lane %r is lighter than the computed lane %r: give the owner\'s reason in "lane_why"' % (want, computed))
-            elif want == 'express' and unsized:
-                errors.append('lane express needs `lines` on every ticket (missing: %s)' % ', '.join(unsized))
+            elif want in FAST_LANES and unsized:
+                errors.append('lane express or direct needs `lines` on every ticket (missing: %s)' % ', '.join(unsized))
             else:
                 lane = want; why.append('lane lowered to %s in the spec: %s' % (want, str(spec['lane_why']).strip()))
     return {'lane': lane, 'computed': computed, 'why': why, 'lines': lines, 'mechanical_lines': mech,
