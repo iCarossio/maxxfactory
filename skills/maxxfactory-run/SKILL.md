@@ -142,6 +142,8 @@ The user is away, so you take decisions the plan did not foresee. Each one must 
 
 **Linear is the restart source.** At every phase change keep Linear in sync: ticket status, a short status comment on in-flight tickets (stage, worktree, round, model), and a project-level "handoff / resume point" comment (done, in flight, next in order, where state.json lives, decisions). Secrets are never written to Linear.
 
+**Changing coordinator on purpose** (another session, account, harness or model; this session close to the end of its context or quota): `/maxxfactory-handoff`. `bin/handoff check` lists what must be settled or written down first, `bin/handoff prompt` prints the prompt for the next session and refuses while a `BLOCK` line is left; after it you stop acting on the project. The clock is not stopped.
+
 A new coordinator session first restarts the pipeline (`bgrun ls`; if `pipeline` is not running, start it as in Setup step 8, and `wait-approval` again): it dispatches again the runs and the check + review jobs that died with the old session, and merges nothing. For a ticket outside the clock, whose model run died with the old session (no process for it in `ps`): `rebase-wt`, then a new round whose findings say "the previous round was interrupted, not rejected: keep the correct partial work in the tree and finish". Count it as a round. After switching accounts, cooldowns recorded under the old account are stale: `reset` + `smoke`. Run `bin/run-model whoami --record` first: a new session may run on another account, which then becomes the protected one (the previous one is an ordinary account again).
 
 ## Parallelism

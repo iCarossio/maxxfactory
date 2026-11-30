@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""handoff: hand a run over to another coordinator session, with nothing left in the head of the one that leaves.
+
+  handoff check [--carry <KEY> "<text>"]...
+        every gap between the run and a clean handoff, one line each. Exit 1 while a BLOCK line is left.
+  handoff prompt [--carry <KEY> "<text>"]... [--note "<text>"]... [--linear <url>|none]
+        the same check; refused (exit 1) while a BLOCK line is left. Else writes .maxxfactory/handoff.md, records
+        state.json `handoff` and prints the prompt to paste into the next coordinator session.
+  handoff show
+        the last prompt written, with its age (read by /maxxfactory-continue).
+
+Rule (2026-11-29): a coordinator changes (another session, account, harness or model) only on a state the next one
+can take without asking anything. What a script can see is checked here; what only the leaving coordinator knows is
+written down or the handoff is refused.
+  BLOCK decisions    an entry of the decision log is pending or malformed          -> bin/decision pending
+  BLOCK git          a merge, rebase or cherry-pick is in progress in the repo     -> finish or abort it
+  BLOCK merge        approved tickets not merged while `auto_merge` is off         -> bin/pipeline merge
+  BLOCK push         `push` is on and the project branch has commits not pushed    -> git push
+  BLOCK linear       (prompt only) the project is in Linear and no --linear given  -> post the handoff comment, pass its url
+  BLOCK <ISSUE>      a ticket in triage or stuck, or driven by hand (any stage the clock does not drive): only this
+                     session knows what it was doing                               -> settle it, or --carry <ISSUE> "..."
+  BLOCK repo         uncommitted changes in the main checkout                      -> commit them, or --carry repo "..."
+  BLOCK <worktree>   a worktree that holds work and belongs to no ticket in flight -> bin/gc, or --carry <name> "..."
+`--carry` never hides a line: the text is printed in the prompt under "Carried over", for the next coordinator.
+The other four are never carried: each is one command away from done. `--linear none` is for a project without Linear
+access in this session; the prompt then says that no handoff comment exists.
+The clock is not stopped and no run is killed: tickets keep moving while the coordinator changes. Nothing is merged,
+pushed, committed or removed by this script.
+Repo: nearest .maxxfactory/state.json above the current directory, or $AUTOPILOT_REPO.
+"""
+import datetime as dt, os, subprocess, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import autopilot_lib as lib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+NEVER_CARRIED = ('decisions', 'git', 'merge', 'push', 'linear')
+
+
+def sh(repo, *argv):
+    p = subprocess.run(list(argv), cwd=repo, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                       env=dict(os.environ, AUTOPILOT_REPO=repo))
+    return p.returncode, (p.stdout or '').strip(), (p.stderr or '').strip()
+
+
+def parse(a):
+    carry, notes, linear, i = {}, [], None, 0
+    while i < len(a):
+        if a[i] == '--carry' and i + 2 < len(a) and a[i + 2].strip():
+            carry[a[i + 1]] = a[i + 2].strip(); i += 3
+        elif a[i] == '--note' and i + 1 < len(a) and a[i + 1].strip():
+            notes.append(a[i + 1].strip()); i += 2
+        elif a[i] == '--linear' and i + 1 < len(a):
+            linear = a[i + 1].strip(); i += 2
+        else:
+            sys.exit('handoff: unknown or incomplete argument %r\n%s' % (a[i], __doc__))
+    bad = [k for k in carry if k in NEVER_CARRIED]
+    if bad:
+        sys.exit('handoff: %s cannot be carried: fix it (see `handoff check`)' % ', '.join(bad))
+    return carry, notes, linear
+
+
+def gaps(repo, st):
+    """[(key, what, fix)] for everything that stands between the run and a clean handoff."""
+    out = []
+    pcfg = st.get('pipeline') or {}
+    inflight, _ = lib.open_tickets(st)
+    plan = os.environ.get('AUTOPILOT_PLAN') or os.path.join(repo, 'PLAN.md')
+    if os.path.exists(plan):
+        rc, o, e = sh(repo, os.path.join(HERE, 'decision'), 'check')
+        if rc != 0:
+            out.append(('decisions', 'the decision log has a pending or malformed entry', 'bin/decision pending, then `decision synced`'))
+    gd = lib.git(repo, 'rev-parse', '--git-dir').stdout.strip()
+    gd = gd if os.path.isabs(gd) else os.path.join(repo, gd)
+    busy = [n for n in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply') if os.path.exists(os.path.join(gd, n))]
+    if busy:
+        out.append(('git', 'a git operation is in progress in the repo (%s)' % ', '.join(busy), 'finish it or abort it'))
+    if not pcfg.get('auto_merge'):
+        ap = sorted(t for t, v in inflight.items() if isinstance(v, dict) and v.get('stage') == 'approved')
+        if ap:
+            out.append(('merge', '%d approved, not merged (%s)' % (len(ap), ', '.join(ap)), 'bin/pipeline merge <ISSUE> "<subject>" "<body>"'))
+    branch = st.get('branch')
+    if st.get('push') and branch:
+        up = lib.git(repo, 'rev-parse', '--abbrev-ref', '%s@{upstream}' % branch)
+        if up.returncode != 0:
+            out.append(('push', 'the project branch %s has no upstream while `push` is on' % branch, 'git push -u origin %s' % branch))
+        else:
+            n = int(lib.git(repo, 'rev-list', '--count', '%s..%s' % (up.stdout.strip(), branch)).stdout.strip() or 0)
+            if n:
+                out.append(('push', '%d commit(s) of %s are not pushed' % (n, branch), 'git push'))
+    owner = lib.owner_waits(st)
+    for t, v in sorted(inflight.items()):
+        stage = v.get('stage', '?') if isinstance(v, dict) else '?'
+        if t in owner:
+            continue
+        if stage in ('triage', 'stuck'):
+            why = str(v.get('why', ''))[:160]
+            out.append((t, '%s is in %s%s' % (t, stage, (': ' + why) if why else ''),
+                        'settle it (bin/pipeline fix | retry | merge), or --carry %s "<what you found and what you would do>"' % t))
+        elif stage not in lib.PIPELINE_DRIVEN and stage != 'approved':
+            out.append((t, '%s is driven by hand (stage %s): nothing on disk says what it waits for' % (t, stage),
+                        'put it back under the clock, or --carry %s "<what was done, what is left, where>"' % t))
+    dirty = [l for l in lib.git(repo, 'status', '--porcelain').stdout.splitlines()
+             if l.strip() and not l[3:].strip('"').startswith(lib.IGNORE_PREFIXES)]
+    if dirty:
+        out.append(('repo', '%d uncommitted change(s) in the main checkout (%s%s)' % (
+            len(dirty), ', '.join(l[3:] for l in dirty[:4]), ', ...' if len(dirty) > 4 else ''),
+            'commit them on the project branch, or --carry repo "<whose they are and why they stay>"'))
+    for act, what, why in lib.gc_worktrees(repo, dry=True):
+        if act == 'orphan':
+            name = os.path.basename(what)
+            out.append((name, 'worktree %s holds work and is not in flight (%s)' % (what, why.split(':')[0]),
+                        'bin/gc after merging or removing it, or --carry %s "<what it holds>"' % name))
+    return out
+
+
+def report(repo, st, carry, linear=None, need_linear=False):
+    """Prints the BLOCK and CARRY lines; returns (blocks, carried [(key, what, text)])."""
+    found = gaps(repo, st)
+    if need_linear and st.get('project_id') and not str(st['project_id']).startswith('<') and not linear:
+        found.append(('linear', 'the project is in Linear and no handoff comment was named',
+                      'post the project-level "handoff / resume point" comment, then --linear <its url> (or --linear none)'))
+    keys = {k for k, _, _ in found}
+    unknown = [k for k in carry if k not in keys]
+    blocks, carried = [], []
+    for k, what, fix in found:
+        if k in carry:
+            carried.append((k, what, carry[k]))
+            print('CARRY %s: %s' % (k, carry[k]))
+        else:
+            blocks.append((k, what, fix))
+            print('BLOCK %s: %s -> %s' % (k, what, fix))
+    for k in unknown:
+        print('NOTE --carry %s names nothing that is open: kept as a note' % k)
+        carried.append((k, '', carry[k]))
+    return blocks, carried
+
+
+def prompt_text(repo, st, carried, notes, linear):
+    rs = lib.run_state(repo, st)
+    now = dt.datetime.now().astimezone()
+    home = os.path.dirname(HERE)
+    rc, status, _ = sh(repo, os.path.join(HERE, 'pipeline'), 'status')
+    _, head, _ = sh(repo, 'git', 'log', '-1', '--format=%h %s', st.get('branch') or 'HEAD')
+    clock = lib.clock_alive(repo)
+    jobs = lib.live_bg_jobs(repo)
+    inflight, queue = lib.open_tickets(st)
+    L = []
+    L.append('# Handoff: %s' % (st.get('project') or os.path.basename(repo)))
+    L.append('')
+    L.append('You take over as the coordinator of a maxxfactory run that is already set up. The previous coordinator '
+             'stopped acting on %s and will not touch the project again: from now on you are the only one who merges, '
+             'fixes, edits the state or talks to the owner about it.' % now.strftime('%Y-%m-%d %H:%M %Z'))
+    L.append('')
+    L.append('## Do this, in this order')
+    L.append('')
+    L.append('1. `cd %s`' % repo)
+    L.append('2. Invoke the skill `maxxfactory-continue` (`/maxxfactory-continue`) and follow every step of it. In a '
+             'harness without skills, read `%s` in full, then `%s`.' % (
+                 os.path.join(home, 'skills', 'maxxfactory-continue', 'SKILL.md'), os.path.join(home, 'skills', 'maxxfactory-run', 'SKILL.md')))
+    L.append('3. Read "Carried over" below before you act on a ticket it names: it is the only place where that knowledge exists.')
+    L.append('4. Ask no setup question again and re-decide nothing that the decision log records. `%s` holds the scripts.' % HERE)
+    L.append('')
+    L.append('## State at the handoff')
+    L.append('')
+    L.append('- Branch `%s`, last commit `%s`, push %s.' % (st.get('branch') or '?', head or '?', 'on' if st.get('push') else 'off'))
+    L.append('- %d in flight, %d queued, %d done. Tier profile: %s.' % (len(inflight), len(queue), len(st.get('done') or []), st.get('tier_profile') or 'standard'))
+    if linear and linear != 'none':
+        L.append('- Linear handoff comment: %s' % linear)
+    elif st.get('project_id') and not str(st['project_id']).startswith('<'):
+        L.append('- No Linear handoff comment was posted for this handoff: this file is the resume point.')
+    if clock:
+        L.append('- The pipeline clock is running. Never start a second one (`bin/bgrun ls`). If it belongs to the '
+                 'previous session it can die when that session closes: `/maxxfactory-continue` step 5 restarts it, '
+                 'and the runs that died with it are dispatched again from their worktrees.')
+    else:
+        L.append('- The pipeline clock is not running: `/maxxfactory-continue` step 5 starts it.')
+    if jobs:
+        L.append('- Background jobs of the previous session still alive: %s. Their result reaches nobody once that '
+                 'session closes: read their logs in `.maxxfactory/out/`, or start them again under `bin/bgrun`.' % ', '.join(jobs))
+    L.append('')
+    L.append('```')
+    L.append(status or rs['line'])
+    L.append('```')
+    L.append('')
+    L.append('## Carried over (known only to the previous coordinator)')
+    L.append('')
+    if not carried and not notes:
+        L.append('Nothing: every ticket is under the clock, the checkout is clean and no worktree is left without a ticket.')
+    for k, what, text in carried:
+        L.append('- **%s**%s: %s' % (k, (' (%s)' % what) if what else '', text))
+    for n in notes:
+        L.append('- %s' % n)
+    L.append('')
+    od = lib.pdir(repo, 'owner-decisions.md')
+    asks = [l.strip() for l in open(od).read().splitlines() if l.strip()] if os.path.exists(od) else []
+    waits = rs.get('owner') or {}
+    if asks or waits:
+        L.append('## Open with the owner')
+        L.append('')
+        L += ['- %s' % l.lstrip('- ') for l in asks]
+        by = {}
+        for t, r in waits.items():
+            by.setdefault(r, []).append(t)
+        L += ['- waits on the owner: %s (%s)' % (r, ', '.join(ts)) for r, ts in by.items()]
+        L.append('')
+    al = lib.alerts(repo)
+    if al:
+        L.append('## Alerts the owner has not been told about')
+        L.append('')
+        L += ['- %s' % lib.alert_line(x) for x in al]
+        L.append('')
+    return '\n'.join(L).rstrip() + '\n'
+
+
+def main(a):
+    if not a or a[0] not in ('check', 'prompt', 'show'):
+        print(__doc__); return 0 if a and a[0] in ('-h', '--help') else 2
+    repo = lib.find_repo()
+    path = lib.pdir(repo, 'handoff.md')
+    if a[0] == 'show':
+        if not os.path.exists(path):
+            print('handoff: none written for this project'); return 1
+        age = (dt.datetime.now().timestamp() - os.stat(path).st_mtime) / 60
+        print('handoff written %d min ago (%s)\n' % (age, path))
+        print(open(path).read().rstrip())
+        return 0
+    carry, notes, linear = parse(a[1:])
+    st = lib.load_state(repo)
+    blocks, carried = report(repo, st, carry, linear, need_linear=a[0] == 'prompt')
+    if a[0] == 'check':
+        if st.get('project_id') and not str(st['project_id']).startswith('<'):
+            print('TODO post the project-level "handoff / resume point" comment in Linear; `handoff prompt` asks for its url (--linear)')
+        print('handoff: %s' % ('%d BLOCK line(s) left' % len(blocks) if blocks else 'clean, %d carried' % len(carried)))
+        return 1 if blocks else 0
+    if blocks:
+        print('handoff: refused, %d BLOCK line(s) left. No prompt written.' % len(blocks))
+        return 1
+    text = prompt_text(repo, st, carried, notes, linear)
+    with open(path, 'w') as f:
+        f.write(text)
+
+    def rec(s):
+        ca = s.get('coordinator_account') or {}
+        s['handoff'] = {'at': lib.now().isoformat(), 'from': ca or None, 'linear': linear or None,
+                        'carried': [k for k, _, _ in carried], 'notes': len(notes)}
+    lib.update_state(repo, rec)
+    print(text.rstrip())
+    print('\n(written to %s)' % path)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

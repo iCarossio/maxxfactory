@@ -1632,4 +1632,32 @@ check "tier profile standard: the default roles" "$(TP $E2)" "[2] [2] [2] [2] [0
 E2S '"queue": [], "inflight": {}, "tier_profile": "max"'
 check "tier profile max: Tier 1 implements, fixes and reviews in this project; planning stays Tier 0 first; another project is untouched" "$(TP $E2) | $(TP $SCR/repo3)" "[1] [1] [1] [1] [0, 1] | [2] [2] [2] [2] [0, 1]"
 check "templates: a new project starts on the standard profile with auto merge and auto start on" "$(J $H/templates/state.json "d['tier_profile'], d['pipeline']")" "standard {'auto_merge': True, 'auto_start': True}"
+echo "--- handoff: a coordinator leaves only on a state the next one can take without a question"
+HO=$SCR/ho; mkdir -p $HO/.maxxfactory/pipeline && (cd $HO && git init -q -b main && echo x > a && git add a && git -c user.email=t@t -c user.name=t commit -qm init)
+HOS() { printf '{"project": "Demo", "branch": "main", "done": ["D1"], "queue": ["Q1"], %s}\n' "$1" > $HO/.maxxfactory/state.json; }
+HOX() { (cd $HO && ETA_LOAD=0 $H/bin/handoff "$@" 2>&1; echo "rc=$?"); }
+HOS '"push": true, "pipeline": {}, "inflight": {"T1": {"stage": "triage", "round": 5, "why": "review not converging"}, "H1": {"stage": "hold"}, "A1": {"stage": "approved", "round": 1}, "R1": {"stage": "review", "round": 2}}'
+echo y > $HO/b; git -C $HO worktree add -q -b maxxfactory/Z9 $SCR/ho-wt/Z9 main; echo w > $SCR/ho-wt/Z9/w.txt
+OUT=$(HOX check)
+check "handoff check: approved not merged, commits with no upstream, a triage, a held ticket, the dirty checkout and a stray worktree each block; a ticket under the clock does not" "$(echo "$OUT" | grep -c '^BLOCK merge: 1 approved, not merged (A1)\|^BLOCK push: .*no upstream\|^BLOCK T1: T1 is in triage: review not converging\|^BLOCK H1: H1 is driven by hand (stage hold)\|^BLOCK repo: 1 uncommitted change(s) in the main checkout (b)\|^BLOCK Z9: worktree .*Z9 holds work') $(echo "$OUT" | grep -c 'R1') $(echo "$OUT" | tail -2 | tr '\n' ' ')" "6 0 handoff: 6 BLOCK line(s) left rc=1 "
+OUT=$(HOX prompt --carry T1 "x")
+check "handoff prompt: refused while a BLOCK is left, nothing written; what is one command away from done is never carried" "$(echo "$OUT" | grep -c '^CARRY T1: x\|refused, 5 BLOCK line(s) left\|^rc=1') $(test -e $HO/.maxxfactory/handoff.md && echo written || echo none) $(HOX prompt --carry merge "later" | grep -c 'merge cannot be carried\|^rc=1')" "3 none 2"
+touch $HO/.git/MERGE_HEAD
+check "handoff check: a git operation in progress in the repo blocks" "$(HOX check | grep -c '^BLOCK git: .*MERGE_HEAD')" "1"
+rm $HO/.git/MERGE_HEAD
+HOS '"push": false, "project_id": "p-1", "pipeline": {"auto_merge": true}, "owner_wait": {"Q1": "sign the copy"}, "inflight": {"T1": {"stage": "triage", "round": 5, "why": "review not converging"}, "H1": {"stage": "hold"}, "A1": {"stage": "approved", "round": 1}}'
+CARRY=(--carry T1 "finding 3 is wrong, see out/T1-review-5.md" --carry H1 "manual pass half done" --carry repo "the owner's scratch file" --carry Z9 "a spike, keep")
+OUT=$(HOX prompt "${CARRY[@]}")
+check "handoff prompt: a project in Linear needs the url of the handoff comment" "$(echo "$OUT" | grep -c '^BLOCK linear: \|^rc=1') $(test -e $HO/.maxxfactory/handoff.md && echo written || echo none)" "2 none"
+OUT=$(HOX prompt "${CARRY[@]}" --note "the lint check flakes once in five" --linear https://linear.example/c1)
+check "handoff prompt: the next coordinator gets the entry point, the verdict, every carried text, the notes, the owner's open items and the Linear comment" "$(echo "$OUT" | grep -c '^# Handoff: Demo\|Invoke the skill .maxxfactory-continue.\|^RUN: \|^- \*\*T1\*\* (T1 is in triage: review not converging): finding 3 is wrong, see out/T1-review-5.md\|^- \*\*H1\*\* .*: manual pass half done\|^- \*\*repo\*\* .*scratch file\|^- \*\*Z9\*\* .*: a spike, keep\|^- the lint check flakes once in five\|^- waits on the owner: sign the copy (Q1)\|^- Linear handoff comment: https://linear.example/c1\|^rc=0')" "11"
+check "handoff prompt: written to the project, recorded in the state, shown again by show" "$(cmp -s <(echo "$OUT" | sed -n '/^# Handoff/,/^(written to/p' | sed '$d' | sed '$d') $HO/.maxxfactory/handoff.md && echo same) $(J $HO/.maxxfactory/state.json "sorted(d['handoff']['carried']), d['handoff']['linear'], d['handoff']['notes']") $(HOX show | grep -c '^handoff written 0 min ago\|^# Handoff: Demo\|^rc=0')" "same ['H1', 'T1', 'Z9', 'repo'] https://linear.example/c1 1 3"
+check "handoff: nothing is merged, removed, committed or stopped by the script" "$(cat $HO/b) $(cat $SCR/ho-wt/Z9/w.txt) $(git -C $HO log --oneline | wc -l | tr -d ' ') $(J $HO/.maxxfactory/state.json "sorted(d['inflight'])")" "y w 1 ['A1', 'H1', 'T1']"
+check "handoff prompt --linear none: said in the prompt" "$(HOX prompt "${CARRY[@]}" --linear none | grep -c 'No Linear handoff comment was posted\|^rc=0')" "2"
+rm $HO/b; git -C $HO worktree remove --force $SCR/ho-wt/Z9; git -C $HO branch -q -D maxxfactory/Z9
+HOS '"pipeline": {"auto_merge": true}, "inflight": {"R1": {"stage": "review", "round": 2}}'
+check "handoff: a run fully under the clock is clean, and the prompt says nothing was carried" "$(HOX check | tr '\n' ' ') $(HOX prompt | grep -c '^Nothing: every ticket is under the clock')" "handoff: clean, 0 carried rc=0  1"
+printf '# Plan\n' > $HO/PLAN.md; (cd $HO && $H/bin/decision add --change "a -> b" --source 'user:"do b"' --by owner --linear pending >/dev/null 2>&1); git -C $HO add PLAN.md; git -C $HO -c user.email=t@t -c user.name=t commit -qm plan
+check "handoff check: a decision not mirrored blocks" "$(HOX check | grep -c '^BLOCK decisions: ')" "1"
+check "handoff: the run may call it without a prompt, and continue reads it" "$(grep -c 'bin/handoff \*' $H/templates/permissions.json) $(grep -c 'bin/handoff show' $H/skills/maxxfactory-continue/SKILL.md)" "2 1"
 echo "=== $PASS passed, $FAIL failed"

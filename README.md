@@ -21,6 +21,7 @@ Skills for Claude Code (or any harness that reads `~/.claude/skills`):
 | `/maxxfactory-plan-more` | when the project grows | plans more work for an existing project, from new scope or from parked ideas. Sizes it first and gives it a lane: Direct or Express for a small change with no risk flag (no pre-mortem, no plan review), Standard (plan review only), Full (pre-mortem and plan review). Tickets or a QA pass join a current milestone, or a new milestone is added with its KPIs. Nothing is created before your approval |
 | `/maxxfactory-run` | per project, for hours | runs the tickets: plan, review the plan (unless its text was already reviewed), implement, review the code, repeat until approved, one commit per ticket, Linear kept up to date; every update shows the bars and the ETA, what would accelerate the run and what it needs you to decide |
 | `/maxxfactory-continue` | after a session ends | resumes a run where it stopped, without setup questions |
+| `/maxxfactory-handoff` | when the coordinator changes | puts the run in a state the next coordinator session can take without a question, and prints the prompt to paste into it. The pipeline keeps running |
 | `/maxxfactory-idea` | any time | parks your quick ideas, verbatim, in an "Ideas (unscheduled)" milestone, out of every ETA, until you promote them |
 | `/maxxfactory-status` | any time | every configured model, its subscription, the share of its 5-hour, weekly and monthly quota used, and when each resets |
 | `/maxxfactory-usage` | any time | tokens consumed, in total and per harness, today, over the last 7 days and the last 30 days |
@@ -47,7 +48,7 @@ maxxfactory exists because cheap models write good code when the work is planned
 - **Adversarial review.** No model reviews its own work: the implementer of a ticket never reviews it, and the planner's vendor never reviews the plan. Enforced in code.
 - **Measurable and atomic tickets.** One ticket is one concern, about 400 changed lines at most (mechanical lines aside), one commit, with the files it touches declared so parallel tickets never collide. Bigger is split, tiny is grouped.
 - **Model convergence.** A ticket loops implement → review → fix until the reviewer approves. After round 3 the implementer is escalated (a fresh Tier 2 model, or one tier up for a project pinned to Tier 3) instead of looping on the same mistakes. A ticket past round 5 is named in every update with the choice it needs: split it, raise its tier, cut the criterion that does not converge, or drop it. A review counts only if it parses, did not touch the code, and an "approve" carries no blocking finding.
-- **Long autonomous sessions.** A run lasts hours with you away. State lives on disk and in Linear, not in the conversation, so a new or compacted session resumes exactly (`/maxxfactory-continue`). Every change of plan is logged with its source (`bin/decision`). You are interrupted for a CRITICAL alert, and asked the decisions that only you can take (`ASK OWNER:` lines of `bin/eta`).
+- **Long autonomous sessions.** A run lasts hours with you away. State lives on disk and in Linear, not in the conversation, so a new or compacted session resumes exactly (`/maxxfactory-continue`), and a coordinator that leaves on purpose first writes down what only it knows (`/maxxfactory-handoff`). Every change of plan is logged with its source (`bin/decision`). You are interrupted for a CRITICAL alert, and asked the decisions that only you can take (`ASK OWNER:` lines of `bin/eta`).
 - **Extra credits last.** Credits the owner already holds on an account, and declares (`bin/harness credits`), are used only when a ticket has no healthy model of its tier left, and each use is logged. They never pay for planning. Nothing is ever bought.
 - **Spend what you pay for, never more.** Inside a tier, models are drawn by the credit left on each subscription, so every plan is used before its reset. Quota resets are reused the minute they happen; credits are never bought.
 
@@ -127,6 +128,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/idea` | parks, lists and promotes ideas in the "Ideas (unscheduled)" milestone |
 | `bin/eta` | progress bar and ETA of the project (`-v` adds the schedule), from the project's measured ticket durations and corrected by the schedule's own track record; then what to re-plan, what would accelerate the run and what to ask the owner |
 | `bin/eta-guard` | Claude Code Stop hook: while a run is active, a message that lacks the bar and ETA of any unfinished milestone is sent back with them (`install`, `uninstall`, `status`) |
+| `bin/handoff` | hands a run to another coordinator session: `check` lists what must be settled or written down first, `prompt` prints the prompt for the next session (refused while a `BLOCK` line is left), `show` prints the last one |
 | `bin/decision` | the sourced decision log in `PLAN.md` |
 | `bin/state` | locked edits of `.maxxfactory/state.json` |
 | `bin/alert` | lists, raises and resolves CRITICAL alerts |
@@ -152,7 +154,7 @@ git clone https://github.com/iCarossio/maxxfactory
 cd maxxfactory && ./install.sh
 ```
 
-`install.sh` symlinks the ten skills into `~/.claude/skills` (`--agents` also links them into `~/.agents/skills`, for other harnesses that read the Agent Skills layout) and creates `~/.config/maxxfactory/` (`--import <models.json>` starts from an existing roster).
+`install.sh` symlinks the eleven skills into `~/.claude/skills` (`--agents` also links them into `~/.agents/skills`, for other harnesses that read the Agent Skills layout) and creates `~/.config/maxxfactory/` (`--import <models.json>` starts from an existing roster).
 
 The links are absolute paths into this clone. **If you move or rename the clone, run `./install.sh` again**: the old links dangle and the skills (`/maxxfactory-continue` and the others) silently disappear from Claude Code.
 
