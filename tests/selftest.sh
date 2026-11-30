@@ -1660,4 +1660,39 @@ check "handoff: a run fully under the clock is clean, and the prompt says nothin
 printf '# Plan\n' > $HO/PLAN.md; (cd $HO && $H/bin/decision add --change "a -> b" --source 'user:"do b"' --by owner --linear pending >/dev/null 2>&1); git -C $HO add PLAN.md; git -C $HO -c user.email=t@t -c user.name=t commit -qm plan
 check "handoff check: a decision not mirrored blocks" "$(HOX check | grep -c '^BLOCK decisions: ')" "1"
 check "handoff: the run may call it without a prompt, and continue reads it" "$(grep -c 'bin/handoff \*' $H/templates/permissions.json) $(grep -c 'bin/handoff show' $H/skills/maxxfactory-continue/SKILL.md)" "2 1"
+echo "--- no ticket outside a milestone: created filed, loose ones named, ranked and filed"
+UF=$SCR/uf; mkdir -p $UF/.maxxfactory/tickets && (cd $UF && git init -q -b main && cp $H/templates/PLAN.md PLAN.md && git add -A && git -c user.email=t@t -c user.name=t commit -qm init)
+cat > $UF/.maxxfactory/state.json <<'JSON'
+{"project": "U", "project_id": "proj-u", "team": "ENG", "branch": "main", "done": ["U-3"], "queue": ["U-1", "U-2", "U-9"], "inflight": {},
+ "milestones": [{"id": "core", "name": "Core", "linear_id": "lu1", "issues": ["U-1", "U-2"]}, {"id": "polish", "name": "Polish", "linear_id": "lu2", "issues": ["U-3"]}],
+ "blockers": {"U-9": ["U-1"], "U-2": ["U-1"]}, "ideas": {"issues": ["U-20"], "linear_milestone_id": "lu-ideas"}}
+JSON
+printf 'Touches: src/api/a.py, src/api/b.py\n' > $UF/.maxxfactory/tickets/U-2.md; printf 'Touches: src/api/b.py\n' > $UF/.maxxfactory/tickets/U-9.md
+python3 - <<PY
+import json
+I = lambda n, **k: dict({'id': 'u%d' % n, 'identifier': 'U-%d' % n, 'title': 't%d' % n, 'projectId': 'proj-u'}, **k)
+json.dump({'team': 'ENG', 'project_id': 'proj-u', 'relations': [], 'updates': [],
+           'milestones': [{'id': 'lu1', 'name': 'Core', 'projectId': 'proj-u'}, {'id': 'lu2', 'name': 'Polish', 'projectId': 'proj-u'}, {'id': 'lu-ideas', 'name': 'Ideas (unscheduled)', 'projectId': 'proj-u'}],
+           'issues': [I(1, projectMilestoneId='lu1'), I(2, projectMilestoneId='lu1'), I(3, projectMilestoneId='lu2', state='completed'), I(9), I(10), I(11, projectMilestoneId='lu2'),
+                      I(12, state='canceled'), I(20, projectMilestoneId='lu-ideas')]}, open('$SCR/lin-u.json', 'w'))
+PY
+python3 $H/tests/fake_linear.py $SCR/lin-u.json $SCR/lin-u.port & UPID=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s $SCR/lin-u.port ] && break; sleep 0.3; done
+UM() { (cd $UF && LINEAR_API_URL=http://127.0.0.1:$(cat $SCR/lin-u.port)/graphql LINEAR_API_KEY=fake-key AUTOPILOT_REPO=$UF ETA_LOAD=0 $H/bin/milestone "$@" 2>&1; echo "rc=$?"); }
+check "lib: an open ticket in no milestone is unfiled; a state without milestones is one implicit milestone" "$(cd $UF && python3 -c "
+import os,sys,json;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as l;s=json.load(open('.maxxfactory/state.json'));print(l.unfiled_tickets(s), l.unfiled_tickets(dict(s, milestones=[])))")" "['U-9'] []"
+check "eta: a loose ticket is a REPLAN line that names it and the command" "$(cd $UF && AUTOPILOT_REPO=$UF ETA_LOAD=0 $H/bin/eta | grep -c 'REPLAN: 1 ticket(s) in no milestone (U-9): .*bin/milestone file')" "1"
+OUT=$(UM unfiled)
+check "unfiled: the loose ticket with the milestones ranked (its blocker and a shared file put Core first), exit 1" "$(echo "$OUT" | grep -c '^UNFILED U-9: in no milestone') $(echo "$OUT" | grep -m1 'FIT ' | grep -c 'FIT core (Core) score 5: blocked by U-1; shares 1 touched path(s); open') $(echo "$OUT" | grep -c 'FIT polish (Polish) score 0: finished: filing reopens it') $(echo "$OUT" | tail -1)" "1 1 1 rc=1"
+OUT=$(UM unfiled --from-linear)
+check "unfiled --from-linear: issues created by hand are found (no milestone, or unknown to the state); done, canceled and ideas are not" "$(echo "$OUT" | grep '^UNFILED' | tr '\n' '|')" "UNFILED U-9: in no milestone|UNFILED U-10: in Linear, in no milestone, unknown to the state|UNFILED U-11: in the Linear milestone 'Polish', unknown to the state|"
+OUT=$(UM file U-9)
+check "file without --into: the ranking, nothing changed, exit 2" "$(echo "$OUT" | grep -c 'FIT core\|^nothing filed\|^rc=2') $(J $UF/.maxxfactory/state.json "d['milestones'][0]['issues']")" "3 ['U-1', 'U-2']"
+check "file: a ticket already filed, an idea, an unknown milestone and a missing source are refused" "$(UM file U-1 --into polish --by owner --source 'user:"x"' | grep -c 'INVALID: U-1 already belongs to milestone core') $(UM file U-20 --into core --by owner --source 'user:"x"' | grep -c 'INVALID: U-20 is an idea') $(UM file U-9 --into nope --by owner --source 'user:"x"' | grep -c "INVALID: no milestone 'nope'") $(UM file U-9 --into core | grep -c 'INVALID: --into needs --by')" "1 1 1 1"
+OUT=$(UM file U-9,U-10 --into core --by owner --source 'user:"file them"')
+check "file --into: decision logged, issues moved in Linear, in the milestone and the queue, schedule recomputed" "$(echo "$OUT" | grep -c 'ticket(s) filed in core (D-\|^rc=0') $(grep -c 'U-9, U-10 filed in milestone Core' $UF/PLAN.md) $(J $SCR/lin-u.json "[i.get('projectMilestoneId') for i in d['issues'] if i['identifier'] in ('U-9','U-10')]") $(J $UF/.maxxfactory/state.json "d['milestones'][0]['issues'], d['queue'], d['stages']")" "2 1 ['lu1', 'lu1'] ['U-1', 'U-2', 'U-9', 'U-10'] ['U-1', 'U-10', 'U-2', 'U-9'] [['U-1', 'U-10'], ['U-2', 'U-9']]"
+check "after filing: nothing loose in the state, no REPLAN line" "$(UM unfiled | tail -2 | tr '\n' ' ') $(cd $UF && AUTOPILOT_REPO=$UF ETA_LOAD=0 $H/bin/eta | grep -c 'in no milestone')" "0 ticket(s) to file rc=0  0"
+kill $UPID 2>/dev/null; wait $UPID 2>/dev/null
+echo '{"project": {"name": "P"}, "milestones": [{"name": "M1"}], "tickets": [{"slug": "a", "title": "A", "milestone": "M1", "estimate": 1, "touches": ["a.py"]}, {"slug": "b", "title": "B", "estimate": 1, "touches": ["b.py"]}]}' > $SCR/imp-u.json
+check "linear import: a ticket without a milestone is refused before anything is created" "$($H/bin/linear import $SCR/imp-u.json --team ENG --dry-run 2>&1 | grep -c "tickets in no milestone: \['b'\]")" "1"
 echo "=== $PASS passed, $FAIL failed"

@@ -313,6 +313,9 @@ def cmd_import(a):
     mnames = {m['name'] for m in spec.get('milestones', [])}
     bad_m = [tk['slug'] for tk in spec['tickets'] if tk.get('milestone') and tk['milestone'] not in mnames]
     if bad_m: sys.exit(f'linear import: tickets with an unknown milestone: {bad_m}')
+    # 2026-11-29: a ticket is never created outside a milestone once the file has milestones.
+    no_m = [tk['slug'] for tk in spec['tickets'] if mnames and not tk.get('milestone')]
+    if no_m: sys.exit(f'linear import: tickets in no milestone: {no_m}. Name the milestone each one serves best ("milestone"), or add a milestone for them')
     bad_d = [(tk['slug'], b) for tk in spec['tickets'] for b in tk.get('blocked_by', []) if b not in slugs and not IDENT.match(b)]
     if bad_d: sys.exit(f'linear import: unresolved blocked_by references: {bad_d}')
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))

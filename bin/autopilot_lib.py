@@ -1921,6 +1921,18 @@ def open_tickets(st):
     return inflight, queue
 
 
+def unfiled_tickets(st):
+    """Open tickets (in flight or queued) that belong to no milestone, in a project that has milestones. Rule
+    (2026-11-29): whoever adds a ticket, it joins the milestone it serves best, or a new one; a ticket in no milestone
+    has no bar, no KPI and no ETA of its own. A state without milestones is one implicit milestone: nothing is unfiled."""
+    ms = st.get('milestones') or []
+    if not ms:
+        return []
+    claimed = {t for m in ms for t in m.get('issues', [])}
+    inflight, queue = open_tickets(st)
+    return [t for t in list(inflight) + queue if t not in claimed]
+
+
 def owner_waits(st):
     """{ticket: what the owner must do} for every open ticket that cannot move without the owner: listed in
     state.json `owner_wait` ({ticket: reason}) or `blocked`, or queued behind such a ticket."""

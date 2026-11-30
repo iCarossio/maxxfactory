@@ -18,6 +18,9 @@ and their Linear milestone never gets a target date.
   milestone adopt --id ID --name NAME --issues ENG-1,ENG-2,... [--linear-id ID | --create-linear]
                 [--origin plan|extension] [--premortem PATH] [--plan-review PATH] --by <who> --source <kind:ref> [--dry-run]
   milestone recompute [--from-linear] [--dry-run]
+  milestone unfiled [--from-linear]     open tickets in no milestone, each with the milestones ranked for it (exit 1 if any)
+  milestone file <ISSUE,...> [--into ID] --by <who> --source <kind:ref> [--why "..."] [--no-linear] [--dry-run]
+                                        put existing tickets into a milestone (see "No ticket outside a milestone")
   milestone sync [--decision D-n]... [--dry-run]
   milestone tidy [--dry-run]             delete empty milestones the plan dropped, archive empty autopilot projects, sync ticket states
   milestone proposed [--drop ID]         list (or drop) milestones drafted but not approved; bin/eta shows them
@@ -71,6 +74,19 @@ Express parts (2026-11-25, `lib.express_parts`): a Standard or Full plan keeps i
   told the parts; an unsafe one is a major finding.
   milestone parts <spec.json | tickets.json> [--apply]   the same for a file: prints the parts; --apply rewrites the
   file with them merged (a new project's tickets.json before `bin/linear import`; `seed` then records the lanes).
+No ticket outside a milestone (2026-11-29): whoever adds a ticket (the planner, the coordinator in a re-plan, the
+  owner in Linear), it joins the milestone it serves best; when none fits, a new milestone is planned for it
+  (`add` without "into"). `add` always files its tickets, `bin/linear import` refuses a ticket without "milestone"
+  in a file that has milestones, and `bin/eta` prints a REPLAN line while one is left.
+  unfiled: the open tickets of state.json that are in no milestone; with --from-linear also the open issues of the
+  Linear project that have no milestone there, or that the state does not know (created by hand). Exit 1 if any.
+  file: without --into, prints the milestones ranked for each ticket and changes nothing (exit 2). The ranking is
+  evidence, not the choice: +3 per ticket of the milestone that blocks it or that it blocks, +1 per touched path
+  shared with the milestone's tickets (5 at most), +1 when the milestone is still open. The choice is the milestone
+  whose outcome (its KPIs in PLAN.md) the ticket serves; the ranking settles a tie. With --into: a decision is
+  logged, the issue is moved to the milestone in Linear (unless --no-linear, or the milestone has no Linear id),
+  it joins the milestone's `issues` and the queue, and the schedule is recomputed. A ticket already in a milestone
+  and an idea are refused.
 Rehearsal (2026-11-25): before any model review (b, c) and before an Express approval, the spec must hold
   "rehearsal": {"cmd": "<what was run>", "result": "<what happened: failing checks, counts, files>"}: the planner
   applies the cheapest destructive version of the change in a scratch worktree (`pipeline wt <name> --detach`) and
@@ -1065,6 +1081,108 @@ def cmd_adopt(a):
     print(f'milestone {a.id} adopted ({ck["decision"]}). Next: bin/milestone recompute --from-linear --dry-run, then without --dry-run; bin/milestone sync --decision {ck["decision"]}')
 
 
+def fit(repo, st, t, touches=None):
+    """[(score, milestone id, name, [reasons])] best first: the milestones ranked for ticket `t`."""
+    touches = lib.ticket_touches(repo) if touches is None else touches
+    blockers, done = st.get('blockers') or {}, set(st.get('done') or [])
+    ideas_lid = (st.get('ideas') or {}).get('linear_milestone_id')
+    mine, out = touches.get(t) or [], []
+    for m in st.get('milestones') or []:
+        if ideas_lid and m.get('linear_id') == ideas_lid: continue
+        issues = [x for x in m.get('issues', []) if x != t]
+        up = [b for b in blockers.get(t, []) if b in issues]
+        down = [x for x in issues if t in blockers.get(x, [])]
+        shared = sorted({p for p in mine for x in issues for q in touches.get(x) or [] if lib._overlap(p, q)})
+        is_open = any(x not in done for x in issues)
+        why = ([f'blocked by {", ".join(up)}'] if up else []) + ([f'blocks {", ".join(down)}'] if down else []) \
+            + ([f'shares {len(shared)} touched path(s)'] if shared else []) + (['open'] if is_open else ['finished: filing reopens it'])
+        out.append((3 * (len(up) + len(down)) + min(len(shared), 5) + (1 if is_open else 0), m['id'], m.get('name') or m['id'], why))
+    return sorted(out, key=lambda r: -r[0])
+
+
+def fit_lines(repo, st, t, touches=None):
+    rows = fit(repo, st, t, touches)
+    lines = [f'  FIT {mid} ({name}) score {sc}: {"; ".join(why)}' for sc, mid, name, why in rows[:4]]
+    if not rows or rows[0][0] <= 1:
+        lines.append('  no milestone fits by dependency or files: choose by outcome (the KPIs in PLAN.md), or plan a new milestone for it')
+    return lines
+
+
+def cmd_unfiled(a):
+    repo = lib.find_repo(); st = lib.load_state(repo)
+    touches = lib.ticket_touches(repo)
+    found = [(t, 'in no milestone') for t in lib.unfiled_tickets(st)]
+    if a.from_linear:
+        pid = st.get('project_id') or die('state.json has no project_id')
+        by_name = {m.get('name'): m for m in st.get('milestones') or []}
+        known = set(scope_of(st)) | set(st.get('done') or []) | idea_issues(st)
+        ideas_name = next((n for n, m in by_name.items() if m.get('linear_id') and m['linear_id'] == (st.get('ideas') or {}).get('linear_milestone_id')), None)
+        for i in linear(repo).project_issues(pid, with_relations=False):
+            ident, ms = i['identifier'], (i.get('projectMilestone') or {}).get('name')
+            if (i.get('state') or {}).get('type') in ('completed', 'canceled') or ident in idea_issues(st): continue
+            if ms and ms == ideas_name: continue
+            if not ms and not any(ident == t for t, _ in found):
+                found.append((ident, 'in Linear, in no milestone' + ('' if ident in known else ', unknown to the state')))
+            elif ms and ident not in known:
+                found.append((ident, f'in the Linear milestone {ms!r}, unknown to the state'))
+    for t, what in found:
+        print(f'UNFILED {t}: {what}')
+        for l in fit_lines(repo, st, t, touches): print(l)
+    print(f'{len(found)} ticket(s) to file' + (': bin/milestone file <ISSUE> --into <id> --by <who> --source <kind:ref>' if found else ''))
+    sys.exit(1 if found else 0)
+
+
+def cmd_file(a):
+    repo = lib.find_repo(); st = lib.load_state(repo)
+    issues = list(dict.fromkeys(i.strip() for i in a.issues.split(',') if i.strip()))
+    ms = st.get('milestones') or []
+    taken = {t: m['id'] for m in ms for t in m.get('issues', [])}
+    errs = [f'{t} already belongs to milestone {taken[t]}' for t in issues if t in taken]
+    errs += [f'{t} is not an issue identifier' for t in issues if not IDENT.match(t)]
+    errs += [f'{t} is an idea: promote it (bin/idea promote), then bin/milestone add' for t in issues if t in idea_issues(st)]
+    if not issues: errs.append('no issues')
+    if not ms: errs.append('state.json has no milestones: define one first (bin/milestone adopt, or add)')
+    target = next((m for m in ms if m.get('id') == a.into), None)
+    if a.into and not target: errs.append(f'no milestone {a.into!r} (bin/milestone list)')
+    if target and target.get('linear_id') and target['linear_id'] == (st.get('ideas') or {}).get('linear_milestone_id'):
+        errs.append('the Ideas milestone is never scheduled: capture an idea with bin/idea add')
+    if a.into and not (a.by and a.source): errs.append('--into needs --by <who> and --source <kind:ref>: filing a ticket is a logged decision')
+    if errs:
+        for e in errs: print(f'INVALID: {e}')
+        sys.exit(1)
+    if not a.into:
+        touches = lib.ticket_touches(repo)
+        for t in issues:
+            print(f'{t}:')
+            for l in fit_lines(repo, st, t, touches): print(l)
+        print('nothing filed: choose the milestone each ticket serves best, then --into <id> --by <who> --source <kind:ref>')
+        sys.exit(2)
+    move = bool(target.get('linear_id')) and not a.no_linear
+    if a.dry_run:
+        print(f'valid: {", ".join(issues)} -> milestone {target["id"]} ({target.get("name")}); Linear: ' + ('move' if move else 'none'))
+        return
+    rc, out, err = run(repo, [os.path.join(BIN, 'decision'), 'add', '--change', f'{", ".join(issues)} filed in milestone {target.get("name") or target["id"]}',
+                              '--source', a.source, '--by', a.by, '--why', a.why or 'no ticket stays outside a milestone',
+                              '--affects', ', '.join([target['id']] + issues)])
+    if rc != 0: die(f'decision refused: {err.strip() or out.strip()}')
+    decision = out.split()[0]
+    if move:
+        lin = linear(repo); pid = st.get('project_id') or die('state.json has no project_id')
+        for t in issues:
+            lin.move_issue(t, pid, target['linear_id']); print(f'moved {t} into {target.get("name")}')
+
+    def fn(s):
+        m = next(x for x in s['milestones'] if x.get('id') == a.into)
+        for t in issues:
+            if t not in m.setdefault('issues', []): m['issues'].append(t)
+        return apply_schedule(s)
+
+    try: warnings = lib.update_state(repo, fn)
+    except ValueError as ex: die(str(ex))
+    for x in warnings: print(f'warning: {x}')
+    print(f'{len(issues)} ticket(s) filed in {target["id"]} ({decision}). Next: bin/milestone sync --decision {decision}')
+
+
 def cmd_recompute(a):
     repo = lib.find_repo(); st = lib.load_state(repo)
     fetched = {}
@@ -1295,13 +1413,16 @@ def main():
     wi = sub.add_parser('whatif'); wi.add_argument('--out', required=True)
     pr = sub.add_parser('proposed'); pr.add_argument('--drop')
     rc = sub.add_parser('recompute'); rc.add_argument('--from-linear', action='store_true'); rc.add_argument('--dry-run', action='store_true')
+    un = sub.add_parser('unfiled'); un.add_argument('--from-linear', action='store_true')
+    fi = sub.add_parser('file'); fi.add_argument('issues'); fi.add_argument('--into'); fi.add_argument('--by'); fi.add_argument('--source')
+    fi.add_argument('--why'); fi.add_argument('--no-linear', action='store_true'); fi.add_argument('--dry-run', action='store_true')
     sy = sub.add_parser('sync'); sy.add_argument('--decision', action='append'); sy.add_argument('--dry-run', action='store_true')
     ty = sub.add_parser('tidy'); ty.add_argument('--dry-run', action='store_true')
     a = p.parse_args()
     if a.cmd == 'add' and any(x is not None and not x.strip() for x in (a.skip_premortem, a.skip_review)):
         die('--skip-premortem / --skip-review need the reason')
     {'list': cmd_list, 'parts': cmd_parts, 'seed': cmd_seed, 'add': cmd_add, 'adopt': cmd_adopt, 'recompute': cmd_recompute, 'sync': cmd_sync,
-     'tidy': cmd_tidy, 'whatif': cmd_whatif, 'proposed': cmd_proposed}[a.cmd](a)
+     'tidy': cmd_tidy, 'unfiled': cmd_unfiled, 'file': cmd_file, 'whatif': cmd_whatif, 'proposed': cmd_proposed}[a.cmd](a)
 
 
 if __name__ == '__main__':

@@ -462,6 +462,11 @@ end = (now + dt.timedelta(minutes=total_end)).astimezone()
 
 # Re-plan signals. They print after the ETA line, so `bin/eta | head -1` hides them: run it in full.
 replan = []
+_unfiled = lib.unfiled_tickets(S)
+if _unfiled:
+    replan.append("%d ticket(s) in no milestone (%s%s): no bar and no KPI covers them. `bin/milestone file <ISSUE>` ranks the "
+          "milestones for each; `--into <id>` files it, or plan a new milestone" % (
+              len(_unfiled), ', '.join(_unfiled[:6]), ', ...' if len(_unfiled) > 6 else ''))
 hist_path = lib.pdir(M, 'eta-history.jsonl')
 hist = []
 try:
