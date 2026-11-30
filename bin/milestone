@@ -18,6 +18,9 @@ and their Linear milestone never gets a target date.
   milestone adopt --id ID --name NAME --issues ENG-1,ENG-2,... [--linear-id ID | --create-linear]
                 [--origin plan|extension] [--premortem PATH] [--plan-review PATH] --by <who> --source <kind:ref> [--dry-run]
   milestone recompute [--from-linear] [--dry-run]
+  milestone lanes [FILE] [--apply --by <who> --source <kind:ref>]
+                                        the lane of every ticket (see "Ticket lanes"): of a spec or tickets.json, or of
+                                        the project's queued tickets; --apply records the faster lanes found
   milestone unfiled [--from-linear]     open tickets in no milestone, each with the milestones ranked for it (exit 1 if any)
   milestone file <ISSUE,...> [--into ID] --by <who> --source <kind:ref> [--why "..."] [--no-linear] [--dry-run]
                                         put existing tickets into a milestone (see "No ticket outside a milestone")
@@ -74,6 +77,19 @@ Express parts (2026-11-25, `lib.express_parts`): a Standard or Full plan keeps i
   told the parts; an unsafe one is a major finding.
   milestone parts <spec.json | tickets.json> [--apply]   the same for a file: prints the parts; --apply rewrites the
   file with them merged (a new project's tickets.json before `bin/linear import`; `seed` then records the lanes).
+Ticket lanes (2026-11-29, `lib.ticket_lane`): a plan names the lane of every ticket, chosen for speed inside what is
+  safe. A Standard or Full plan keeps its reviews; each of its tickets then runs on
+    direct   no risk flag on the ticket, at most 150 non-mechanical lines and 3 touched paths (or mechanical): one
+             Tier 1 implementer, one Tier 1 review, one fix, the full checks decide;
+    express  no risk flag, sized in "lines", bigger than that: a Tier 1 implementer, two Tier 1 reviewers;
+    full     a risk flag on the ticket, a plan without "risk", or no "lines": Tier 2 implementer, review rounds.
+  --dry-run prints the lane of every ticket and why; the PLAN.md section and the reviewers get the same list (a lane
+  that is not safe is a major finding); on approval state.json `lanes` records them. "lane" on a ticket overrides
+  (heavier always; lighter with "lane_why", never past a risk flag or a missing size); "ticket_lanes": "off" in the
+  spec keeps every ticket on full. `seed` records the lanes of a new project's tickets.json the same way.
+  lanes: with a FILE, prints that list for a spec or a tickets.json. Without, lists the project's queued tickets whose
+  plan file gives them a faster lane than the one recorded (a ticket in flight never changes lane; a ticket no plan
+  file knows has no size and stays full: add it with `add` and its "lines"); --apply records them, as one decision.
 No ticket outside a milestone (2026-11-29): whoever adds a ticket (the planner, the coordinator in a re-plan, the
   owner in Linear), it joins the milestone it serves best; when none fits, a new milestone is planned for it
   (`add` without "into"). `add` always files its tickets, `bin/linear import` refuses a ticket without "milestone"
@@ -437,6 +453,8 @@ def render_section(spec, mid, ids=None, meta=None, lane=None):
     lines = [f'{head} <!-- milestone:{mid} -->', '', spec.get('description', '').strip(), '']
     if meta: lines += [meta, '']
     if lane: lines += [lane_line(lane), '']
+    tll = ticket_lane_lines(spec, lane) if lane else []
+    if tll: lines += ['  \n'.join(x.strip() for x in tll), '']
     kind, text = rehearsal_of(spec)
     if kind == 'ok': lines += [text, '']
     if spec.get('kpis') or not spec.get('into'):
@@ -600,6 +618,52 @@ def make_review_worktree(repo, mid):
     return wt
 
 
+def ticket_lane_lines(spec, lane=None):
+    """The lane of every ticket of a plan, for the owner and the reviewers. Empty for a plan that is itself Direct or
+    Express (its tickets are the steps of one ticket)."""
+    if lane and lane['lane'] in lib.FAST_LANES: return []
+    tl = lib.ticket_lanes(spec)
+    if not tl: return []
+    out = ['Ticket lanes: ' + lib.lane_counts_text([v['lane'] for v in tl.values()])]
+    for k in lib.TICKET_LANES:
+        rows = [f'{s} ({v["why"]})' for s, v in tl.items() if v['lane'] == k]
+        if rows: out.append(f'  {k}: ' + '; '.join(rows))
+    return out
+
+
+def cmd_lanes(a):
+    if a.file:
+        try: spec = lib.read_json(a.file)
+        except (OSError, ValueError) as ex: die(f'cannot read {a.file}: {ex}')
+        tl = lib.ticket_lanes(spec)
+        errs = [v['error'] for v in tl.values() if v['error']]
+        for e in errs: print(f'INVALID: {e}')
+        for line in ticket_lane_lines(spec): print(line)
+        sys.exit(1 if errs else 0)
+    repo = lib.find_repo(); st = lib.load_state(repo)
+    inflight, queue = lib.open_tickets(st)
+    rec = st.get('lanes') or {}
+    print('open tickets: ' + lib.lane_counts_text([rec.get(t) for t in list(inflight) + queue]))
+    found = lib.faster_lanes(repo, st)
+    for t, cur, new, why in found: print(f'FASTER {t}: {cur} -> {new} ({why})')
+    if not found:
+        print('no queued ticket has a faster lane in its plan file'); return
+    if not a.apply:
+        print(f'{len(found)} queued ticket(s) could run on a faster lane: --apply --by <who> --source <kind:ref>'); sys.exit(1)
+    if not (a.by and a.source): die('--apply needs --by <who> and --source <kind:ref>: a change of lane is a logged decision')
+    rc, out, err = run(repo, [os.path.join(BIN, 'decision'), 'add', '--change', 'lane of %d queued ticket(s) lowered: %s' % (
+        len(found), ', '.join(f'{t} {cur} -> {new}' for t, cur, new, _ in found)), '--source', a.source, '--by', a.by,
+        '--why', 'no risk flag and small enough: the faster lane is safe', '--affects', ', '.join(t for t, _, _, _ in found)])
+    if rc != 0: die(f'decision refused: {err.strip() or out.strip()}')
+
+    def fn(s):
+        for t, _, new, _ in found:
+            if t not in (s.get('inflight') or {}): s.setdefault('lanes', {})[t] = new
+
+    lib.update_state(repo, fn)
+    print(f'{len(found)} lane(s) recorded ({out.split()[0]})')
+
+
 def parts_lines(parts, applied, lane=None, by=None):
     """The Express parts of a plan, for the owner: the groups, and what each skipped ticket lacks."""
     if lane and lane['lane'] in lib.FAST_LANES: return []
@@ -697,6 +761,10 @@ def cmd_add(a):
     parts = {'parts': [], 'skipped': {}, 'errors': [], 'why': None}
     want_parts = spec.get('express_parts')
     if lane['lane'] in lib.FAST_LANES: spec = lib.express_spec(spec)  # the tickets become the steps of one ticket
+    _tl_errs = [] if lane['lane'] in lib.FAST_LANES else [v['error'] for v in lib.ticket_lanes(spec).values() if v['error']]
+    if _tl_errs:
+        for e in _tl_errs: print(f'INVALID: {e}')
+        sys.exit(1)
     else:  # a bigger plan: the sub-parts that are safe for Express (applied only when the spec opts in)
         parts = lib.express_parts(spec, want_parts if isinstance(want_parts, list) else None)
         if parts['errors']:
@@ -738,6 +806,7 @@ def cmd_add(a):
         for name, text in lane_etas(repo, st, mid, full_spec, lane, spec if want_parts and parts['parts'] else None):
             print(f'  {"->" if name == lane["lane"] else "  "} {name:<9} {text}')
         for line in parts_lines(parts, bool(want_parts), lane): print(line)
+        for line in ticket_lane_lines(spec, lane): print(line)
         if rehearsal_of(spec)[0] is None: print('  warning: no "rehearsal" yet: the real add refuses to start a review without it')
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
             json.dump(w, f)
@@ -785,6 +854,11 @@ def cmd_add(a):
                  'secrets, data migration, payments, an irreversible outward action), that are not small, or that do not '
                  'belong together make it unsafe for Express: a major finding, name the ticket to take out.\n\n')
                 if lane['lane'] not in lib.FAST_LANES and any(t.get('express') for t in spec['tickets']) else '')
+             + (('\n'.join(ticket_lane_lines(spec, lane)) + '\nEach ticket runs on the lane named above (direct: one Tier 1 '
+                 'implementer, one Tier 1 review, one fix; express: a Tier 1 implementer, two Tier 1 reviewers; full: review '
+                 'rounds until approved). A ticket on direct or express that carries a risk (auth, secrets, data migration, '
+                 'payments, an irreversible outward action) or is not as small as it says is a major finding: name it.\n\n')
+                if ticket_lane_lines(spec, lane) else '')
              + ('The rehearsal in the section below was run by the planner on this repository: treat its result as settled '
                 'and look for what a run cannot find.\n\n' if rh_kind == 'ok' else f'No rehearsal was run ({rh_text}).\n\n'))
     review_wt = None
@@ -949,8 +1023,11 @@ def cmd_add(a):
                 s['sizes'][ids[t['slug']]] = units(t.get('estimate', 1))
             if reviewed: s.setdefault('plan_reviewed', {}).update(reviewed)
             for t in spec['tickets']:
-                if lane['lane'] in lib.FAST_LANES or t.get('express') is True:
-                    s.setdefault('lanes', {})[ids[t['slug']]] = lane['lane'] if lane['lane'] in lib.FAST_LANES else 'express'
+                if lane['lane'] in lib.FAST_LANES:
+                    s.setdefault('lanes', {})[ids[t['slug']]] = lane['lane']
+                else:  # the lane of each ticket of a Standard or Full plan (lib.ticket_lane)
+                    tl = lib.ticket_lane(t, spec)['lane']
+                    if tl in lib.FAST_LANES: s.setdefault('lanes', {})[ids[t['slug']]] = tl
             (s.get('proposed_milestones') or {}).pop(mid, None)
             return apply_schedule(s)
 
@@ -1018,7 +1095,8 @@ def cmd_seed(a):
             s['sizes'].setdefault(ids[t['slug']], units(t.get('estimate', 1)))
             if ids[t['slug']] not in s.get('done', []) and ids[t['slug']] not in s.setdefault('queue', []):
                 s['queue'].append(ids[t['slug']])
-            if t.get('express') is True: s.setdefault('lanes', {})[ids[t['slug']]] = 'express'  # an Express part (milestone parts --apply)
+            tl = lib.ticket_lane(t, spec)['lane']  # an Express part (milestone parts --apply), or the ticket's own lane
+            if tl in lib.FAST_LANES: s.setdefault('lanes', {})[ids[t['slug']]] = tl
         return apply_schedule(s)
 
     try: warnings = lib.update_state(repo, fn)
@@ -1413,6 +1491,8 @@ def main():
     wi = sub.add_parser('whatif'); wi.add_argument('--out', required=True)
     pr = sub.add_parser('proposed'); pr.add_argument('--drop')
     rc = sub.add_parser('recompute'); rc.add_argument('--from-linear', action='store_true'); rc.add_argument('--dry-run', action='store_true')
+    la = sub.add_parser('lanes'); la.add_argument('file', nargs='?'); la.add_argument('--apply', action='store_true')
+    la.add_argument('--by'); la.add_argument('--source')
     un = sub.add_parser('unfiled'); un.add_argument('--from-linear', action='store_true')
     fi = sub.add_parser('file'); fi.add_argument('issues'); fi.add_argument('--into'); fi.add_argument('--by'); fi.add_argument('--source')
     fi.add_argument('--why'); fi.add_argument('--no-linear', action='store_true'); fi.add_argument('--dry-run', action='store_true')
@@ -1422,7 +1502,7 @@ def main():
     if a.cmd == 'add' and any(x is not None and not x.strip() for x in (a.skip_premortem, a.skip_review)):
         die('--skip-premortem / --skip-review need the reason')
     {'list': cmd_list, 'parts': cmd_parts, 'seed': cmd_seed, 'add': cmd_add, 'adopt': cmd_adopt, 'recompute': cmd_recompute, 'sync': cmd_sync,
-     'tidy': cmd_tidy, 'unfiled': cmd_unfiled, 'file': cmd_file, 'whatif': cmd_whatif, 'proposed': cmd_proposed}[a.cmd](a)
+     'tidy': cmd_tidy, 'lanes': cmd_lanes, 'unfiled': cmd_unfiled, 'file': cmd_file, 'whatif': cmd_whatif, 'proposed': cmd_proposed}[a.cmd](a)
 
 
 if __name__ == '__main__':

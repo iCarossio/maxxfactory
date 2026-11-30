@@ -37,7 +37,7 @@ STOPPED`, with the reason. A date is shown only while the run moves (RUNNING) or
 otherwise the ETA reads `done`, `no ETA: stuck` or `no ETA: waiting on owner`. Tickets that wait on the owner
 (state.json `owner_wait` {ticket: what the owner must do}, `blocked`, and what is queued behind them) are left out of
 every date and counted as `(+N waiting on owner)`. A ticket in flight outside the clock (stage hold, plan, ...) with no
-`est` makes the date a guess, printed `ETA ~... (guess: <ticket> not estimated)` with a REPLAN line.
+`est` makes the date a guess, printed `ETA ~... (±N, guess)`, and a REPLAN line names the ticket.
 
   eta [-v] [--json] [--from-mcp FILE]
                        --json: one JSON object (overall + per milestone + replan + alerts) instead of the text lines
@@ -59,9 +59,11 @@ coordinator's `est` can only raise it. Why: on a project of about 300 tickets th
 the mean 312; estimates sat at the median, were set again at every round, and the date moved 116 hours in 122.
 Track record. Every reading is checked against the schedule's own past (`eta-history.jsonl`, readings of the same
 model): how far the date moved over the last 6 to 48 hours, per hour of real time. Under 0.15 h per hour the date
-stands. From 0.15 to 0.8 the date shown is the schedule stretched by that rate (left / (1 - rate)), with the
-schedule's own date and the movement beside it. At 0.8 or more there is no date: `no credible ETA`, with the
-movement, and a REPLAN line naming what feeds it (tickets past round 5, tickets added, tickets held).
+stands. From 0.15 to 0.8 the date shown is the schedule stretched by that rate (left / (1 - rate)). At 0.8 or more the schedule is not trusted at all: the date is forecast from the
+measured rate over those hours (tickets left / tickets done per hour; nothing done: five times the schedule), with a
+wider margin. The bars always carry one date in one format (2026-11-29): the movement and what feeds it (tickets past
+round 5, added, held) are said once, in a REPLAN line. Each open milestone also says how many of its tickets left run
+on the direct, express and full lanes (state.json `lanes`).
 ACCELERATE lines (after the REPLAN lines) name what would shorten the run now, each with its command: automation
 left off (auto_merge, auto_start, stacked starts), approved tickets not merged, tickets held outside the clock,
 tickets past round 5, and ready tickets not started, the ones with most work behind them first. `ASK OWNER:` lines
@@ -496,7 +498,12 @@ if not SKIP_HISTORY:
         SLIP_MOVED = (end - dt.datetime.fromisoformat(ref['end'])).total_seconds() / 3600
         SLIP_RATE = max(0.0, SLIP_MOVED / SLIP_SPAN)
         if SLIP_RATE >= 0.8:
+            # The schedule cannot be trusted at all: the date is forecast from what the run really finished over the
+            # same hours (tickets left / tickets done per hour). Nothing finished: five times the schedule.
             CONVERGING = False
+            BURNED = len(done) - int(ref['done']) if ref.get('done') is not None else 0
+            N_LEFT = len(inflight) + len(queue)
+            STRETCH = max(1.0, (N_LEFT / (BURNED / SLIP_SPAN)) * 60 / total_end) if BURNED > 0 else 5.0
         elif SLIP_RATE >= 0.15:
             STRETCH = 1 / (1 - SLIP_RATE)
         if SLIP_RATE >= 0.15:
@@ -509,7 +516,8 @@ if not SKIP_HISTORY:
                                   f"{len(held)} held outside the clock ({', '.join(held[:5])})" if held else '') if x]
             replan.append(f"the ETA moved {SLIP_MOVED:+.0f} h in the last {SLIP_SPAN:.0f} h ({SLIP_RATE:.2f} h per hour): "
                           + ('; '.join(causes) if causes else 'tickets take longer than planned')
-                          + ('. No date is credible until that stops: cut scope, split or escalate the late tickets, or ask the owner'
+                          + ((f'. The schedule is not trusted: the date shown is forecast from the measured rate ({BURNED} ticket(s) '
+                              f'done in those hours, {N_LEFT} left). Cut scope, split or escalate the late tickets, or ask the owner')
                              if not CONVERGING else ''))
 if not SKIP_HISTORY and (not hist or (now - dt.datetime.fromisoformat(hist[-1]['at'])).total_seconds() > 300):
     try:
@@ -622,6 +630,19 @@ if not WHAT_IF and not WITH_MCP and (inflight or queue):
         return seen
     ready = [t for t in sched_queue if all(b in done or b not in open_set for b in blockers.get(t, []))]
     ready.sort(key=lambda t: -len(reach(t)))
+    if not os.environ.get('ETA_STATE'):
+        fl = lib.faster_lanes(M, S)
+        if fl:
+            accelerate.append(f"{len(fl)} queued ticket(s) could run on a faster lane ("
+                              + ', '.join('%s %s -> %s' % (t, cur, new) for t, cur, new, _ in fl[:6]) + (', ...' if len(fl) > 6 else '')
+                              + "): bin/milestone lanes --apply --by <you> --source <kind:ref>")
+        _pt = lib.planned_tickets(M)
+        nolane = [t for t in queue if (S.get('lanes') or {}).get(t) not in lib.FAST_LANES
+                  and (t not in _pt or lib.ticket_lane(*_pt[t])['why'].startswith(('not sized', 'the plan declares no')))]
+        if nolane:
+            accelerate.append(f"{len(nolane)} queued ticket(s) have no size or no risk declaration, so they run on the full lane ("
+                              + ', '.join(nolane[:6]) + (', ...' if len(nolane) > 6 else '')
+                              + "): give the small ones `lines` and the plan a `risk` list in their plan file (or add them through bin/milestone add), then bin/milestone lanes --apply")
     if ready:
         accelerate.append(f"{len(ready)} ready and not started, most work behind them first: "
                           + ', '.join('%s (%d behind)' % (t, len(reach(t))) for t in ready[:6])
@@ -633,11 +654,6 @@ if not WHAT_IF and not WITH_MCP and (inflight or queue):
         ask_owner.append("the date keeps moving: which of the remaining scope can be cut or moved after the release?")
 
 
-def guess_note():
-    ne, held = [t for t in guess if t not in stale], [t for t in guess if t in stale]
-    return ''.join([', guess: ' + ', '.join(ne) + ' not estimated' if ne else '', ', guess: ' + ', '.join(held) + ' held' if held else ''])
-
-
 def no_eta():
     """Why no date is shown, or None while the run really moves."""
     if not RUN or RUN['state'] in ('RUNNING', 'STOPPED'):  # STOPPED: the plan's ETA, as if started now
@@ -647,14 +663,12 @@ def no_eta():
 
 def eta_text(end_at, minutes_left, n_owner=0, what_if=False):
     s = None if what_if else no_eta()  # a proposed milestone keeps its what-if date
-    sched_at = (now + dt.timedelta(minutes=minutes_left)).astimezone()
-    if not s and not CONVERGING and not what_if:
-        s = (f"no credible ETA: the schedule says {sched_at:%a %H:%M %Z}, but that date moved {SLIP_MOVED:+.0f} h "
-             f"in the last {SLIP_SPAN:.0f} h")
+    # One format, always a date (2026-11-29): the correction and its cause are said once, in a REPLAN line, never on the bars.
     if not s:
-        s = f"ETA {'~' if guess else ''}{end_at:%a %H:%M %Z} (±{spread(minutes_left * STRETCH)} min{guess_note()})"
-        if STRETCH > 1 and not what_if:
-            s += f"  [schedule alone: {sched_at:%a %H:%M}; it moved {SLIP_MOVED:+.0f} h in the last {SLIP_SPAN:.0f} h]"
+        k = 1 if what_if else STRETCH
+        sp = spread(minutes_left * k * (1 if CONVERGING or what_if else 1.75))
+        # The tickets that make the date a guess are named in their REPLAN lines, never on every bar.
+        s = f"ETA {'~' if guess else ''}{end_at:%a %H:%M %Z} (±{'%d min' % sp if sp < 120 else '%d h' % round(sp / 60)}{', guess' if guess else ''})"
     if n_owner and s != 'done':
         s += f"  (+{n_owner} waiting on owner)"
     return s
@@ -694,7 +708,7 @@ if milestones:
         open_ = [t for t in items if t in item_end]
         m_end = max([item_end[t] for t in open_] or [0.0])
         n_own = len([t for t in f + q if t in owner])
-        dated = bool(open_) and (mid in proposed_ids or (not no_eta() and CONVERGING))
+        dated = bool(open_) and (mid in proposed_ids or not no_eta())
         m_at = (now + dt.timedelta(minutes=m_end * (1 if mid in proposed_ids else STRETCH))).astimezone()
         if not f and not q:
             when = 'done'
@@ -706,7 +720,8 @@ if milestones:
                      'inflight': len(f), 'todo': len(q), 'status': 'open' if f or q else 'done',
                      'minutes': round(m_end), 'spread_min': spread(m_end) if open_ else 0,
                      'end': m_at if dated else None, 'when': when, 'owner_wait': n_own,
-                     'proposed': mid in proposed_ids})
+                     'proposed': mid in proposed_ids,
+                     'lanes': lib.lane_counts([(S.get('lanes') or {}).get(t) for t in f + q])})
 pct = progress(list(dict.fromkeys(list(done) + list(inflight) + queue)))[0]
 overall_when = eta_text(end, total_end, len([t for t in list(inflight) + queue if t in owner]))
 alerts = [] if os.environ.get('ETA_STATE') else lib.alerts(M)
@@ -736,6 +751,8 @@ if rows:
     for r in rows:
         when = r['when']
         if r.get('proposed'): when += '  (awaiting approval)'
+        if r['status'] == 'open' and not r.get('proposed'):  # who writes and reviews what is left (state.json `lanes`)
+            when += '  |  left: ' + ', '.join('%d %s' % (r['lanes'][k], k) for k in lib.TICKET_LANES)
         print(f"{r['name']:<{w}}  [{bar(r['pct'], 20)}] {r['pct']:.0%}  {r['done']}/{r['total']} done, "
               f"{r['inflight']} in flight  |  {when}")
 print(f"[{bar(pct)}] {pct:.0%}  {len(done)} done, {len(inflight)} in flight, {len(queue)} to do  |  "

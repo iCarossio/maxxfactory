@@ -1290,7 +1290,8 @@ RISK_FLAGS = {
 def spec_lane(spec):
     """The lane of a milestone spec (or of a batch of tickets): how much process the work gets.
 
-      direct    never computed: the owner's choice for a change that qualifies for Express (2026-11-29). Most of the
+      direct    never computed for a whole spec: the owner's choice for a change that qualifies for Express
+                (2026-11-29). One ticket of a bigger plan takes it by rule: see ticket_lane. Most of the
                 work stays with one Tier 1 model: it implements, ONE Tier 1 reviewer of another vendor reads the
                 diff once, the same implementer applies that review's findings, and the full checks decide. No
                 second review. Needs `"lane": "direct"` and `"lane_why"`; refused while a risk flag is active.
@@ -1433,6 +1434,112 @@ def ticket_risk(t, spec):
         if flag not in cleared and re.search(rx, text, re.I):
             out.add(flag)
     return sorted(out)
+
+
+DIRECT_MAX_LINES = 150       # a ticket this small (non-mechanical lines) takes the Direct lane by itself
+DIRECT_MAX_TOUCHES = 3       # and changes at most this many files or modules
+TICKET_LANES = ('direct', 'express', 'full')
+
+
+def ticket_lane(t, spec):
+    """The lane ONE ticket of a plan runs on, chosen for speed inside what is safe (2026-11-29). The plan keeps its
+    own lane (its pre-mortem and plan review); this decides who writes and who reviews each ticket.
+
+      full     a risk flag on the ticket (declared, or found in its text), a plan that declares no `risk` list, or a
+               ticket not sized in `lines`: Tier 2 implementer, review rounds until approved.
+      direct   no risk flag, at most DIRECT_MAX_LINES non-mechanical lines and DIRECT_MAX_TOUCHES touched paths (or a
+               mechanical ticket): one Tier 1 implementer, one Tier 1 review, one fix, the full checks decide.
+      express  no risk flag, sized, bigger than that: a Tier 1 implementer and two Tier 1 reviewers of two vendors.
+
+    `"lane"` on the ticket overrides: heavier always; lighter needs `"lane_why"` on the ticket and is refused for a
+    ticket that is full because of a risk flag or a missing size. A plan with `"ticket_lanes": "off"` keeps every
+    ticket on full. A ticket merged from an Express part (`"express": true`) is express.
+    Returns {'lane', 'computed', 'why', 'error'}."""
+    order = ('direct', 'express', 'full')
+    hard = None
+    if spec.get('ticket_lanes') == 'off':
+        computed, why, hard = 'full', 'the plan turns ticket lanes off', True
+    elif not isinstance(spec.get('risk'), list):
+        computed, why, hard = 'full', 'the plan declares no `risk` list', True
+    else:
+        risk = ticket_risk(t, spec)
+        n = t.get('lines') if isinstance(t.get('lines'), int) and not isinstance(t.get('lines'), bool) else None
+        mech = t.get('mechanical') is True
+        if risk:
+            computed, why, hard = 'full', 'risk flag: ' + ', '.join(risk), True
+        elif t.get('express') is True:
+            computed, why = 'express', 'an Express part'
+        elif n is None and not mech:
+            computed, why, hard = 'full', 'not sized in `lines`', True
+        elif mech or (n <= DIRECT_MAX_LINES and len(t.get('touches') or []) <= DIRECT_MAX_TOUCHES):
+            computed, why = 'direct', ('mechanical' if mech else '%d lines, %d touched path(s)' % (n, len(t.get('touches') or [])))
+        else:
+            computed, why = 'express', '%d lines, %d touched path(s)' % (n, len(t.get('touches') or []))
+    lane, err, want = computed, None, t.get('lane')
+    if want is not None:
+        if want not in order:
+            err = '%s: lane must be one of %s' % (t.get('slug'), ', '.join(order))
+        elif order.index(want) > order.index(computed):
+            lane, why = want, why + '; raised to %s on the ticket' % want
+        elif order.index(want) < order.index(computed):
+            if hard:
+                err = '%s: lane %r is refused: %s' % (t.get('slug'), want, why)
+            elif not str(t.get('lane_why') or '').strip():
+                err = '%s: lane %r is lighter than the computed lane %r: give the reason in "lane_why" on the ticket' % (t.get('slug'), want, computed)
+            else:
+                lane, why = want, why + '; lowered to %s on the ticket: %s' % (want, str(t['lane_why']).strip())
+    return {'lane': lane, 'computed': computed, 'why': why, 'error': err}
+
+
+def ticket_lanes(spec):
+    """{slug: ticket_lane(...)} for every ticket of a spec or tickets.json, in order."""
+    return {t.get('slug'): ticket_lane(t, spec) for t in spec.get('tickets') or []}
+
+
+def lane_counts(lanes):
+    c = {k: 0 for k in TICKET_LANES}
+    for v in lanes:
+        c[v if v in ('direct', 'express') else 'full'] += 1
+    return c
+
+
+def lane_counts_text(lanes):
+    c = lane_counts(lanes)
+    return ', '.join('%d %s' % (c[k], k) for k in TICKET_LANES)
+
+
+def planned_tickets(repo):
+    """{issue identifier: (ticket dict, its spec)} for every ticket created from a plan file of this project: the
+    project's tickets.json and every milestone spec, slugs mapped by the `tickets.created.json` next to each."""
+    out = {}
+    files = [(pdir(repo, 'plan', 'tickets.json'), pdir(repo, 'plan', 'tickets.created.json'))]
+    files += [(s, os.path.join(os.path.dirname(s), 'tickets.created.json')) for s in sorted(glob.glob(pdir(repo, 'plan', 'milestones', '*', 'spec.json')))]
+    for spec_path, created_path in files:
+        try:
+            spec = json.load(open(spec_path)); created = json.load(open(created_path)).get('tickets') or {}
+        except (OSError, ValueError):
+            continue
+        for t in spec.get('tickets') or []:
+            ident = (created.get(t.get('slug')) or {}).get('identifier')
+            if ident:
+                out[ident] = (t, spec)
+    return out
+
+
+def faster_lanes(repo, st):
+    """[(issue, lane recorded, faster lane, why)] for the queued tickets (never one in flight) whose plan file gives
+    them a faster lane than state.json `lanes` records. A ticket no plan file knows is not listed: it has no size."""
+    order = ('direct', 'express', 'full')
+    inflight, queue = open_tickets(st)
+    rec, planned, out = st.get('lanes') or {}, planned_tickets(repo), []
+    for t in queue:
+        if t not in planned:
+            continue
+        cur = rec.get(t) if rec.get(t) in ('direct', 'express') else 'full'
+        tl = ticket_lane(*planned[t])
+        if not tl['error'] and order.index(tl['lane']) < order.index(cur):
+            out.append((t, cur, tl['lane'], tl['why']))
+    return out
 
 
 def express_parts(spec, wanted=None):

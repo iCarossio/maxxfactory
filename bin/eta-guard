@@ -20,6 +20,8 @@ not finished (2026-11-29: updates showed the nearest milestone and the total, an
 others; finished milestones may be left out); and the turn is not already a continuation asked
 for by a stop hook (`stop_hook_active`), so it can never loop. What it sends back is the output of `bin/eta`: the
 RUN line, one bar per milestone, the overall bar, then the REPLAN, ACCELERATE and ASK OWNER lines.
+It also blocks a message that shows the bars and proposes nothing to go faster (2026-11-29): the message must hold an
+"Optimizations" section or the ACCELERATE lines (the words `optimization` or `ACCELERATE`).
 Any error inside the hook lets the turn end: a broken guard must never hold a session.
 """
 import json, os, re, subprocess, sys
@@ -108,14 +110,18 @@ def hook():
         return 0
     msg = ev.get('last_assistant_message')
     missing = missing_milestones(msg, repo) if has_eta(msg) else None
-    if missing == []:
+    # 2026-11-29: every message of a run also proposes what would make it faster (or says that nothing was found).
+    silent = missing == [] and not re.search(r'optimi[sz]ation|ACCELERATE', str(msg or ''), re.I)
+    if missing == [] and not silent:
         return 0
     p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta')], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
                        capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
     lines = [x for x in p.stdout.splitlines() if x.strip()]
     if p.returncode or not lines:
         return 0
-    what = ('shows no ETA' if missing is None else
+    what = ('proposes no optimization: add a section "Optimizations" that says what you do about each ACCELERATE line '
+            'below, plus what you see yourself (lanes, order, parallel starts, scope), or that you checked and found none'
+            if silent else 'shows no ETA' if missing is None else
             'leaves out the bar of %d milestone(s) that are not finished (%s)' % (len(missing), ', '.join(missing)))
     sys.stderr.write('A run is active and your message to the owner ' + what + '. Add, at the end of your message, the RUN '
                      'line, the bar of EVERY milestone that is not at 100% and the overall bar below, verbatim (never a date from memory, never only the nearest milestone). Then say what you do about each '

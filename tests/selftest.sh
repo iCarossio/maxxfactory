@@ -628,7 +628,7 @@ RST '"queue": ["D"], "inflight": {"HX-1": {"stage": "hold"}}, "done": ["A"], "bl
 check "run state: a hand-driven ticket with no job and no model run -> STUCK, no ETA" "$(RE | head -1 | cut -c1-70) $(RE | grep -c 'ETA [A-Z~]') $(RE | grep -c 'no ETA: stuck')" "RUN: STUCK | HX-1 hold: driven by hand, and no job or model run exists 0 1"
 sleep 300 & SLP=$!
 printf '{"name": "qa", "pid": %s, "status": "running", "log": "/dev/null", "idle": 900}' $SLP > $RS/.autopilot/jobs/qa.json
-check "run state: the same ticket with a live bgrun job -> RUNNING; without est the ETA is marked a guess and a REPLAN line asks for one" "$(RE | head -1) $(RE | grep -c 'ETA ~.*guess: HX-1 not estimated') $(RE | grep -c 'REPLAN: HX-1 (hold) is driven by hand and has no estimate')" "RUN: RUNNING | HX-1 hold (jobs: qa) 1 1"
+check "run state: the same ticket with a live bgrun job -> RUNNING; without est the ETA is marked a guess and a REPLAN line asks for one" "$(RE | head -1) $(RE | grep -c 'ETA ~.*, guess)') $(RE | grep -c 'REPLAN: HX-1 (hold) is driven by hand and has no estimate')" "RUN: RUNNING | HX-1 hold (jobs: qa) 1 1"
 RST '"queue": ["D", "O"], "inflight": {"HX-1": {"stage": "hold"}}, "done": ["A"], "blockers": {"D": ["HX-1"]}, "owner_wait": {"O": "sign-off"}, "est": {"HX-1": {"min": 30, "at": "'$(python3 -c "import datetime as d;print(d.datetime.now(d.timezone.utc).isoformat())")'"}}'
 check "run state: owner work is left out of the ETA and counted next to it" "$(RE | head -1) $(RE --json | python3 -c "import json,sys;d=json.load(sys.stdin);print(d['minutes'], d['run']['state'], d['owner_wait'])") $(RE | grep -c 'ETA [A-Z].*(+1 waiting on owner)')" "RUN: RUNNING | HX-1 hold (jobs: qa) | waiting on owner: sign-off (O) 90 RUNNING {'O': 'sign-off'} 1"
 check "wait-approval: a tick ends the wait with TICK and the verdict" "$(cd $RS && $H/bin/pipeline wait-approval --interval 0.1 --tick 0.2 | tr '\n' ' ' | cut -c1-30)" "TICK RUN: RUNNING | HX-1 hold "
@@ -970,6 +970,7 @@ cat > $SCR/big.json <<'EOF'
              {"slug": "bg-pay", "title": "Charge the card", "description": "Do it.\nCHECKS: true", "estimate": "S", "lines": 90, "risk": ["payments"], "touches": ["api/pay.py"], "blocked_by": ["bg-b"]}]}
 EOF
 OUT=$(MS add $SCR/big.json --dry-run 2>&1)
+check "add --dry-run on a Full plan: the lane of every ticket is printed" "$(echo "$OUT" | grep -c '^Ticket lanes: [0-9]* direct, [0-9]* express, [0-9]* full$') $(echo "$OUT" | grep -c '^  full: .*risk flag: payments')" "1 1"
 check "add --dry-run on a Full plan: the Express parts are listed, not applied" "$(echo "$OUT" | grep -c '^Lane: full (risk flag: payments)') $(echo "$OUT" | grep -c '^Express parts (safe for Express; add "express_parts": "auto"') $(echo "$OUT" | grep -c '^  xp-bg-a: bg-a, bg-b$') $(echo "$OUT" | grep -c 'not eligible: bg-pay (risk flag: payments)') $(echo "$OUT" | grep -c '^valid: 3 tickets')" "1 1 1 1 1"
 MS proposed --drop ext-big >/dev/null 2>&1
 python3 -c "import json;p='$SCR/big.json';s=json.load(open(p));s['express_parts']='auto';json.dump(s,open(p,'w'))"
@@ -1610,9 +1611,9 @@ print(json.dumps(dict({'at': (n-d.timedelta(hours=float(sys.argv[1]))).isoformat
 HROW 10 -9999 '{}' > $E2/.autopilot/eta-history.jsonl
 check "track record: readings of an older model are not compared" "$(E2J "d['slip_rate'], d['converging']")" "0.0 True"
 HROW 10 220 '{"model": 2, "scope": 9}' > $E2/.autopilot/eta-history.jsonl
-check "track record: the date moved 3 h in 10 h -> the date shown is stretched (400 / 0.7), the schedule's own date beside it" "$(E2J "d['slip_rate'], d['converging'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/600)") $(E2E | grep -c 'ETA .*\[schedule alone: .*; it moved +3 h in the last 10 h\]') $(E2E | grep -c 'REPLAN: the ETA moved +3 h in the last 10 h (0.30 h per hour): 1 ticket(s) added since')" "0.3 True 57 1 1"
+check "track record: the date moved 3 h in 10 h -> the date shown is stretched (400 / 0.7), in the one format, the movement said once in a REPLAN line" "$(E2J "d['slip_rate'], d['converging'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/600)") $(E2E | grep -c 'schedule alone') $(E2E | grep -c 'REPLAN: the ETA moved +3 h in the last 10 h (0.30 h per hour): 1 ticket(s) added since')" "0.3 True 57 0 1"
 HROW 10 -170 '{"model": 2, "scope": 10}' > $E2/.autopilot/eta-history.jsonl
-check "track record: 0.8 h per hour or more -> no date, said plainly, and the owner is asked what to cut" "$(E2J "d['converging'], d['milestones']") $(E2E | grep -c 'no credible ETA: the schedule says .*, but that date moved +10 h in the last 10 h') $(E2E | grep -c 'No date is credible until that stops') $(E2E | grep -c '^ASK OWNER: the date keeps moving')" "False [] 1 1 1"
+check "track record: 0.8 h per hour or more and nothing finished -> still a date, five times the schedule, and the owner is asked what to cut" "$(E2J "d['converging'], d['milestones'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/60/d['minutes'])") $(E2E | grep -c 'no credible ETA') $(E2E | grep -c 'The schedule is not trusted: the date shown is forecast') $(E2E | grep -c '^ASK OWNER: the date keeps moving')" "False [] 5 0 1 1"
 rm -f $E2/.autopilot/eta-history.jsonl
 E2S '"queue": ["Q1", "Q2", "Q3"], "blockers": {"Q2": ["Q1"], "Q3": ["Q2"]}, "owner_wait": {"Q3": "sign the copy"}, "inflight": {"L": {"stage": "implement", "round": 7, "wt": "/nonexistent"}, "A1": {"stage": "approved", "round": 1, "wt": "/nonexistent"}, "HD": {"stage": "hold"}}, "est": {"HD": {"min": 60, "at": "2026-01-01T00:00:00+00:00"}}'
 OUT=$(E2E)
@@ -1695,4 +1696,44 @@ check "after filing: nothing loose in the state, no REPLAN line" "$(UM unfiled |
 kill $UPID 2>/dev/null; wait $UPID 2>/dev/null
 echo '{"project": {"name": "P"}, "milestones": [{"name": "M1"}], "tickets": [{"slug": "a", "title": "A", "milestone": "M1", "estimate": 1, "touches": ["a.py"]}, {"slug": "b", "title": "B", "estimate": 1, "touches": ["b.py"]}]}' > $SCR/imp-u.json
 check "linear import: a ticket without a milestone is refused before anything is created" "$($H/bin/linear import $SCR/imp-u.json --team ENG --dry-run 2>&1 | grep -c "tickets in no milestone: \['b'\]")" "1"
+echo "--- ticket lanes: every ticket of a plan gets the fastest safe lane; the bars count them; a date in one format; optimizations always"
+TL() { python3 -c "
+import os,sys,json;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as l
+spec=json.loads(sys.argv[1]);print(*['%s=%s' % (s, v['lane'] if not v['error'] else 'ERR') for s, v in l.ticket_lanes(spec).items()])" "$1"; }
+check "ticket lane: small and safe is direct, bigger is express, a risk flag or no size is full, mechanical is direct" "$(TL '{"risk": ["payments"], "tickets": [{"slug": "a", "title": "A", "lines": 80, "touches": ["a.py"]}, {"slug": "b", "title": "B", "lines": 300, "touches": ["b.py"]}, {"slug": "c", "title": "Refund flow", "lines": 40, "touches": ["c.py"], "risk": ["payments"]}, {"slug": "d", "title": "D", "touches": ["d.py"]}, {"slug": "e", "title": "E", "lines": 80, "touches": ["1", "2", "3", "4"]}, {"slug": "f", "title": "Rename", "mechanical": true, "lines": 900, "touches": ["f"]}]}')" "a=direct b=express c=full d=full e=express f=direct"
+check "ticket lane: no risk list on the plan, or lanes turned off, keeps every ticket on full" "$(TL '{"tickets": [{"slug": "a", "title": "A", "lines": 80, "touches": ["a.py"]}]}') $(TL '{"risk": [], "ticket_lanes": "off", "tickets": [{"slug": "a", "title": "A", "lines": 80, "touches": ["a.py"]}]}')" "a=full a=full"
+check "ticket lane override: heavier always; lighter needs its reason; never past a risk flag or a missing size" "$(TL '{"risk": [], "tickets": [{"slug": "a", "title": "A", "lines": 80, "touches": ["a.py"], "lane": "full"}, {"slug": "b", "title": "B", "lines": 300, "touches": ["b.py"], "lane": "direct"}, {"slug": "c", "title": "C", "lines": 300, "touches": ["c.py"], "lane": "direct", "lane_why": "one constant"}, {"slug": "d", "title": "D", "touches": ["d.py"], "lane": "express", "lane_why": "x"}, {"slug": "e", "title": "Log in page", "lines": 10, "touches": ["e.py"], "lane": "direct", "lane_why": "x"}]}')" "a=full b=ERR c=direct d=ERR e=ERR"
+LP=$SCR/lanes-proj; mkdir -p $LP/.maxxfactory/plan && (cd $LP && git init -q -b main && cp $H/templates/PLAN.md PLAN.md && git add -A && git -c user.email=t@t -c user.name=t commit -qm init)
+cat > $LP/.maxxfactory/plan/tickets.json <<'JSON'
+{"project": {"name": "P"}, "risk": ["auth"], "milestones": [{"name": "M1 Base"}, {"name": "M2 More"}],
+ "tickets": [{"slug": "a", "title": "A", "milestone": "M1 Base", "estimate": 1, "lines": 80, "touches": ["src/a.py"]},
+             {"slug": "b", "title": "B", "milestone": "M1 Base", "estimate": "M", "lines": 300, "touches": ["src/b.py"], "blocked_by": ["a"]},
+             {"slug": "c", "title": "Login form", "milestone": "M2 More", "estimate": 2, "lines": 60, "touches": ["src/c.py"], "risk": ["auth"]},
+             {"slug": "d", "title": "D", "milestone": "M2 More", "estimate": 1, "touches": ["src/d.py"]}]}
+JSON
+echo '{"milestones": {"M1 Base": "l1", "M2 More": "l2"}, "tickets": {"a": {"identifier": "E-1"}, "b": {"identifier": "E-2"}, "c": {"identifier": "E-3"}, "d": {"identifier": "E-4"}}}' > $LP/.maxxfactory/plan/tickets.created.json
+echo '{"project": "P", "branch": "main", "done": [], "queue": [], "inflight": {}}' > $LP/.maxxfactory/state.json
+LM() { (cd $LP && AUTOPILOT_REPO=$LP ETA_LOAD=0 $H/bin/milestone "$@" 2>&1; echo "rc=$?"); }
+OUT=$(LM lanes $LP/.maxxfactory/plan/tickets.json)
+check "milestone lanes FILE: the plan names the lane of every ticket and why" "$(echo "$OUT" | grep -c -e '^Ticket lanes: 1 direct, 1 express, 2 full' -e '^  direct: a (80 lines, 1 touched path' -e '^  express: b (300 lines, 1 touched path' -e '^  full: c (risk flag: auth); d (not sized in' -e '^rc=0')" "5"
+LM seed $LP/.maxxfactory/plan/tickets.json >/dev/null
+check "seed: the lanes of a new project's tickets are recorded for the pipeline" "$(J $LP/.maxxfactory/state.json "sorted(d['lanes'].items())")" "[('E-1', 'direct'), ('E-2', 'express')]"
+LE() { (cd $LP && AUTOPILOT_REPO=$LP ETA_LOAD=0 $H/bin/eta "$@"); }
+OUT=$(LE)
+check "eta: every open milestone says how many tickets left run on each lane; the total line does not repeat it" "$(echo "$OUT" | grep -c 'M1 Base .*|  ETA .*|  left: 1 direct, 1 express, 0 full$') $(echo "$OUT" | grep -c 'M2 More .*|  ETA .*|  left: 0 direct, 0 express, 2 full$') $(LE --json | python3 -c "import json,sys;print([m['lanes'] for m in json.load(sys.stdin)['milestones']])")" "1 1 [{'direct': 1, 'express': 1, 'full': 0}, {'direct': 0, 'express': 0, 'full': 2}]"
+check "eta: tickets with no size are an ACCELERATE line (they cannot take a faster lane until sized)" "$(echo "$OUT" | grep -c '^ACCELERATE: 1 queued ticket(s) have no size or no risk declaration, so they run on the full lane (E-4)')" "1"
+python3 -c "
+import json;p='$LP/.maxxfactory/state.json';s=json.load(open(p));s['lanes']={};s['inflight']={'E-1': {'stage': 'implement', 'round': 1, 'wt': '/nonexistent'}};s['queue'].remove('E-1');json.dump(s,open(p,'w'))"
+OUT=$(LM lanes)
+check "milestone lanes: a queued ticket with a faster lane in its plan file is named; one in flight never changes lane" "$(echo "$OUT" | grep -c -e '^FASTER E-2: full -> express (300 lines, 1 touched path' -e '^1 queued ticket(s) could run on a faster lane' -e '^rc=1') $(echo "$OUT" | grep -c 'E-1')" "3 0"
+check "eta: a faster lane left unused is an ACCELERATE line with its command" "$(LE | grep -c '^ACCELERATE: 1 queued ticket(s) could run on a faster lane (E-2 full -> express): bin/milestone lanes --apply')" "1"
+check "milestone lanes --apply: a logged decision, the lane recorded; without a source it is refused" "$(LM lanes --apply | grep -c 'needs --by') $(LM lanes --apply --by owner --source 'user:"go faster"' | grep -c '^1 lane(s) recorded (D-\|^rc=0') $(J $LP/.maxxfactory/state.json "d['lanes']") $(grep -c 'lane of 1 queued ticket(s) lowered: E-2 full -> express' $LP/PLAN.md) $(LM lanes | grep -c 'no queued ticket has a faster lane')" "1 2 {'E-2': 'express'} 1 1"
+HROW 10 -170 '{"model": 2, "scope": 10, "done": 7}' > $E2/.autopilot/eta-history.jsonl
+E2S '"queue": ["Q1", "Q2"], "inflight": {}'
+check "eta: a schedule that slipped 0.8 h per hour or more still gives one date, forecast from the measured rate (2 left at 1 done in 10 h = 20 h)" "$(E2J "d['converging'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/3600)") $(E2E | grep -c 'no credible ETA\|schedule alone') $(E2E | grep -c '] .*|  ETA [A-Z][a-z][a-z] [0-9:]* [A-Z]* (±7 h)$') $(E2E | grep -c 'REPLAN: the ETA moved .*The schedule is not trusted: the date shown is forecast from the measured rate (1 ticket(s) done in those hours, 2 left)')" "False 20 0 1 1"
+rm -f $E2/.autopilot/eta-history.jsonl
+E2S '"queue": ["Q1"], "inflight": {"L": {"stage": "implement", "round": 1, "wt": "/nonexistent"}}'
+BARS=$(E2E | grep '[█░]' | python3 -c "import json,sys;print(json.dumps(sys.stdin.read())[1:-1])")
+check "eta-guard: the bars without any optimization are sent back; with an Optimizations section, or the ACCELERATE lines, the message passes" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"$BARS\"}") $(grep -c 'proposes no optimization' $SCR/guard.err) $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"$BARS\\nOptimizations: none found; checked lanes, order and parallel starts.\"}") $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"$BARS\\nACCELERATE: pipeline.auto_start is off\"}")" "2 1 0 0"
+E2S '"queue": [], "inflight": {}'
 echo "=== $PASS passed, $FAIL failed"
