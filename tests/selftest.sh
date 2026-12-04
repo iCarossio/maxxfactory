@@ -1779,6 +1779,9 @@ git -C $AR worktree add -q $AR-wt/T-1 -b mf/T-1 2>/dev/null
 mkdir -p $AR/.maxxfactory; echo '{"project": "P", "branch": "main", "inflight": {"T-1": {"wt": "/home/<u>/x-wt/T-1"}}, "run_host": {"host": "me-box", "moved_from": "far-box"}}' > $AR/.maxxfactory/state.json
 mv $SCR/ar $SCR/ar2; AR=$SCR/ar2/repo
 check "remote _arrive: home paths rewritten, worktrees repaired after the copy, the run taken here" "$(AUTOPILOT_HOST=me-box $H/bin/remote _arrive $AR 2>&1 | grep -c '^arrived') $(J $AR/.maxxfactory/state.json "d['inflight']['T-1']['wt']==__import__('os').path.expanduser('~')+'/x-wt/T-1'") $(git -C $AR-wt/T-1 rev-parse --abbrev-ref HEAD 2>&1) $(J $AR/.maxxfactory/state.json "d['run_host']['host']")" "1 True mf/T-1 me-box"
+E2E=$(bash $H/tests/remote_move_e2e.sh $H 2>&1)
+check "remote move, repo that is a linked worktree: git works on the target, commits and uncommitted work arrive, tracked files under a name that is not copied arrive, build output and dependencies stay, the worktree of a done ticket is collected first" "$(echo "$E2E" | grep '^there:')" "there: status=1 branch=maxxfactory/proj t1=t1 dirty=Ma.txt tracked_dist=tracked built_dist=left deps=left host=far-box wtlist=3 done_wt=collected"
+check "remote move back: the commits made there return, the main repository and what was never copied are untouched here" "$(echo "$E2E" | grep '^here:\|rc=' | tr '\n' ' ')" "fwd rc=0 back rc=0 here: t1=t2 dirty=Ma.txt main_ok=init/0 built_dist=built deps=x host=me-box wtlist=3 "
 RC=$SCR/rcfg; mkdir -p $RC
 RS() { AUTOPILOT_CONFIG_DIR=$RC USER=runner $H/bin/remote "$@" 2>&1; }
 check "remote status: a server is proposed until the owner answers; none and add record the answer" "$(RS status >/dev/null; echo $?) $(RS none | grep -c '^recorded') $(RS status | grep -c '^declined') $(RS add box >/dev/null; RS status) $(RS none | grep -c 'nothing recorded')" "3 1 1 configured: box as runner (default box) 1"

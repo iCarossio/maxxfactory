@@ -36,9 +36,12 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
   remote stop <repo> [-H ALIAS]          # stop the run where it runs: the pipeline and every bgrun job, and on a remote
                                          # the tmux session of its coordinator. The run keeps its machine
   remote move <repo> --to ALIAS|local [--force]
-                                         # stop the run, hand its lock to the target, copy the repo, its .maxxfactory and its
+                                         # stop the run, collect the worktrees no ticket needs (bin/gc), hand its lock
+                                         # to the target, copy the repo, its .maxxfactory and its
                                          # <repo>-wt there (same path under the home; NO_COPY and the project's `pipeline.move_exclude` are not copied),
-                                         # repair the worktrees and rewrite home paths. Refused when the target copy holds
+                                         # repair the worktrees and rewrite home paths. A repo that is a linked worktree
+                                         # takes along the objects, its branches and its worktree records of the
+                                         # repository it belongs to. Refused when the target copy holds
                                          # the run, or exists and was not left by a previous move (--force)
   remote start <repo> [-H ALIAS|--local] # start the run on the machine that holds it: on a remote, a tmux session
                                          # `mf-<repo>` with Claude Code running /maxxfactory-continue
@@ -624,6 +627,104 @@ def cmd_stop(a):
         stop_there(h, hc, w['rel'])
 
 
+class End:
+    """One side of a move, this machine or the remote: `sh` runs a shell command there and returns what it prints,
+    `p` writes a path relative to the home for that shell."""
+    def __init__(self, h=None, user=None):
+        self.h, self.user = h, user
+
+    def sh(self, cmd, check=True, stdin=None):
+        if self.h:
+            return ssh(self.h, cmd, user=self.user, check=check, capture=True, stdin=stdin).stdout
+        r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, input=stdin)
+        if check and r.returncode:
+            die('failed here (rc %d): %s\n%s' % (r.returncode, cmd[:200], (r.stderr or '')[-800:]))
+        return r.stdout
+
+    def argv(self, cmd):
+        return (['ssh', '-o', 'BatchMode=yes', '-l', self.user, self.h, 'bash -lc ' + shlex.quote(cmd)] if self.h
+                else ['bash', '-c', cmd])
+
+    @staticmethod
+    def p(rel):
+        return '"$HOME"/' + shlex.quote(rel)
+
+
+def main_repo_rel(end, rel):
+    """None when the project repo holds its own `.git`; else the path, relative to the home, of the repository it is a
+    linked worktree of. Rule (2026-12-04): a project whose repo is a linked worktree moved without the repository it
+    belongs to, and every checkout pointed at a path of the other machine; the move now carries that repository's
+    objects, the project's branches and its worktree records, and refuses a layout it cannot carry."""
+    out = end.sh('cd %s && pwd -P && cd "$(git rev-parse --git-common-dir)" && pwd -P && cd "$HOME" && pwd -P' % End.p(rel)).split('\n')
+    top, common, home = (out + ['', '', ''])[:3]
+    if common == top + '/.git':
+        return None
+    if not common.endswith('/.git') or not common.startswith(home + '/'):
+        die('the project repo is a linked worktree of %s: only a repository with a working tree, under the home, can move' % common)
+    return common[len(home) + 1:-len('/.git')]
+
+
+def carry_main_repo(src, dst, rel, main_rel, branches, h, user, reverse):
+    """The part of the main repository a worktree project needs, added to the one on the target (created empty when
+    there is none): every object, the branches of the project, the records of its worktrees. Nothing else there is
+    replaced or deleted: other projects may share that repository."""
+    wt_glob = End.p(rel + '-wt') + '/*/'
+    script = ('cd %s || exit 1; for d in . %s; do [ -e "$d/.git" ] || continue; g=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null) || continue; '
+              'echo "W $(basename "$g")"; r=$(git -C "$d" symbolic-ref -q HEAD) && echo "R $r $(git -C "$d" rev-parse HEAD)"; done; '
+              'for b in %s; do s=$(git rev-parse -q --verify "refs/heads/$b") && echo "R refs/heads/$b $s"; done; true'
+              % (End.p(rel), wt_glob, ' '.join(shlex.quote(b) for b in branches)))
+    names, refs = [], {}
+    for line in src.sh(script).splitlines():
+        f = line.split()
+        if f[:1] == ['W'] and len(f) == 2 and f[1] not in names and f[1] != '.git':
+            names.append(f[1])
+        elif f[:1] == ['R'] and len(f) == 3:
+            refs[f[1]] = f[2]
+    g = main_rel + '/.git'
+    fresh = 'fresh' in dst.sh('mkdir -p %s && cd %s && { [ -d .git ] || { git init -q . && echo fresh; }; }' % (End.p(main_rel), End.p(main_rel)))
+    if fresh:
+        dst.sh('cat > %s/config' % End.p(g), stdin=src.sh('cat %s/config' % End.p(g)))
+    print('   the repository the project is a worktree of: ~/%s (objects, %d branch(es), %d worktree record(s))' % (main_rel, len(refs), len(names)), flush=True)
+    rsync(os.path.join(HOME, g, 'objects'), h, user, g + '/objects', reverse=reverse)
+    for n in names:
+        rsync(os.path.join(HOME, g, 'worktrees', n), h, user, g + '/worktrees/' + n, delete=True, reverse=reverse)
+    if refs:
+        dst.sh('git --git-dir=%s update-ref --stdin' % End.p(g), stdin=''.join('update %s %s\n' % kv for kv in sorted(refs.items())))
+
+
+def excluded(path, patterns):
+    """True when rsync would leave `path` (relative to the copied directory) out for one of `patterns`."""
+    import fnmatch
+    parts = path.split('/')
+    for pat in patterns:
+        pat = pat.strip('/')
+        if '/' in pat:
+            if any(fnmatch.fnmatch('/'.join(parts[:i]), pat) for i in range(1, len(parts) + 1)):
+                return True
+        elif any(fnmatch.fnmatch(x, pat) for x in parts):
+            return True
+    return False
+
+
+def carry_tracked(src, dst, rel, patterns):
+    """Rule (2026-12-04): what is left out of a copy is what a tool rebuilds, never a file git tracks. A pattern such
+    as `dist` also matched tracked directories of that name and the files were missing on the target. The tracked
+    files under a name that is left out are sent after the copy (tar through the same connection)."""
+    files = [f for f in src.sh('git -C %s ls-files -z 2>/dev/null; true' % End.p(rel)).split('\0') if f and excluded(f, patterns)]
+    if not files:
+        return 0
+    lst = '.maxxfactory-move-list.%d' % os.getpid()
+    src.sh('cd %s && cat > %s' % (End.p(rel), lst), stdin='\0'.join(files) + '\0')
+    pack = 'cd %s && python3 -c %s < %s | tar -cf - --null -T -; rm -f %s' % (End.p(rel), shlex.quote(
+        'import os,sys\nfor f in sys.stdin.buffer.read().split(b"\\0"):\n    f and os.path.lexists(f) and sys.stdout.buffer.write(f + b"\\0")'), lst, lst)
+    a = subprocess.Popen(src.argv(pack), stdout=subprocess.PIPE)
+    b = subprocess.run(dst.argv('mkdir -p %s && tar -xf - -C %s' % (End.p(rel), End.p(rel))), stdin=a.stdout)
+    a.stdout.close()
+    if a.wait() or b.returncode:
+        die('the tracked files under a name that is not copied could not be sent for ~/%s' % rel)
+    return len(files)
+
+
 def cmd_move(a):
     repo = os.path.realpath(a[0]) if a and not a[0].startswith('-') else die('usage: remote move <repo> --to ALIAS|local')
     to = opt(a, '--to') or die('usage: remote move <repo> --to ALIAS|local')
@@ -647,14 +748,26 @@ def cmd_move(a):
         die('the copy on %s holds the run: stop it there first' % target_id)
     if tgt_state and not (tgt_state.get('run_host') or {}).get('moved_from') and '--force' not in a:
         die('a copy of the project already exists on %s and was not left by a move: it would be replaced (--force)' % target_id)
+    here, there = End(), End(h, user)
+    src, dst = (here, there) if src_is_here else (there, here)
+    main_rel = main_repo_rel(src, rel)  # before anything stops: a layout that cannot move is refused first
     if src_is_here:
         sync_runtime(h, user)
     print('== stop on %s' % (w['here'] if src_is_here else h), flush=True)
     if src_is_here:
         stop_here(repo)
-        r = subprocess.run([os.path.join(lib.HERE, 'state'), 'host', 'release', target_id], cwd=repo)
     else:
         stop_there(h, hc, rel)
+    # Rule (2026-12-04): nothing useless is sent. The worktrees and branches no ticket needs any more are collected
+    # on the source first (`bin/gc`: leftover work is saved as a patch, a worktree that holds work is never removed).
+    print('== clean on %s (bin/gc: worktrees of done tickets and empty ones)' % (w['here'] if src_is_here else h), flush=True)
+    if src_is_here:
+        subprocess.run([os.path.join(lib.HERE, 'gc')], cwd=repo)
+    else:
+        ssh(h, 'cd ~/%s && ~/%s/bin/gc' % (rel, mf), user=user, check=False)
+    if src_is_here:
+        r = subprocess.run([os.path.join(lib.HERE, 'state'), 'host', 'release', target_id], cwd=repo)
+    else:
         r = ssh(h, 'cd ~/%s && ~/%s/bin/state host release %s' % (rel, mf, shlex.quote(target_id)), user=user, check=False)
     if r.returncode:
         die('the lock was not released: nothing copied')
@@ -662,7 +775,11 @@ def cmd_move(a):
     extra = [x for x in ((src_state.get('pipeline') or {}).get('move_exclude') or []) if isinstance(x, str) and x.strip()]
     print('== copy to %s (rsync prints nothing until a directory is done: minutes for a repo of several GB)'
           % (h if src_is_here else w['here']), flush=True)
-    print('   not copied: %s' % ', '.join(list(NO_COPY) + extra), flush=True)
+    print('   not copied: %s (files git tracks under those names are sent all the same)' % ', '.join(list(NO_COPY) + extra), flush=True)
+    if main_rel:
+        ids = [str(i) for k in ('inflight', 'queue', 'blocked') for i in (src_state.get(k) or [])]
+        branches = [src_state.get('branch') or ''] + [pre + i for i in ids for pre in lib.TICKET_BRANCH_PREFIXES]
+        carry_main_repo(src, dst, rel, main_rel, [b for b in branches if b], h, user, reverse=not src_is_here)
     for suffix in ('', '-wt'):
         if src_is_here:
             if os.path.isdir(repo + suffix):
@@ -671,11 +788,14 @@ def cmd_move(a):
         elif ssh(h, 'test -d ~/%s%s' % (rel, suffix), user=user, check=False).returncode == 0:
             print('   %s:~/%s ...' % (h, rel + suffix), flush=True)
             rsync(repo + suffix, h, user, rel + suffix, delete=True, reverse=True, exclude=extra)
-    arrive = '%s/bin/remote _arrive %s' % ('~/' + mf, '~/' + rel)
+    wts = [x for x in src.sh('cd %s 2>/dev/null && for d in */; do [ -e "$d/.git" ] && echo "${d%%/}"; done; true' % End.p(rel + '-wt')).splitlines() if x]
+    sent = sum(carry_tracked(src, dst, r, list(NO_COPY) + extra) for r in [rel] + [rel + '-wt/' + x for x in wts])
+    if sent:
+        print('   %d tracked file(s) under a name that is not copied: sent' % sent, flush=True)
     if src_is_here:
-        ssh(h, arrive, user=user)
+        ssh(h, '~/%s/bin/remote _arrive ~/%s%s' % (mf, rel, ' --main ~/' + main_rel if main_rel else ''), user=user)
     else:
-        subprocess.run([os.path.join(lib.HERE, 'remote'), '_arrive', repo], check=True)
+        subprocess.run([os.path.join(lib.HERE, 'remote'), '_arrive', repo] + (['--main', os.path.join(HOME, main_rel)] if main_rel else []), check=True)
     print('moved. The run belongs to %s. Start it: remote start %s%s' % (target_id, repo, '' if src_is_here else ' --local'))
 
 
@@ -686,6 +806,17 @@ def cmd_arrive(a):
     wt = lib.worktrees_dir(repo)
     dirs = [os.path.join(wt, d) for d in sorted(os.listdir(wt))] if os.path.isdir(wt) else []
     dirs = [d for d in dirs if os.path.isdir(d)]  # a marker file next to the worktrees is not one
+    main = os.path.realpath(os.path.expanduser(opt(a, '--main'))) if opt(a, '--main') else None
+    if main:  # the project repo is a linked worktree: both ends of each link name this machine's paths again
+        for d in [repo] + dirs:
+            f = os.path.join(d, '.git')
+            if not os.path.isfile(f):
+                continue
+            name = os.path.basename(open(f).read().strip().split('gitdir:', 1)[-1].strip().rstrip('/'))
+            admin = os.path.join(main, '.git', 'worktrees', name)
+            if name and os.path.isdir(admin):
+                open(f, 'w').write('gitdir: %s\n' % admin)
+                open(os.path.join(admin, 'gitdir'), 'w').write(f + '\n')
     subprocess.run(['git', '-C', repo, 'worktree', 'repair'] + [d for d in dirs if os.path.exists(os.path.join(d, '.git'))])
     err = lib.claim_run_host(repo)
     if err:
