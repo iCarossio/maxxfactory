@@ -1,6 +1,6 @@
 ---
 name: maxxfactory-continue
-description: Resume an autopilot run exactly where it stopped, in a new or compacted coordinator session, without asking setup questions again. Finds the project from the nearest .maxxfactory/state.json, re-records the coordinator account, refreshes quotas, restarts the pipeline and wait-approval jobs if they died, recovers interrupted tickets, reads the Linear handoff comment, then hands over to the /maxxfactory-run loop. Use when the user says "/maxxfactory-continue", "autopilot continue", "continue the autopilot", "resume the autopilot", "pick up where it was", or asks to continue or move the run on another machine ("continue the project on the server", "on the VPS", "bring it back to this machine").
+description: Resume an autopilot run exactly where it stopped, in a new or compacted coordinator session, without asking setup questions again. Finds the project from the nearest .maxxfactory/state.json, re-records the coordinator account, refreshes quotas, restarts the pipeline and wait-approval jobs if they died, recovers interrupted tickets, reads the Linear handoff comment, then hands over to the /maxxfactory-run loop. Use when the user says "/maxxfactory-continue", "autopilot continue", "continue the autopilot", "resume the autopilot", "pick up where it was", or asks to continue or move the run on another machine ("continue the project on the server", "bring it back to this machine").
 ---
 
 # Autopilot: continue

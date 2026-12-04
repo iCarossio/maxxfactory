@@ -136,7 +136,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/handoff` | hands a run to another coordinator session: `check` lists what must be settled or written down first, `prompt` prints the prompt for the next session (refused while a `BLOCK` line is left), `show` prints the last one |
 | `bin/decision` | the sourced decision log in `PLAN.md` |
 | `bin/state` | locked edits of `.maxxfactory/state.json`; `host` shows, claims or releases the machine the run belongs to |
-| `bin/remote` | runs maxxfactory on a server reached over SSH as well: `add`, `setup`, `login`, `doctor`, `env` (clipboard here to `.env` there), `attach`, `where`, `stop`, `move`, `start` |
+| `bin/remote` | runs maxxfactory on a server reached over SSH as well: `status` and `none` (the server is proposed once, at init, and the answer recorded), `add`, `setup`, `login`, `doctor`, `env` (clipboard here to `.env` there), `attach`, `where`, `stop`, `move`, `start` |
 | `bin/alert` | lists, raises and resolves CRITICAL alerts |
 | `bin/access` | what the agents can act with: ops CLIs logged in, MCP servers, `.env` variable names; `env NAME...`: where a variable is found, checked before calling it missing |
 | `bin/permit` | the permission rules a run needs: `suggest`, `check`, `add`, `note`, `apply` (user settings, with the owner's consent) |

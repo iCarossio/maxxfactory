@@ -1779,6 +1779,20 @@ git -C $AR worktree add -q $AR-wt/T-1 -b mf/T-1 2>/dev/null
 mkdir -p $AR/.maxxfactory; echo '{"project": "P", "branch": "main", "inflight": {"T-1": {"wt": "/home/<u>/x-wt/T-1"}}, "run_host": {"host": "me-box", "moved_from": "far-box"}}' > $AR/.maxxfactory/state.json
 mv $SCR/ar $SCR/ar2; AR=$SCR/ar2/repo
 check "remote _arrive: home paths rewritten, worktrees repaired after the copy, the run taken here" "$(AUTOPILOT_HOST=me-box $H/bin/remote _arrive $AR 2>&1 | grep -c '^arrived') $(J $AR/.maxxfactory/state.json "d['inflight']['T-1']['wt']==__import__('os').path.expanduser('~')+'/x-wt/T-1'") $(git -C $AR-wt/T-1 rev-parse --abbrev-ref HEAD 2>&1) $(J $AR/.maxxfactory/state.json "d['run_host']['host']")" "1 True mf/T-1 me-box"
+RC=$SCR/rcfg; mkdir -p $RC
+RS() { AUTOPILOT_CONFIG_DIR=$RC USER=runner $H/bin/remote "$@" 2>&1; }
+check "remote status: a server is proposed until the owner answers; none and add record the answer" "$(RS status >/dev/null; echo $?) $(RS none | grep -c '^recorded') $(RS status | grep -c '^declined') $(RS add box >/dev/null; RS status) $(RS none | grep -c 'nothing recorded')" "3 1 1 configured: box as runner (default box) 1"
+cat > $SCR/agn.py <<'EOF2'
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader('remote_mod', sys.argv[1] + '/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+m.ssh = lambda *a, **k: type('R', (), {'stdout': '/srv/runner', 'returncode': 0})()
+r = m.root_script('runner', False, m.owner_shell())
+src = open(sys.argv[1] + '/remote').read()
+named = [x for x in ('zsh -l', '-s /usr/bin/zsh', '/home/{user}', "'/home/%s' % user", "(body, '/home/' + user)") if x in src]
+print(named, m.owner_shell(), m.remote_home('box', 'runner'), 'useradd -m -s' in r and 'command -v bash' in r, 'usermod -s' in r)
+EOF2
+check "remote: no shell by name and no /home/<name>: the account's own shell and the home the server reports" "$(SHELL=/bin/fish python3 $SCR/agn.py $H/bin)" "[] bash /srv/runner True False"
 check "remote: the usage prints and exits 0" "$($H/bin/remote -h >/dev/null; echo $?)" "0"
 cat > $SCR/pcheck.py <<'EOF2'
 import sys, importlib.machinery, importlib.util

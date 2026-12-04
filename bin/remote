@@ -5,16 +5,21 @@ project's run between them with an explicit stop on one and start on the other.
 Everything is driven from this machine (the one with a desktop and a clipboard). A remote is an SSH alias from
 ~/.ssh/config; it is registered once and is the default afterwards.
 
+  remote status                          # was a server proposed to the owner? `configured: <alias>...`, `declined` or
+                                         # `not asked` (exit 3: /maxxfactory-init asks the question)
+  remote none                            # the owner wants no server: recorded, never asked again (`remote add` undoes it)
   remote add <ssh-alias> [--user NAME]   # register a machine. NAME: the account the runs use there (default: your user
                                          # name here). Root is never used for runs (Claude Code refuses to skip its
                                          # permission prompts as root)
   remote setup [-H ALIAS] [--roster] [--harden]
                                          # repeatable. As the SSH login (root or a sudoer): base packages (Debian or
-                                         # Ubuntu), the run account (zsh, docker group, your SSH keys). As the run account:
+                                         # Ubuntu), the run account (your SSH keys; when it is created, your shell here if
+                                         # it is zsh or bash, else bash; an account that exists keeps its shell and its
+                                         # home; the docker group when there is one). As the run account:
                                          # the AI CLIs of your roster and the GitHub CLI (no deploy CLI: Vercel, Cloudflare...), a copy of
                                          # this maxxfactory checkout + install.sh, the roster (first time, or --roster: home
-                                         # paths rewritten), your zsh setup (~/.zshrc, the files it sources, oh-my-zsh
-                                         # with its custom plugins and themes), key files of the config directory, the
+                                         # paths rewritten), your zsh setup when you have one (~/.zshrc, the files it sources,
+                                         # oh-my-zsh with its custom plugins and themes), key files of the config directory, the
                                          # login files that hold only API keys (adapters with `login_copy`), Claude Code
                                          # settings, CLAUDE.md and user MCP servers, the git identity. OAuth logins are
                                          # never copied: `remote login`.
@@ -47,6 +52,8 @@ OAuth logins are made fresh on each machine: a copied OAuth file is rotated by o
 Rules (2026-12-04): a check that depends on the project (PROJECT_CHECKS: the tracker key comes from the project's
 `linear_key_file` or `.env`) is made in the project, here and in its copy there, never from outside one. A step that
 prints nothing for more than a few seconds says so first. The maxxfactory copy there is synced before a run starts.
+Nothing here assumes one owner's setup: the home of the run account is read from the server (never `/home/<name>`), its
+shell is its own login shell (never zsh by name), and a session started there gets its flags from the adapter.
 """
 import functools, json, os, re, shlex, shutil, subprocess, sys
 
@@ -62,7 +69,7 @@ HOME = os.path.expanduser('~')
 # What is left out is never deleted on either side (rsync protects excluded names from --delete).
 NO_COPY = ('node_modules', '.venv', '__pycache__', '.next', '.next-*', '.nuxt', '.turbo', '.svelte-kit', '.parcel-cache',
            '.pytest_cache', '.ruff_cache', '.mypy_cache', '.tox')
-APT = ('zsh git tmux jq ripgrep curl ca-certificates build-essential python3 python3-venv rsync unzip nodejs npm '
+APT = ('git tmux jq ripgrep curl ca-certificates build-essential python3 python3-venv rsync unzip nodejs npm '
        'docker.io gh')
 # Ops CLIs: how to install one on a Linux server, and how to log in there (an SSH port forward for the ones whose
 # login waits for a browser callback on localhost).
@@ -107,6 +114,13 @@ def ssh(h, cmd, user=None, tty=False, check=True, capture=False, forward=None, s
     if check and p.returncode:
         die('failed on %s (rc %d): %s%s' % (h, p.returncode, cmd[:200], ('\n' + (p.stderr or '')[-800:]) if capture else ''))
     return p
+
+
+@functools.lru_cache(maxsize=None)
+def remote_home(h, user):
+    """The home of the run account there, as the server says it (an account that existed before may live anywhere)."""
+    out = ssh(h, 'printf %s "$HOME"', user=user, check=False, capture=True).stdout.strip()
+    return out if out.startswith('/') else '/home/' + user
 
 
 def rel_home(path):
@@ -160,7 +174,7 @@ def copy_shell(h, user):
     mark = '# copied by maxxfactory remote setup'
     ssh(h, 'if [ -f ~/.zshrc ] && ! grep -q "^%s" ~/.zshrc && [ ! -e ~/.zshrc.before-maxxfactory ]; then '
            'cp ~/.zshrc ~/.zshrc.before-maxxfactory; fi; cat > ~/.zshrc' % mark, user=user,
-        stdin=mark + '\n' + lib.rewrite_home(body, '/home/' + user))
+        stdin=mark + '\n' + lib.rewrite_home(body, remote_home(h, user)))
     print('  ~/.zshrc (home paths rewritten)')
 
 
@@ -172,12 +186,40 @@ def cmd_add(a):
         die('usage: remote add <ssh-alias> [--user NAME]')
     c = conf()
     c['hosts'][a[0]] = {'user': opt(a, '--user') or os.environ.get('USER') or 'maxxfactory'}
-    c['default'] = a[0]
+    c['default'] = a[0]; c.pop('declined', None)
     os.makedirs(lib.CONFIG_DIR, exist_ok=True); lib.write_json_atomic(CONF, c)
     print('registered %s (run account %s), default remote. Next: remote setup' % (a[0], c['hosts'][a[0]]['user']))
 
 
-def root_script(user, harden):
+def cmd_status(a):
+    """Rule (2026-12-04): a server is proposed once, at /maxxfactory-init, and the answer is recorded either way: an
+    owner who never heard of it cannot ask for it, and one who said no is not asked again."""
+    c = conf()
+    if c.get('hosts'):
+        print('configured: %s (default %s)' % (', '.join('%s as %s' % (k, v.get('user')) for k, v in sorted(c['hosts'].items())), c.get('default')))
+    elif c.get('declined'):
+        print('declined on %s: no server (remote add <ssh-alias> to set one up later)' % c['declined'])
+    else:
+        print('not asked: propose a server to the owner, then `remote add <ssh-alias>` or `remote none`'); sys.exit(3)
+
+
+def cmd_none(a):
+    c = conf()
+    if c.get('hosts'):
+        die('a remote is registered (%s): nothing recorded' % ', '.join(sorted(c['hosts'])))
+    import time
+    c['declined'] = time.strftime('%Y-%m-%d')
+    os.makedirs(lib.CONFIG_DIR, exist_ok=True); lib.write_json_atomic(CONF, c)
+    print('recorded: no server. `remote add <ssh-alias>` sets one up later')
+
+
+def owner_shell():
+    """The shell a new run account gets: the owner's own when it is zsh or bash (so their setup carries over), else bash."""
+    name = os.path.basename(os.environ.get('SHELL') or '')
+    return name if name in ('zsh', 'bash') else 'bash'
+
+
+def root_script(user, harden, shell='bash'):
     keys = '/root/.ssh/authorized_keys'
     return f"""set -e
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
@@ -185,16 +227,18 @@ if ! command -v apt-get >/dev/null; then echo "only Debian and Ubuntu are set up
 export DEBIAN_FRONTEND=noninteractive
 $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq {APT} >/dev/null || $SUDO apt-get install -y -qq {APT.replace(' gh', '')} >/dev/null
+[ {shell} = bash ] || $SUDO apt-get install -y -qq {shell} >/dev/null
 command -v gh >/dev/null || {{ curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | $SUDO dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg status=none
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null
   $SUDO apt-get update -qq && $SUDO apt-get install -y -qq gh >/dev/null; }}
-id {user} >/dev/null 2>&1 || $SUDO useradd -m -s /usr/bin/zsh {user}
-$SUDO usermod -s /usr/bin/zsh -aG docker {user}
-$SUDO install -d -m 700 -o {user} -g {user} /home/{user}/.ssh
+id {user} >/dev/null 2>&1 || $SUDO useradd -m -s "$(command -v {shell} || command -v bash)" {user}
+getent group docker >/dev/null && $SUDO usermod -aG docker {user}
+UH="$(getent passwd {user} | cut -d: -f6)"
+$SUDO install -d -m 700 -o {user} -g {user} "$UH/.ssh"
 if [ -f {keys} ] || [ -f "$HOME/.ssh/authorized_keys" ]; then
-  cat {keys} "$HOME/.ssh/authorized_keys" 2>/dev/null | sort -u | $SUDO tee /home/{user}/.ssh/authorized_keys.new >/dev/null
-  $SUDO sh -c 'cat /home/{user}/.ssh/authorized_keys 2>/dev/null >> /home/{user}/.ssh/authorized_keys.new; sort -u /home/{user}/.ssh/authorized_keys.new > /home/{user}/.ssh/authorized_keys; rm /home/{user}/.ssh/authorized_keys.new'
-  $SUDO chown {user}:{user} /home/{user}/.ssh/authorized_keys; $SUDO chmod 600 /home/{user}/.ssh/authorized_keys
+  cat {keys} "$HOME/.ssh/authorized_keys" 2>/dev/null | sort -u | $SUDO tee "$UH"/.ssh/authorized_keys.new >/dev/null
+  $SUDO env UH="$UH" sh -c 'cat "$UH"/.ssh/authorized_keys 2>/dev/null >> "$UH"/.ssh/authorized_keys.new; sort -u "$UH"/.ssh/authorized_keys.new > "$UH"/.ssh/authorized_keys; rm "$UH"/.ssh/authorized_keys.new'
+  $SUDO chown {user}:{user} "$UH"/.ssh/authorized_keys; $SUDO chmod 600 "$UH"/.ssh/authorized_keys
 fi
 $SUDO loginctl enable-linger {user} 2>/dev/null || true
 $SUDO systemctl enable --now docker >/dev/null 2>&1 || true
@@ -236,7 +280,7 @@ def cmd_setup(a):
     print('== %s: packages and the run account %s' % (h, user), flush=True)
     if user == 'root':
         die('the run account must not be root: `remote add %s --user NAME`' % h)
-    ssh(h, root_script(user, '--harden' in a))
+    ssh(h, root_script(user, '--harden' in a, owner_shell()))
     ssh(h, 'true', user=user)  # the run account answers with your keys
     ad, reg = lib.adapters(), lib.load_reg(warn=False)
     mf_rel = rel_home(lib.HOME)
@@ -247,7 +291,7 @@ def cmd_setup(a):
     prof = ('export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.opencode/bin:$PATH"\n'
             'export AUTOPILOT_CONFIG_DIR="$HOME/%s"\n' % rel_home(lib.CONFIG_DIR))
     ssh(h, 'mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global && '
-           'touch ~/.zshenv ~/.zshrc ~/.profile && for f in ~/.zshenv ~/.zshrc ~/.profile; do grep -q "# maxxfactory" "$f" || '
+           'touch ~/.zshenv ~/.zshrc ~/.profile ~/.bashrc && for f in ~/.zshenv ~/.zshrc ~/.profile ~/.bashrc; do grep -q "# maxxfactory" "$f" || '
            'printf "%%s\\n" "# maxxfactory" %s >> "$f"; done' % ' '.join(shlex.quote(x) for x in prof.splitlines()), user=user)
     print('== %s: CLIs' % h, flush=True)
     missing = []
@@ -290,7 +334,7 @@ def cmd_setup(a):
     for f in ('~/.claude/settings.json', '~/.claude/CLAUDE.md'):
         p = os.path.expanduser(f)
         if os.path.isfile(p):
-            body = json.dumps(lib.rewrite_home(lib.read_json(p), '/home/' + user), indent=2) if p.endswith('.json') else open(p).read()
+            body = json.dumps(lib.rewrite_home(lib.read_json(p), remote_home(h, user)), indent=2) if p.endswith('.json') else open(p).read()
             ssh(h, 'mkdir -p ~/.claude && cat > ~/%s' % rel_home(p), user=user, stdin=body)
             print('  %s' % f)
     cj = os.path.expanduser('~/.claude.json')
@@ -298,7 +342,7 @@ def cmd_setup(a):
     if mcp:
         merge = ('import json,os;p=os.path.expanduser("~/.claude.json");d=json.load(open(p)) if os.path.exists(p) else {};'
                  'd.setdefault("mcpServers",{}).update(json.load(open(0)));json.dump(d,open(p,"w"),indent=2)')
-        ssh(h, 'python3 -c %s' % shlex.quote(merge), user=user, stdin=json.dumps(lib.rewrite_home(mcp, '/home/' + user)))
+        ssh(h, 'python3 -c %s' % shlex.quote(merge), user=user, stdin=json.dumps(lib.rewrite_home(mcp, remote_home(h, user))))
         print('  user MCP servers: %s (each one that needs OAuth: /mcp in Claude Code there)' % ', '.join(sorted(mcp)))
     for k in ('user.name', 'user.email'):
         v = subprocess.run(['git', 'config', '--global', k], capture_output=True, text=True).stdout.strip()
@@ -346,7 +390,8 @@ def coordinator_cmd(ad, prompt='/maxxfactory-continue'):
     """The shell command that starts a coordinator session with full access. Rule (2026-12-04): the flags come from the
     adapter (`full_access`), and `command` skips any function or alias of the same name: a session maxxfactory starts
     never depends on the owner's shell setup, without which it asked for permission on every command with nobody
-    there to answer. The shell is still interactive (`zsh -lic`), so the variables of the owner's ~/.zshrc are set."""
+    there to answer. `remote start` runs it in the run account's own login shell, interactive, so what that account's
+    shell files export is set; no shell is assumed by name."""
     fa = ad.get('full_access') or {}
     env = ['%s=%s' % (k, shlex.quote(v)) for k, v in sorted((fa.get('env') or {}).items())]
     return ' '.join(env + ['command', shlex.quote(ad.get('binary', ad['name']))] + [shlex.quote(x) for x in fa.get('argv') or []] + [shlex.quote(prompt)])
@@ -407,10 +452,10 @@ def cmd_login(a):
     print('== %d account(s) to log in on %s' % (len(todo), h))
     for x in unsure:
         print('   %s %s: cannot tell whether it is logged in (remote login --unknown logs it in anyway)'
-              % (x['cli'], x['account'].replace('/home/%s' % user, '~')))
+              % (x['cli'], x['account'].replace(remote_home(h, user), '~')))
     for i, x in enumerate(todo, 1):
         cmd, port = login_cmd(ad[x['cli']], x['home'])
-        print('\n== [%d/%d] %s %s%s' % (i, len(todo), x['cli'], x['account'].replace('/home/%s' % user, '~'),
+        print('\n== [%d/%d] %s %s%s' % (i, len(todo), x['cli'], x['account'].replace(remote_home(h, user), '~'),
                                        ': open the URL below in your browser here and approve' if port else ''))
         ssh(h, cmd, user=user, tty=True, check=False, forward=port)
     print('\n== checking the ops logins here and on %s (about 30 s, no output meanwhile)' % h, flush=True)
@@ -433,7 +478,7 @@ def cmd_doctor(a):
     print('accounts on %s:' % h)
     ad = lib.adapters()
     for x in rows:
-        acc = x['account'].replace('/home/%s' % user, '~')
+        acc = x['account'].replace(remote_home(h, user), '~')
         if (ad.get(x['cli']) or {}).get('desktop_only'):
             print('  %-10s %-36s desktop only: not used there' % (x['cli'], acc)); continue
         s = {True: 'logged in', False: 'NOT LOGGED IN', None: 'unknown'}[x['logged_in']]
@@ -666,7 +711,7 @@ def cmd_start(a):
     sync_runtime(h, hc['user'])
     s = session_name(w['rel'])
     ssh(h, 'tmux has-session -t %s 2>/dev/null || tmux new -d -s %s -c ~/%s %s'
-        % (s, s, w['rel'], shlex.quote('zsh -lic ' + shlex.quote(coordinator_cmd(lib.adapters()['claude']) + '; exec zsh'))),
+        % (s, s, w['rel'], shlex.quote('"${SHELL:-bash}" -lic ' + shlex.quote(coordinator_cmd(lib.adapters()['claude']) + '; exec "${SHELL:-bash}"'))),
         user=hc['user'])
     print('started on %s in tmux session %s. Watch it: remote attach --session %s' % (h, s, s), flush=True)
     # A first start in a folder stops on Claude Code's question about trusting it: nobody is there to answer, and the
@@ -680,7 +725,7 @@ def cmd_start(a):
 def main(a):
     if not a or a[0] in ('-h', '--help'):
         print(__doc__); sys.exit(0 if a else 1)
-    cmds = {'add': cmd_add, 'setup': cmd_setup, 'login': cmd_login, 'doctor': cmd_doctor, 'env': cmd_env,
+    cmds = {'status': cmd_status, 'none': cmd_none, 'add': cmd_add, 'setup': cmd_setup, 'login': cmd_login, 'doctor': cmd_doctor, 'env': cmd_env,
             'attach': cmd_attach, 'where': cmd_where, 'stop': cmd_stop, 'move': cmd_move, 'start': cmd_start,
             '_arrive': cmd_arrive}
     if a[0] not in cmds:
