@@ -17,7 +17,7 @@ You are the coordinator who leaves. The next one starts with `/maxxfactory-conti
 
 ## Steps
 
-1. **Find the run.** The nearest `.maxxfactory/state.json`. None: say so and stop, there is nothing to hand over.
+1. **Find the run.** The nearest `.maxxfactory/state.json`. None: say so and stop, there is nothing to hand over. The next coordinator works on another machine: finish these steps, then `bin/remote doctor --repo <repo>` must exit 0 and the owner runs `bin/remote move <repo> --to <machine>` and `bin/remote start <repo>` (the pipeline stops here and the run belongs to that machine).
 2. **`bin/handoff check`.** Fix every `BLOCK` line with the command it names, then run it again:
    - `decisions`: `bin/decision pending`, mirror each entry in Linear, `bin/decision synced`.
    - `merge`: `bin/pipeline merge` for every approved ticket (`auto_merge` off).

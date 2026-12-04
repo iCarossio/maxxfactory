@@ -23,6 +23,17 @@
     },
     "output": "stdout"
   },
+  "full_access": {
+    "argv": [
+      "--always-approve",
+      "--sandbox",
+      "off"
+    ],
+    "env": {
+      "GROK_SANDBOX": "off"
+    },
+    "doc": "the flags and variables that make this CLI run every tool without asking and without a sandbox. maxxfactory passes them itself, to model runs (`run`) and to a coordinator session it starts (`bin/remote start`): it never relies on an alias or a function of the owner's shell (2026-12-04)"
+  },
   "list_models": {
     "kind": "command",
     "argv": [
@@ -36,7 +47,7 @@
     "argv": [],
     "steps": [
       {
-        "wait_for": "\u276f|Do you trust",
+        "wait_for": "❯|Do you trust",
         "timeout": 50
       },
       {
@@ -44,7 +55,7 @@
         "type": "y"
       },
       {
-        "wait_for": "\u276f",
+        "wait_for": "❯",
         "timeout": 30
       },
       {
@@ -69,7 +80,7 @@
     ],
     "timeout": 110,
     "flags": "S",
-    "regex": "(Weekly|Monthly|Daily|Session|5-hour) limit(?: \\(([^)\\n]+)\\))?[^%]*?(\\d+)%.*?(Resets?:[^\u2502\\n]+)",
+    "regex": "(Weekly|Monthly|Daily|Session|5-hour) limit(?: \\(([^)\\n]+)\\))?[^%]*?(\\d+)%.*?(Resets?:[^│\\n]+)",
     "groups": [
       "window",
       "plan",
@@ -89,5 +100,13 @@
   "coordinator_env": [
     "GROK_SESSION_ID"
   ],
-  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides."
+  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides.",
+  "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+  "account_login": {
+    "file": "auth.json",
+    "file_only": true,
+    "login": [
+      "login"
+    ]
+  }
 }

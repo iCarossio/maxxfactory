@@ -165,7 +165,7 @@ tidy (also run by sync):
      that differs is written. One line per change. --dry-run prints the same lines with a `would ` prefix and writes
      nothing.
 
-Linear access: LINEAR_API_KEY, else the file named by state.json `linear_key_file`.
+Linear access: LINEAR_API_KEY, else the file named by state.json `linear_key_file`, else the project's `.env`.
 Exit: 0 ok; 1 invalid input or a failed step (rerun resumes); 2 a review step gave nothing usable (retry later);
 3 needs approval.
 """
@@ -203,9 +203,9 @@ def die(msg, code=1):
 
 def env(repo):
     e = dict(os.environ, AUTOPILOT_REPO=repo)
-    key_file = lib.load_state(repo).get('linear_key_file')
-    if not e.get('LINEAR_API_KEY') and key_file and os.path.exists(os.path.expanduser(key_file)):
-        e['LINEAR_API_KEY'] = open(os.path.expanduser(key_file)).read().strip()
+    key = lib.env_lookup('LINEAR_API_KEY', repo)[0]  # environment, linear_key_file, then the project's .env
+    if key:
+        e['LINEAR_API_KEY'] = key
     return e
 
 

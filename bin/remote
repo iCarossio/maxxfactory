@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""remote: run maxxfactory on another machine (a Linux server reached over SSH) as well as this one, and move a
+project's run between them with an explicit stop on one and start on the other.
+
+Everything is driven from this machine (the one with a desktop and a clipboard). A remote is an SSH alias from
+~/.ssh/config; it is registered once and is the default afterwards.
+
+  remote add <ssh-alias> [--user NAME]   # register a machine. NAME: the account the runs use there (default: your user
+                                         # name here). Root is never used for runs (Claude Code refuses to skip its
+                                         # permission prompts as root)
+  remote setup [-H ALIAS] [--roster] [--harden]
+                                         # repeatable. As the SSH login (root or a sudoer): base packages (Debian or
+                                         # Ubuntu), the run account (zsh, docker group, your SSH keys). As the run account:
+                                         # the AI CLIs of your roster and the GitHub CLI (no deploy CLI: Vercel, Cloudflare...), a copy of
+                                         # this maxxfactory checkout + install.sh, the roster (first time, or --roster: home
+                                         # paths rewritten), your zsh setup (~/.zshrc, the files it sources, oh-my-zsh
+                                         # with its custom plugins and themes), key files of the config directory, the
+                                         # login files that hold only API keys (adapters with `login_copy`), Claude Code
+                                         # settings, CLAUDE.md and user MCP servers, the git identity. OAuth logins are
+                                         # never copied: `remote login`.
+                                         # --harden: SSH keys only (no password), automatic security updates
+  remote login [-H ALIAS] [--unknown]    # in this terminal, one after another: every roster account not logged in there
+                                         # (device code or URL to paste), then GitHub when it is logged in here and not there
+  remote doctor [-H ALIAS] [--repo PATH] # this machine vs the remote: CLIs, accounts, ops logins, MCP servers, roster size,
+                                         # the maxxfactory copy. Each gap with the command that fixes it. Exit 1 when one
+                                         # blocks a run there. The tracker key is checked in the project (--repo, default:
+                                         # the project of the working directory), here and in its copy there
+  remote env NAME --repo PATH [-H ALIAS] # this machine's clipboard -> NAME=<value> in <repo>/.env there; never printed
+  remote attach [-H ALIAS] [--session S] # SSH + tmux: the session survives a disconnect (default session `maxxfactory`)
+  remote where <repo> [-H ALIAS]         # which machine the project's run belongs to, and what runs on each
+  remote stop <repo> [-H ALIAS]          # stop the run where it runs: the pipeline and every bgrun job, and on a remote
+                                         # the tmux session of its coordinator. The run keeps its machine
+  remote move <repo> --to ALIAS|local [--force]
+                                         # stop the run, hand its lock to the target, copy the repo, its .maxxfactory and its
+                                         # <repo>-wt there (same path under the home; NO_COPY and the project's `pipeline.move_exclude` are not copied),
+                                         # repair the worktrees and rewrite home paths. Refused when the target copy holds
+                                         # the run, or exists and was not left by a previous move (--force)
+  remote start <repo> [-H ALIAS|--local] # start the run on the machine that holds it: on a remote, a tmux session
+                                         # `mf-<repo>` with Claude Code running /maxxfactory-continue
+
+`move` to a remote and `start` on a remote first copy this maxxfactory checkout there, so the run never starts on
+older scripts than the ones here.
+
+Rules (2026-12-03): a project's run belongs to one machine at a time (state.json `run_host`, see lib.run_host_problem;
+the pipeline refuses to move tickets elsewhere); it moves only by `remote move`, never by copying files by hand.
+OAuth logins are made fresh on each machine: a copied OAuth file is rotated by one machine and logs the other out.
+Rules (2026-12-04): a check that depends on the project (PROJECT_CHECKS: the tracker key comes from the project's
+`linear_key_file` or `.env`) is made in the project, here and in its copy there, never from outside one. A step that
+prints nothing for more than a few seconds says so first. The maxxfactory copy there is synced before a run starts.
+"""
+import functools, json, os, re, shlex, shutil, subprocess, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import autopilot_lib as lib
+
+print = functools.partial(print, flush=True)  # ordered with the output of ssh and rsync
+CONF = os.path.join(lib.CONFIG_DIR, 'remote.json')
+HOME = os.path.expanduser('~')
+# Never copied between machines (2026-12-04: a move copied 15 GB of which two thirds were build output): installed
+# dependencies and the caches and build output a tool rebuilds, by directory name. Only names no project tracks in git.
+# A project adds its own rsync patterns in state.json `pipeline.move_exclude` (test artifacts, local data, old logs).
+# What is left out is never deleted on either side (rsync protects excluded names from --delete).
+NO_COPY = ('node_modules', '.venv', '__pycache__', '.next', '.next-*', '.nuxt', '.turbo', '.svelte-kit', '.parcel-cache',
+           '.pytest_cache', '.ruff_cache', '.mypy_cache', '.tox')
+APT = ('zsh git tmux jq ripgrep curl ca-certificates build-essential python3 python3-venv rsync unzip nodejs npm '
+       'docker.io gh')
+# Ops CLIs: how to install one on a Linux server, and how to log in there (an SSH port forward for the ones whose
+# login waits for a browser callback on localhost).
+# Rule (2026-12-04): besides the AI CLIs, a remote is given GitHub only. Deploy CLIs (Vercel, Cloudflare, ...) hold
+# production access: they are never installed or logged in there by this script; a project that needs one is the
+# owner's to set up by hand.
+OPS = {
+    'gh (GitHub)': {'bin': 'gh', 'login': 'gh auth login && gh auth setup-git'},
+}
+# Checks of `access scan` whose answer depends on the project they run in: no CLI to install, a key the project names.
+PROJECT_CHECKS = ('linear (bin/linear)',)
+
+
+def die(msg, code=1):
+    print('remote: ' + msg, file=sys.stderr); sys.exit(code)
+
+
+def conf():
+    return lib.read_json(CONF) if os.path.exists(CONF) else {'hosts': {}}
+
+
+def opt(a, name, default=None):
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+
+
+def host_of(a):
+    c = conf()
+    h = opt(a, '-H') or c.get('default')
+    if not h:
+        die('no remote registered: `remote add <ssh-alias>` first')
+    if h not in c['hosts']:
+        die('%s is not registered: `remote add %s`' % (h, h))
+    return h, c['hosts'][h]
+
+
+def ssh(h, cmd, user=None, tty=False, check=True, capture=False, forward=None, stdin=None):
+    """Run a shell command on the remote, as the run account (`user`) or as the SSH login of the alias."""
+    argv = ['ssh'] + (['-t'] if tty else ['-o', 'BatchMode=yes']) + (['-l', user] if user else [])
+    argv += ['-L', '%d:localhost:%d' % (forward, forward)] if forward else []
+    argv += [h, 'bash -lc ' + shlex.quote(cmd)]
+    p = subprocess.run(argv, capture_output=capture, text=True, input=stdin)
+    if check and p.returncode:
+        die('failed on %s (rc %d): %s%s' % (h, p.returncode, cmd[:200], ('\n' + (p.stderr or '')[-800:]) if capture else ''))
+    return p
+
+
+def rel_home(path):
+    """`path` as seen from a home: ~/<same relative path>, or an error when it is not under this home."""
+    path = os.path.realpath(os.path.expanduser(path))
+    if not path.startswith(HOME + '/'):
+        die('%s is not under your home: a remote copy lives at the same path relative to the home' % path)
+    return path[len(HOME) + 1:]
+
+
+def rsync(src, h, user, dest_rel, delete=False, reverse=False, exclude=()):
+    """A directory copied with rsync, both ways (macOS ships openrsync: no --mkpath, so parents are made first)."""
+    remote = '%s@%s:%s' % (user, h, dest_rel)
+    if reverse:
+        os.makedirs(src, exist_ok=True)
+    else:
+        ssh(h, 'mkdir -p ~/%s' % shlex.quote(dest_rel), user=user)
+    argv = ['rsync', '-a'] + (['--delete'] if delete else []) + sum([['--exclude', x] for x in tuple(NO_COPY) + tuple(exclude)], [])
+    argv += [remote.rstrip('/') + '/', src.rstrip('/') + '/'] if reverse else [src.rstrip('/') + '/', remote.rstrip('/') + '/']
+    if subprocess.run(argv).returncode:
+        die('rsync failed: ' + ' '.join(argv))
+
+
+def put_file(src, h, user, dest_rel):
+    """One private file copied to ~/<dest_rel> there, mode 600."""
+    ssh(h, 'mkdir -p ~/%s' % shlex.quote(os.path.dirname(dest_rel) or '.'), user=user)
+    if subprocess.run(['rsync', '-a', src, '%s@%s:%s' % (user, h, dest_rel)]).returncode:
+        die('rsync failed: %s' % src)
+    ssh(h, 'chmod 600 ~/%s' % shlex.quote(dest_rel), user=user)
+
+
+def copy_shell(h, user):
+    """The owner's zsh setup, so the remote shell looks and behaves like this one: ~/.zshrc (home paths rewritten; the
+    one there is kept once as ~/.zshrc.before-maxxfactory), every file of the home it sources (prompt theme, a secrets
+    file: mode 600), and oh-my-zsh with its custom plugins and themes when this machine uses it. Lines for tools that
+    are absent there must already be guarded in the owner's file: nothing is edited out."""
+    rc = os.path.expanduser('~/.zshrc')
+    if not os.path.isfile(rc):
+        return
+    body = open(rc).read()
+    for rel in sorted(set(re.findall(r'(?:source|\.)\s+"?(?:~|\$HOME)/([\w./-]+)', body))):
+        f = os.path.join(HOME, rel)
+        if os.path.isfile(f) and rel != '.zshrc':
+            put_file(f, h, user, rel); print('  ~/%s' % rel)
+    omz = os.path.join(HOME, '.oh-my-zsh')
+    if os.path.isdir(omz):
+        ssh(h, 'test -d ~/.oh-my-zsh || git clone -q --depth 1 https://github.com/ohmyzsh/ohmyzsh.git ~/.oh-my-zsh', user=user)
+        if os.path.isdir(os.path.join(omz, 'custom')):
+            rsync(os.path.join(omz, 'custom'), h, user, '.oh-my-zsh/custom')
+        print('  oh-my-zsh, its custom plugins and themes')
+    mark = '# copied by maxxfactory remote setup'
+    ssh(h, 'if [ -f ~/.zshrc ] && ! grep -q "^%s" ~/.zshrc && [ ! -e ~/.zshrc.before-maxxfactory ]; then '
+           'cp ~/.zshrc ~/.zshrc.before-maxxfactory; fi; cat > ~/.zshrc' % mark, user=user,
+        stdin=mark + '\n' + lib.rewrite_home(body, '/home/' + user))
+    print('  ~/.zshrc (home paths rewritten)')
+
+
+# ---------------------------------------------------------------- add, setup
+
+
+def cmd_add(a):
+    if not a:
+        die('usage: remote add <ssh-alias> [--user NAME]')
+    c = conf()
+    c['hosts'][a[0]] = {'user': opt(a, '--user') or os.environ.get('USER') or 'maxxfactory'}
+    c['default'] = a[0]
+    os.makedirs(lib.CONFIG_DIR, exist_ok=True); lib.write_json_atomic(CONF, c)
+    print('registered %s (run account %s), default remote. Next: remote setup' % (a[0], c['hosts'][a[0]]['user']))
+
+
+def root_script(user, harden):
+    keys = '/root/.ssh/authorized_keys'
+    return f"""set -e
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+if ! command -v apt-get >/dev/null; then echo "only Debian and Ubuntu are set up automatically; install: {APT}"; exit 3; fi
+export DEBIAN_FRONTEND=noninteractive
+$SUDO apt-get update -qq
+$SUDO apt-get install -y -qq {APT} >/dev/null || $SUDO apt-get install -y -qq {APT.replace(' gh', '')} >/dev/null
+command -v gh >/dev/null || {{ curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | $SUDO dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg status=none
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | $SUDO tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  $SUDO apt-get update -qq && $SUDO apt-get install -y -qq gh >/dev/null; }}
+id {user} >/dev/null 2>&1 || $SUDO useradd -m -s /usr/bin/zsh {user}
+$SUDO usermod -s /usr/bin/zsh -aG docker {user}
+$SUDO install -d -m 700 -o {user} -g {user} /home/{user}/.ssh
+if [ -f {keys} ] || [ -f "$HOME/.ssh/authorized_keys" ]; then
+  cat {keys} "$HOME/.ssh/authorized_keys" 2>/dev/null | sort -u | $SUDO tee /home/{user}/.ssh/authorized_keys.new >/dev/null
+  $SUDO sh -c 'cat /home/{user}/.ssh/authorized_keys 2>/dev/null >> /home/{user}/.ssh/authorized_keys.new; sort -u /home/{user}/.ssh/authorized_keys.new > /home/{user}/.ssh/authorized_keys; rm /home/{user}/.ssh/authorized_keys.new'
+  $SUDO chown {user}:{user} /home/{user}/.ssh/authorized_keys; $SUDO chmod 600 /home/{user}/.ssh/authorized_keys
+fi
+$SUDO loginctl enable-linger {user} 2>/dev/null || true
+$SUDO systemctl enable --now docker >/dev/null 2>&1 || true
+""" + ("""
+$SUDO apt-get install -y -qq unattended-upgrades >/dev/null
+echo 'PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password' | $SUDO tee /etc/ssh/sshd_config.d/50-maxxfactory.conf >/dev/null
+$SUDO sshd -t && $SUDO systemctl reload ssh
+echo "hardened: SSH keys only, automatic security updates"
+""" if harden else '')
+
+
+def wanted_clis(reg, ad):
+    """The CLIs of the roster, plus the Gemini CLI when the roster reaches Google through Antigravity (desktop only)."""
+    clis = {m.get('cli') for m in reg.get('models', {}).values() if not m.get('excluded')}
+    if 'agy' in clis and 'gemini' in ad:
+        clis.add('gemini')
+    return sorted(c for c in clis if c in ad)
+
+
+def login_copy_files(reg, ad):
+    """(local path, path relative to the home) of every login file an adapter marks as API keys only."""
+    out = set()
+    for row in lib.logins(reg=reg, ad=ad, min_hours=0):
+        a = ad.get(row['cli']) or {}
+        spec = a.get('account_login') or {}
+        if not a.get('login_copy') or not spec.get('file'):
+            continue
+        base = row['home'] or os.path.expanduser(a.get('account_default') or spec.get('file_home') or '')
+        f = os.path.join(base, spec['file'])
+        if base and os.path.isfile(f):
+            out.add((f, rel_home(f)))
+    return sorted(out)
+
+
+def cmd_setup(a):
+    h, hc = host_of(a); user = hc['user']
+    print('== %s: packages and the run account %s' % (h, user), flush=True)
+    if user == 'root':
+        die('the run account must not be root: `remote add %s --user NAME`' % h)
+    ssh(h, root_script(user, '--harden' in a))
+    ssh(h, 'true', user=user)  # the run account answers with your keys
+    ad, reg = lib.adapters(), lib.load_reg(warn=False)
+    mf_rel = rel_home(lib.HOME)
+    print('== %s: maxxfactory -> ~/%s' % (h, mf_rel), flush=True)
+    rsync(lib.HOME, h, user, mf_rel)
+    print('== %s: shell' % h, flush=True)
+    copy_shell(h, user)
+    prof = ('export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.opencode/bin:$PATH"\n'
+            'export AUTOPILOT_CONFIG_DIR="$HOME/%s"\n' % rel_home(lib.CONFIG_DIR))
+    ssh(h, 'mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global && '
+           'touch ~/.zshenv ~/.zshrc ~/.profile && for f in ~/.zshenv ~/.zshrc ~/.profile; do grep -q "# maxxfactory" "$f" || '
+           'printf "%%s\\n" "# maxxfactory" %s >> "$f"; done' % ' '.join(shlex.quote(x) for x in prof.splitlines()), user=user)
+    print('== %s: CLIs' % h, flush=True)
+    missing = []
+    for c in wanted_clis(reg, ad):
+        b, inst = ad[c].get('binary', c), ad[c].get('install')
+        if ad[c].get('desktop_only'):
+            print('  %-10s desktop only: its models are not available there%s' % (c, ' (Google: through gemini)' if c == 'agy' else '')); continue
+        if ssh(h, 'command -v %s' % b, user=user, check=False, capture=True).returncode == 0:
+            print('  %-10s installed' % c); continue
+        if not inst:
+            missing.append(c); print('  %-10s NO INSTALL RECIPE: install it by hand there (adapter has no `install`)' % c); continue
+        r = ssh(h, inst, user=user, check=False, capture=True)
+        print('  %-10s %s' % (c, 'installed' if r.returncode == 0 else 'INSTALL FAILED: ' + (r.stderr or r.stdout)[-300:].strip()))
+    scan = access_scan_local()
+    for name, o in OPS.items():
+        if scan.get(name) and o.get('install') and ssh(h, 'command -v %s' % o['bin'], user=user, check=False, capture=True).returncode:
+            r = ssh(h, o['install'], user=user, check=False, capture=True)
+            print('  %-10s %s' % (o['bin'], 'installed' if r.returncode == 0 else 'INSTALL FAILED'))
+    print('== %s: configuration' % h, flush=True)
+    cfg_rel = rel_home(lib.CONFIG_DIR)
+    has_roster = ssh(h, 'test -f ~/%s/models.json' % cfg_rel, user=user, check=False).returncode == 0
+    ssh(h, 'mkdir -p ~/%s && chmod 700 ~/%s' % (cfg_rel, cfg_rel), user=user)
+    for name in os.listdir(lib.CONFIG_DIR):
+        p = os.path.join(lib.CONFIG_DIR, name)
+        if os.path.isfile(p) and (name.endswith('.key') or name == 'private-terms.txt'):
+            put_file(p, h, user, os.path.join(cfg_rel, name))
+        elif os.path.isdir(p) and name in ('harnesses', 'prompts'):
+            rsync(p, h, user, os.path.join(cfg_rel, name))
+    if not has_roster or '--roster' in a:
+        tmp = '/tmp/maxxfactory-roster-%d.json' % os.getpid()
+        ssh(h, 'umask 077; cat > %s' % tmp, user=user, stdin=json.dumps(reg))
+        ssh(h, 'cd ~/%s && ./bin/harness init --import %s --force >/dev/null; rc=$?; rm -f %s; exit $rc' % (mf_rel, tmp, tmp), user=user)
+        print('  roster %s (home paths rewritten)' % ('replaced' if has_roster else 'imported'))
+    else:
+        print('  roster kept (the remote keeps its own health and cooldowns; --roster replaces it)')
+    ssh(h, 'cd ~/%s && ./install.sh >/dev/null 2>&1 || true' % mf_rel, user=user)
+    for f, rel in login_copy_files(reg, ad):
+        put_file(f, h, user, rel)
+        print('  copied API-key login file ~/%s' % rel)
+    for f in ('~/.claude/settings.json', '~/.claude/CLAUDE.md'):
+        p = os.path.expanduser(f)
+        if os.path.isfile(p):
+            body = json.dumps(lib.rewrite_home(lib.read_json(p), '/home/' + user), indent=2) if p.endswith('.json') else open(p).read()
+            ssh(h, 'mkdir -p ~/.claude && cat > ~/%s' % rel_home(p), user=user, stdin=body)
+            print('  %s' % f)
+    cj = os.path.expanduser('~/.claude.json')
+    mcp = lib.read_json(cj).get('mcpServers') if os.path.isfile(cj) else None
+    if mcp:
+        merge = ('import json,os;p=os.path.expanduser("~/.claude.json");d=json.load(open(p)) if os.path.exists(p) else {};'
+                 'd.setdefault("mcpServers",{}).update(json.load(open(0)));json.dump(d,open(p,"w"),indent=2)')
+        ssh(h, 'python3 -c %s' % shlex.quote(merge), user=user, stdin=json.dumps(lib.rewrite_home(mcp, '/home/' + user)))
+        print('  user MCP servers: %s (each one that needs OAuth: /mcp in Claude Code there)' % ', '.join(sorted(mcp)))
+    for k in ('user.name', 'user.email'):
+        v = subprocess.run(['git', 'config', '--global', k], capture_output=True, text=True).stdout.strip()
+        if v:
+            ssh(h, 'git config --global %s %s' % (k, shlex.quote(v)), user=user)
+    print('done. Next: remote login (fresh logins there), then remote doctor' + (
+        '. CLIs to install by hand: ' + ', '.join(missing) if missing else ''))
+
+
+# ---------------------------------------------------------------- login, doctor, env, attach
+
+
+def access_scan_local(repo=None):
+    p = subprocess.run([os.path.join(lib.HERE, 'access'), 'scan', '--json'], capture_output=True, text=True, cwd=repo)
+    try:
+        return {x['name']: x['logged_in'] for x in json.loads(p.stdout)['cli']}
+    except (ValueError, KeyError):
+        return {}
+
+
+def access_scan_remote(h, user, mf_rel, rel=None):
+    """The scan there, run in the project's copy (`rel`, relative to the home) when it has one."""
+    p = ssh(h, '%s~/%s/bin/access scan --json' % ('cd ~/%s 2>/dev/null; ' % rel if rel else '', mf_rel),
+            user=user, check=False, capture=True)
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return {'cli': [], 'mcp': []}
+
+
+def project_check_line(name, ok_there, repo, has_copy):
+    """(text, blocks a run) for a PROJECT_CHECKS entry that passes here. It is a gap only when the project's copy
+    there fails it: outside a project, or before the copy exists, there is nothing to compare."""
+    if not repo:
+        return 'depends on the project: run `remote doctor` in the project, or with --repo PATH', False
+    if not has_copy:
+        return 'no copy of the project there yet: checked once it is moved (remote move)', False
+    if ok_there:
+        return 'ok', False
+    return ('NO KEY in the project copy there -> remote setup (copies the *.key files of the config directory), '
+            'or remote env LINEAR_API_KEY --repo %s' % repo), True
+
+
+def coordinator_cmd(ad, prompt='/maxxfactory-continue'):
+    """The shell command that starts a coordinator session with full access. Rule (2026-12-04): the flags come from the
+    adapter (`full_access`), and `command` skips any function or alias of the same name: a session maxxfactory starts
+    never depends on the owner's shell setup, without which it asked for permission on every command with nobody
+    there to answer. The shell is still interactive (`zsh -lic`), so the variables of the owner's ~/.zshrc are set."""
+    fa = ad.get('full_access') or {}
+    env = ['%s=%s' % (k, shlex.quote(v)) for k, v in sorted((fa.get('env') or {}).items())]
+    return ' '.join(env + ['command', shlex.quote(ad.get('binary', ad['name']))] + [shlex.quote(x) for x in fa.get('argv') or []] + [shlex.quote(prompt)])
+
+
+def check_tools(st):
+    """The programs the project's `checks` and `pipeline.setup` start: the first word of each command of a line
+    (split on `&&`, `||`, `;`, `|`), without shell built-ins, assignments and paths inside the repo."""
+    skip = {'cd', 'test', '[', '[[', 'export', 'set', 'echo', 'true', 'false', 'exit', 'if', 'then', 'fi', 'for', 'do',
+            'done', 'while', 'source', '.', 'exec', 'env', 'time', 'chmod', 'grep', 'mkdir', 'rm', 'cp', 'mv', 'cat'}
+    out = []
+    for line in list(st.get('checks') or []) + [(st.get('pipeline') or {}).get('setup') or '']:
+        for part in re.split(r'&&|\|\||;|\|', line if isinstance(line, str) else ''):
+            words = [x for x in part.split() if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', x)]
+            w = words[0] if words else ''
+            if w and w not in skip and '/' not in w and re.match(r'^[A-Za-z0-9_.+-]+$', w) and w not in out:
+                out.append(w)
+    return out
+
+
+def sync_runtime(h, user):
+    """This maxxfactory checkout copied over the one there (nothing deleted there)."""
+    print('== maxxfactory -> %s:~/%s' % (h, rel_home(lib.HOME)), flush=True)
+    rsync(lib.HOME, h, user, rel_home(lib.HOME))
+
+
+def runtime_drift(h, user):
+    """Files of this checkout that differ from the copy there (checksums, dry run), or None when rsync cannot tell."""
+    argv = ['rsync', '-nrc', '--out-format=%n', '--exclude', '.git'] + sum([['--exclude', x] for x in NO_COPY], [])
+    p = subprocess.run(argv + [lib.HOME.rstrip('/') + '/', '%s@%s:%s/' % (user, h, rel_home(lib.HOME))],
+                       capture_output=True, text=True)
+    if p.returncode:
+        return None
+    return [l for l in p.stdout.splitlines() if l.strip() and not l.startswith('skipping ') and not l.endswith('/')]
+
+
+def login_cmd(a, home):
+    """The login command of one account there. A CLI whose login page redirects to a local port (`login_forward`)
+    uses its normal login, through a forwarded port, so the browser on this machine completes it; otherwise the
+    headless login (device code, or a URL and a code to paste)."""
+    spec = a.get('account_login') or {}
+    argv = spec.get('login') if spec.get('login_forward') else (spec.get('login_headless') or spec.get('login'))
+    cmd = '%s %s' % (a.get('binary', a['name']), ' '.join(argv or ['login']))
+    if home and a.get('account_env'):
+        cmd = 'mkdir -p %s && %s=%s %s' % (shlex.quote(home), a['account_env'], shlex.quote(home), cmd)
+    return cmd, spec.get('login_forward')
+
+
+def cmd_login(a):
+    """Every account there that is not logged in, one after another, each in its own SSH session (with the port its
+    login page redirects to forwarded here)."""
+    h, hc = host_of(a); user = hc['user']; mf_rel = rel_home(lib.HOME); ad = lib.adapters()
+    p = ssh(h, '~/%s/bin/harness logins --json' % mf_rel, user=user, check=False, capture=True)
+    rows = json.loads(p.stdout) if p.stdout.strip().startswith('[') else []
+    todo = [x for x in rows if not (ad.get(x['cli']) or {}).get('desktop_only')
+            and (x['problem'] or ('--unknown' in a and x['logged_in'] is None))]
+    unsure = [x for x in rows if x not in todo and x['logged_in'] is None and not (ad.get(x['cli']) or {}).get('desktop_only')]
+    print('== %d account(s) to log in on %s' % (len(todo), h))
+    for x in unsure:
+        print('   %s %s: cannot tell whether it is logged in (remote login --unknown logs it in anyway)'
+              % (x['cli'], x['account'].replace('/home/%s' % user, '~')))
+    for i, x in enumerate(todo, 1):
+        cmd, port = login_cmd(ad[x['cli']], x['home'])
+        print('\n== [%d/%d] %s %s%s' % (i, len(todo), x['cli'], x['account'].replace('/home/%s' % user, '~'),
+                                       ': open the URL below in your browser here and approve' if port else ''))
+        ssh(h, cmd, user=user, tty=True, check=False, forward=port)
+    print('\n== checking the ops logins here and on %s (about 30 s, no output meanwhile)' % h, flush=True)
+    here = access_scan_local()
+    there = {x['name']: x['logged_in'] for x in access_scan_remote(h, user, mf_rel).get('cli', [])}
+    for name, o in OPS.items():
+        if here.get(name) and not there.get(name) and o.get('login'):
+            print('\n== %s on %s: %s' % (name, h, o['login']), flush=True)
+            ssh(h, o['login'], user=user, tty=True, check=False, forward=o.get('forward'))
+    print('done. Check with: remote doctor', flush=True)
+
+
+def cmd_doctor(a):
+    h, hc = host_of(a); user = hc['user']; mf_rel = rel_home(lib.HOME)
+    if ssh(h, 'test -x ~/%s/bin/harness' % mf_rel, user=user, check=False).returncode:
+        die('maxxfactory is not set up on %s: remote setup' % h)
+    bad = 0
+    p = ssh(h, '~/%s/bin/harness logins --json' % mf_rel, user=user, check=False, capture=True)
+    rows = json.loads(p.stdout or '[]') if p.stdout.strip().startswith('[') else []
+    print('accounts on %s:' % h)
+    ad = lib.adapters()
+    for x in rows:
+        acc = x['account'].replace('/home/%s' % user, '~')
+        if (ad.get(x['cli']) or {}).get('desktop_only'):
+            print('  %-10s %-36s desktop only: not used there' % (x['cli'], acc)); continue
+        s = {True: 'logged in', False: 'NOT LOGGED IN', None: 'unknown'}[x['logged_in']]
+        print('  %-10s %-36s %s%s' % (x['cli'], acc, s, ('  -> remote login' if x['problem'] else
+                                                         '  -> remote login --unknown' if x['logged_in'] is None else '')))
+        bad += bool(x['problem'])
+    local_n = len(lib.load_reg(warn=False).get('models', {}))
+    rn = ssh(h, 'python3 -c "import json,os;print(len(json.load(open(os.path.expanduser(\'~/%s/models.json\')))[\'models\']))"'
+             % rel_home(lib.CONFIG_DIR), user=user, check=False, capture=True).stdout.strip()
+    print('roster: %s models there, %d here%s' % (rn or '?', local_n, '' if rn == str(local_n) else '  -> remote setup --roster to align'))
+    diff = runtime_drift(h, user)
+    print('maxxfactory there: %s' % ('cannot compare (rsync)' if diff is None else 'same as here' if not diff else
+          '%d file(s) differ from here (%s%s)  -> copied by remote move and remote start, or remote setup'
+          % (len(diff), ', '.join(diff[:4]), ', ...' if len(diff) > 4 else '')))
+    repo = os.path.realpath(opt(a, '--repo')) if opt(a, '--repo') else lib.find_repo(required=False)
+    rel = rel_home(repo) if repo else None
+    has_copy = bool(rel) and ssh(h, 'test -d ~/%s/.maxxfactory -o -d ~/%s/.autopilot' % (rel, rel), user=user, check=False).returncode == 0
+    if repo and has_copy:
+        tools = check_tools(lib.load_state(repo))
+        gone = [t for t in tools if ssh(h, 'command -v %s' % shlex.quote(t), user=user, check=False, capture=True).returncode]
+        if tools:
+            print('tools of the project\'s checks and setup there: %s' % ('ok (%s)' % ', '.join(tools) if not gone else
+                  'NOT INSTALLED: %s -> install there (remote attach), or let the project\'s `pipeline.setup` install them' % ', '.join(gone)))
+            bad += bool(gone)
+    print('checking the ops logins and MCP servers here and on %s (about 30 s, no output meanwhile)' % h, flush=True)
+    here = access_scan_local(repo)
+    rs = access_scan_remote(h, user, mf_rel, rel if has_copy else None)
+    there = {x['name']: x['logged_in'] for x in rs.get('cli', [])}
+    print('ops CLIs logged in here%s:' % (' (project %s)' % repo if repo else ''))
+    for name, ok in here.items():
+        if ok and name in PROJECT_CHECKS:
+            st, blocks = project_check_line(name, there.get(name), repo, has_copy)
+            print('  %-24s %s' % (name, st)); bad += blocks
+        elif ok and name in OPS:
+            st = 'ok' if there.get(name) else ('NOT LOGGED IN -> remote login' if name in there else 'NOT INSTALLED -> remote setup')
+            print('  %-24s %s' % (name, st)); bad += st != 'ok'
+        elif ok:
+            print('  %-24s %s' % (name, 'ok' if there.get(name) else 'not set up there (never by this script: by hand if a project needs it)'))
+    mcp_there = {x.get('name'): x.get('status') for x in rs.get('mcp', [])}
+    if mcp_there:
+        print('MCP servers there needing attention (claude, /mcp):')
+        for n, s in sorted(mcp_there.items()):
+            if s and 'Connected' not in s:
+                print('  %-38s %s' % (n, s))
+    gem = ssh(h, 'command -v gemini >/dev/null && test -f ~/.gemini/oauth_creds.json', user=user, check=False).returncode == 0
+    if 'gemini' in wanted_clis(lib.load_reg(warn=False), lib.adapters()):
+        print('gemini CLI: %s' % ('logged in' if gem else 'not logged in -> run `gemini` once there (remote attach)'))
+        if not any(m.get('cli') == 'gemini' for m in lib.load_reg(warn=False).get('models', {}).values()):
+            print('  no roster entry runs Google models through gemini: once logged in there, `bin/harness add-model <key> '
+                  '--cli gemini --model <id>` there for each model, then `bin/run-model smoke <key>`')
+    sys.exit(1 if bad else 0)
+
+
+def clipboard():
+    for argv in (['pbpaste'], ['wl-paste', '-n'], ['xclip', '-o', '-selection', 'clipboard'], ['xsel', '-ob']):
+        if shutil.which(argv[0]):
+            return subprocess.run(argv, capture_output=True, text=True).stdout
+    die('no clipboard tool here (pbpaste, wl-paste, xclip, xsel)')
+
+
+def cmd_env(a):
+    if not a or not a[0].replace('_', 'a').isalnum() or a[0][0].isdigit() or not opt(a, '--repo'):
+        die('usage: remote env NAME --repo PATH [-H ALIAS]')
+    h, hc = host_of(a); name = a[0]
+    v = clipboard()
+    if not v.strip() or '\n' in v.strip():
+        die('the clipboard is empty or holds several lines: nothing written')
+    rel = rel_home(opt(a, '--repo'))
+    script = ('import os,sys,re;p=os.path.expanduser(%r);n=%r;v=sys.stdin.read().strip();'
+              'L=[l for l in (open(p).read().splitlines() if os.path.exists(p) else []) if not re.match(r"\\s*(export\\s+)?"+n+r"\\s*=",l)];'
+              'L.append(n+"="+v);os.umask(0o077);open(p,"w").write("\\n".join(L)+"\\n");os.chmod(p,0o600);print("wrote",n,"to",p)'
+              % ('~/%s/.env' % rel, name))
+    ssh(h, 'python3 -c %s' % shlex.quote(script), user=hc['user'], stdin=v)
+
+
+def cmd_attach(a):
+    h, hc = host_of(a); s = opt(a, '--session', 'maxxfactory')
+    os.execvp('ssh', ['ssh', '-t', '-l', hc['user'], h, 'tmux new -A -s %s' % shlex.quote(s)])
+
+
+# ---------------------------------------------------------------- where, stop, move, start
+
+
+def session_name(rel):
+    return 'mf-' + os.path.basename(rel).replace('.', '-')
+
+
+def remote_state(h, user, rel):
+    p = ssh(h, 'cat ~/%s/.maxxfactory/state.json 2>/dev/null' % rel, user=user, check=False, capture=True)
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def remote_id(h, user):
+    return ssh(h, 'python3 -c "import socket,os;print((os.environ.get(\'AUTOPILOT_HOST\') or socket.gethostname().split(\'.\')[0]).strip())"',
+               user=user, capture=True).stdout.strip()
+
+
+def where(repo, h, hc):
+    rel = rel_home(repo); user = hc['user']
+    st_here = lib.load_state(repo) if os.path.isdir(lib.pdir(repo)) else None
+    st_there = remote_state(h, user, rel)
+    rid = remote_id(h, user)
+    owner = lib.run_host(st_here or {}) or lib.run_host(st_there or {})
+    running_there = ssh(h, 'cd ~/%s 2>/dev/null && ~/%s/bin/bgrun ls 2>/dev/null | grep -c ": running" ; tmux has-session -t %s 2>/dev/null && echo tmux'
+                        % (rel, rel_home(lib.HOME), session_name(rel)), user=user, check=False, capture=True).stdout.split()
+    return {'rel': rel, 'here': lib.host_id(), 'there': rid, 'owner': owner, 'state_here': st_here, 'state_there': st_there,
+            'clock_here': bool(st_here) and lib.clock_alive(repo), 'jobs_there': running_there}
+
+
+def cmd_where(a):
+    repo = os.path.realpath(a[0]) if a else die('usage: remote where <repo>')
+    h, hc = host_of(a[1:]); w = where(repo, h, hc)
+    print('run belongs to: %s' % (w['owner'] or 'no machine yet (the first `pipeline run` takes it)'))
+    print('here (%s): %s, pipeline %s' % (w['here'], 'copy present' if w['state_here'] else 'no copy', 'RUNNING' if w['clock_here'] else 'stopped'))
+    jobs = [x for x in w['jobs_there'] if x not in ('0', '')]
+    print('%s (%s): %s, %s' % (h, w['there'], 'copy present' if w['state_there'] else 'no copy',
+                               ('running: %s bgrun job(s)%s' % (jobs[0], ' + coordinator session' if 'tmux' in jobs else '')
+                                if jobs and jobs[0] != 'tmux' else 'coordinator session running' if jobs else 'nothing running')))
+
+
+def stop_here(repo):
+    subprocess.run([os.path.join(lib.HERE, 'bgrun'), 'stop', 'all'], cwd=repo)
+    if lib.clock_alive(repo):
+        die('the pipeline still holds its lock here: stop it (the bgrun job, or the shell that runs `pipeline run`), then rerun')
+    print('stopped here. Close the coordinator session of this project on this machine: it must not merge any more.')
+
+
+def stop_there(h, hc, rel):
+    mf = rel_home(lib.HOME)
+    ssh(h, 'cd ~/%s && ~/%s/bin/bgrun stop all; tmux kill-session -t %s 2>/dev/null; true' % (rel, mf, session_name(rel)), user=hc['user'])
+    print('stopped on %s (pipeline, bgrun jobs, coordinator session %s)' % (h, session_name(rel)))
+
+
+def cmd_stop(a):
+    repo = os.path.realpath(a[0]) if a else die('usage: remote stop <repo>')
+    h, hc = host_of(a[1:]); w = where(repo, h, hc)
+    if w['owner'] in (None, w['here']) and w['state_here']:
+        stop_here(repo)
+    if w['owner'] == w['there'] or [x for x in w['jobs_there'] if x != '0']:
+        stop_there(h, hc, w['rel'])
+
+
+def cmd_move(a):
+    repo = os.path.realpath(a[0]) if a and not a[0].startswith('-') else die('usage: remote move <repo> --to ALIAS|local')
+    to = opt(a, '--to') or die('usage: remote move <repo> --to ALIAS|local')
+    c = conf()
+    h = to if to != 'local' else (opt(a, '-H') or c.get('default'))
+    if not h or h not in c['hosts']:
+        die('unknown remote %s: remote add %s' % (h, h))
+    hc = c['hosts'][h]; user = hc['user']
+    w = where(repo, h, hc)
+    rel, mf = w['rel'], rel_home(lib.HOME)
+    src_is_here = to != 'local'
+    target_id = w['there'] if src_is_here else w['here']
+    if w['owner'] == target_id:
+        die('the run already belongs to %s: remote start' % target_id)
+    if src_is_here and not w['state_here']:
+        die('no project here: %s has no .maxxfactory/state.json' % repo)
+    if not src_is_here and not w['state_there']:
+        die('no project at ~/%s on %s' % (rel, h))
+    tgt_state = w['state_there'] if src_is_here else w['state_here']
+    if tgt_state and lib.run_host(tgt_state) == target_id:
+        die('the copy on %s holds the run: stop it there first' % target_id)
+    if tgt_state and not (tgt_state.get('run_host') or {}).get('moved_from') and '--force' not in a:
+        die('a copy of the project already exists on %s and was not left by a move: it would be replaced (--force)' % target_id)
+    if src_is_here:
+        sync_runtime(h, user)
+    print('== stop on %s' % (w['here'] if src_is_here else h), flush=True)
+    if src_is_here:
+        stop_here(repo)
+        r = subprocess.run([os.path.join(lib.HERE, 'state'), 'host', 'release', target_id], cwd=repo)
+    else:
+        stop_there(h, hc, rel)
+        r = ssh(h, 'cd ~/%s && ~/%s/bin/state host release %s' % (rel, mf, shlex.quote(target_id)), user=user, check=False)
+    if r.returncode:
+        die('the lock was not released: nothing copied')
+    src_state = (w['state_here'] if src_is_here else w['state_there']) or {}
+    extra = [x for x in ((src_state.get('pipeline') or {}).get('move_exclude') or []) if isinstance(x, str) and x.strip()]
+    print('== copy to %s (rsync prints nothing until a directory is done: minutes for a repo of several GB)'
+          % (h if src_is_here else w['here']), flush=True)
+    print('   not copied: %s' % ', '.join(list(NO_COPY) + extra), flush=True)
+    for suffix in ('', '-wt'):
+        if src_is_here:
+            if os.path.isdir(repo + suffix):
+                print('   %s ...' % (repo + suffix), flush=True)
+                rsync(repo + suffix, h, user, rel + suffix, delete=True, exclude=extra)
+        elif ssh(h, 'test -d ~/%s%s' % (rel, suffix), user=user, check=False).returncode == 0:
+            print('   %s:~/%s ...' % (h, rel + suffix), flush=True)
+            rsync(repo + suffix, h, user, rel + suffix, delete=True, reverse=True, exclude=extra)
+    arrive = '%s/bin/remote _arrive %s' % ('~/' + mf, '~/' + rel)
+    if src_is_here:
+        ssh(h, arrive, user=user)
+    else:
+        subprocess.run([os.path.join(lib.HERE, 'remote'), '_arrive', repo], check=True)
+    print('moved. The run belongs to %s. Start it: remote start %s%s' % (target_id, repo, '' if src_is_here else ' --local'))
+
+
+def cmd_arrive(a):
+    """On the target, after the copy: home paths rewritten, worktrees repaired, the lock taken."""
+    repo = os.path.realpath(os.path.expanduser(a[0]))
+    lib.update_state(repo, lambda st: st.update(lib.rewrite_home(dict(st))))
+    wt = lib.worktrees_dir(repo)
+    dirs = [os.path.join(wt, d) for d in sorted(os.listdir(wt))] if os.path.isdir(wt) else []
+    dirs = [d for d in dirs if os.path.isdir(d)]  # a marker file next to the worktrees is not one
+    subprocess.run(['git', '-C', repo, 'worktree', 'repair'] + [d for d in dirs if os.path.exists(os.path.join(d, '.git'))])
+    err = lib.claim_run_host(repo)
+    if err:
+        die(err)
+    setup = (lib.load_state(repo).get('pipeline') or {}).get('setup')
+    if setup:
+        for d in [repo] + dirs:
+            print('setup in %s' % d, flush=True)
+            subprocess.run(setup, shell=True, cwd=d)
+    print('arrived: %s (dependencies, caches and build output were not copied%s)' % (repo, '; `setup` ran' if setup else ': install the dependencies before the checks run'))
+
+
+def cmd_start(a):
+    repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local]')
+    if '--local' in a:
+        why = lib.run_host_problem(repo)
+        if why:
+            die(why)
+        print('open Claude Code in %s and run /maxxfactory-continue' % repo); return
+    h, hc = host_of(a[1:]); w = where(repo, h, hc)
+    if w['owner'] and w['owner'] != w['there']:
+        die('the run belongs to %s, not %s: remote move %s --to %s' % (w['owner'], w['there'], repo, h))
+    sync_runtime(h, hc['user'])
+    s = session_name(w['rel'])
+    ssh(h, 'tmux has-session -t %s 2>/dev/null || tmux new -d -s %s -c ~/%s %s'
+        % (s, s, w['rel'], shlex.quote('zsh -lic ' + shlex.quote(coordinator_cmd(lib.adapters()['claude']) + '; exec zsh'))),
+        user=hc['user'])
+    print('started on %s in tmux session %s. Watch it: remote attach --session %s' % (h, s, s), flush=True)
+    # A first start in a folder stops on Claude Code's question about trusting it: nobody is there to answer, and the
+    # answer is the owner's (2026-12-04). Look for it for a few seconds and say so instead of leaving a run that waits.
+    seen = ssh(h, 'for i in 1 2 3 4 5 6; do sleep 2; tmux capture-pane -p -t %s 2>/dev/null | grep -qi "trust this folder" && echo ASKS && break; done; true'
+               % s, user=hc['user'], check=False, capture=True).stdout
+    if 'ASKS' in seen:
+        print('WAITING: Claude Code there asks whether you trust the folder. Answer it: remote attach --session %s' % s)
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help'):
+        print(__doc__); sys.exit(0 if a else 1)
+    cmds = {'add': cmd_add, 'setup': cmd_setup, 'login': cmd_login, 'doctor': cmd_doctor, 'env': cmd_env,
+            'attach': cmd_attach, 'where': cmd_where, 'stop': cmd_stop, 'move': cmd_move, 'start': cmd_start,
+            '_arrive': cmd_arrive}
+    if a[0] not in cmds:
+        print(__doc__); sys.exit(1)
+    cmds[a[0]](a[1:])
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

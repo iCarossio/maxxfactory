@@ -17,6 +17,13 @@
     "env": {},
     "output": "file"
   },
+  "full_access": {
+    "argv": [
+      "--dangerously-bypass-approvals-and-sandbox"
+    ],
+    "env": {},
+    "doc": "the flags and variables that make this CLI run every tool without asking and without a sandbox. maxxfactory passes them itself, to model runs (`run`) and to a coordinator session it starts (`bin/remote start`): it never relies on an alias or a function of the owner's shell (2026-12-04)"
+  },
   "account_env": "CODEX_HOME",
   "account_default": "~/.codex",
   "account_detect": "~/.codex-[a-z]",
@@ -71,12 +78,19 @@
     },
     "login": [
       "login"
-    ]
+    ],
+    "login_headless": [
+      "login",
+      "--device-auth"
+    ],
+    "login_forward": 1455,
+    "login_forward_doc": "the login page redirects to http://localhost:1455 on the machine that runs codex: from another machine, `bin/remote login` forwards that port over SSH so the browser here completes it"
   },
   "tokens": {
     "kind": "codex_sessions",
     "path": "$CODEX_HOME/sessions"
   },
   "coordinator_env": [],
-  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides."
+  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides.",
+  "install": "npm install -g @openai/codex"
 }

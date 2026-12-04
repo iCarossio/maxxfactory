@@ -20,6 +20,13 @@
     "output": "stdout",
     "env_doc": "OPENCODE_CONFIG_CONTENT disables the websearch tool: in opencode 2.3.0 a headless run that calls it fails with \"Cancelled a request for input this run cannot answer: Web Search\" (exit 1) even with OPENCODE_PERMISSION allow-all. The model falls back to WebFetch."
   },
+  "full_access": {
+    "argv": [],
+    "env": {
+      "OPENCODE_PERMISSION": "{\"*\":\"allow\"}"
+    },
+    "doc": "the flags and variables that make this CLI run every tool without asking and without a sandbox. maxxfactory passes them itself, to model runs (`run`) and to a coordinator session it starts (`bin/remote start`): it never relies on an alias or a function of the owner's shell (2026-12-04)"
+  },
   "account_env": "XDG_DATA_HOME",
   "account_default": "~/.local/share",
   "list_models": {
@@ -54,12 +61,24 @@
   ],
   "account_detect": "~/.local/share-[a-z]",
   "account_login": {
-    "file": "opencode/auth.json"
+    "file": "opencode/auth.json",
+    "login": [
+      "auth",
+      "login"
+    ],
+    "status": {
+      "argv": [
+        "auth",
+        "list"
+      ],
+      "ok": "stored"
+    }
   },
   "tokens": {
     "kind": "opencode_db",
     "path": "$XDG_DATA_HOME/opencode/opencode.db"
   },
   "coordinator_env": [],
-  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides."
+  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides.",
+  "install": "curl -fsSL https://opencode.ai/v2/install | bash"
 }

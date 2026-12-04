@@ -72,7 +72,7 @@ Rules enforced in code:
 
 - **Roles keep their tier.** A tier out of quota waits for its reset; it never silently falls to another. Two exceptions, both logged: when no Tier 2 reviewer is eligible, the code review falls back to Tier 1; when no Tier 0 model of another vendor than the planner is eligible, a plan role takes Tier 1 (`"plan_tier0": false` in `models.json` keeps planning on Tier 1 altogether).
 - **Weighted draw.** A role's model is drawn at random among its tier, weighted by credit left, subscription (paid, unconfirmed, free) and an optional per-model `capacity` (overridable per project in `state.json`).
-- **Vendor's own CLI.** Anthropic through Claude Code, OpenAI through Codex, Google through Antigravity, Mistral through Vibe, xAI through Grok; other vendors through pi (OpenCode Go) or opencode (free models).
+- **Vendor's own CLI.** Anthropic through Claude Code, OpenAI through Codex, Google through Antigravity or the Gemini CLI, Mistral through Vibe, xAI through Grok; other vendors through pi (OpenCode Go) or opencode (free models).
 - **No speed variants.** `-fast` variants cost more for the same quality and are refused (Flash and Flash-Lite are families, not speed variants).
 - **The coordinator's account is protected.** Detected at run time; models on it run last, for cheap roles only, while it keeps a reserve (30% of the 5-hour window, 20% of the weekly one). `coordinator_as_peer: true` in `models.json` draws it like any other account; the reserve still applies, except for a run on extra credits the owner declared on that account.
 - **Latest versions.** `run-model discover --apply` (daily) finds newer model ids, smoke-tests them and switches the roster.
@@ -94,7 +94,7 @@ One JSON adapter per CLI in `harnesses/`. Several logins of one CLI are several 
 | Mistral Vibe | `vibe` | one | billing | no |
 | Google Gemini CLI | `gemini` | one | none | yes (untested) |
 
-Google models run through Antigravity; the Gemini CLI adapter is shipped but untested, and the vendor-to-CLI rule keeps Google models off it. Add any other CLI with a non-interactive mode with `bin/harness new` (see `/maxxfactory-init`).
+Google models run through Antigravity on a desktop, or through the Gemini CLI, Google's other CLI, where Antigravity does not run (a headless Linux server). The Gemini CLI adapter is new: smoke its models before relying on them. Add any other CLI with a non-interactive mode with `bin/harness new` (see `/maxxfactory-init`).
 
 ## Under the hood
 
@@ -110,7 +110,8 @@ Google models run through Antigravity; the Gemini CLI adapter is shipped but unt
 - **CI once, at the end.** The project's PR is a draft for the whole run and no CI run starts on its pushes (one per ticket): the checks in the worktrees are the gate during the run, CI is the gate of the merge. `bin/ci check` and the pipeline alert when a workflow runs anyway.
 - **Spotlight off.** `bin/spotlight check` (macOS): agents rewrite thousands of files an hour, and an indexed tree keeps Spotlight busy all day. The folder that holds the repo and its `<repo>-wt` must be excluded: init, plan, plan-more, run and resume all check it; `bin/eta` warns while it is indexed.
 - **Housekeeping.** `bin/docker-up` / `bin/docker-reap` keep the Docker daemon up and remove dead containers; `bin/bgrun` runs long commands under a stall watchdog.
-- **Linear without MCP.** `bin/linear` is a minimal GraphQL client (`LINEAR_API_KEY`) for harnesses that have no Linear tools.
+- **Linear without MCP.** `bin/linear` is a minimal GraphQL client (`LINEAR_API_KEY`, read from the environment, `linear_key_file` or the project's `.env`) for harnesses that have no Linear tools.
+- **Several machines.** A project can run on this machine or on a Linux server reached over SSH, and move between them. `bin/remote setup` prepares the server from this machine (packages, a run account that is never root, the roster's CLIs, a copy of maxxfactory, the roster with its home paths rewritten, API-key files, Claude Code settings and MCP servers); `bin/remote login` makes fresh logins there (OAuth logins are never copied: a token refreshed on one machine logs the other out); `bin/remote doctor` lists what is missing (with `--repo`, or in a project, the tracker key is checked in the project and in its copy there; it also says when the maxxfactory copy there differs from this one). A project's run belongs to one machine at a time (state.json `run_host`): the pipeline refuses to move a ticket on any other, and `bin/remote move <repo> --to <server>|local` stops it on one machine, copies the repo, its state and its worktrees (never installed dependencies, caches or build output; a project lists more rsync patterns in state.json `pipeline.move_exclude`), and hands it over; `bin/remote start` starts the coordinator there in tmux (both copy this maxxfactory checkout to the server first), `bin/remote attach` opens it.
 - **Nothing personal in the repo.** Roster, accounts and cooldowns live in `~/.config/maxxfactory/`; project state in `<repo>/.maxxfactory/`.
 
 ## Commands
@@ -134,9 +135,10 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/eta-guard` | Claude Code Stop hook: while a run is active, a message that lacks the bar and ETA of any unfinished milestone is sent back with them (`install`, `uninstall`, `status`) |
 | `bin/handoff` | hands a run to another coordinator session: `check` lists what must be settled or written down first, `prompt` prints the prompt for the next session (refused while a `BLOCK` line is left), `show` prints the last one |
 | `bin/decision` | the sourced decision log in `PLAN.md` |
-| `bin/state` | locked edits of `.maxxfactory/state.json` |
+| `bin/state` | locked edits of `.maxxfactory/state.json`; `host` shows, claims or releases the machine the run belongs to |
+| `bin/remote` | runs maxxfactory on a server reached over SSH as well: `add`, `setup`, `login`, `doctor`, `env` (clipboard here to `.env` there), `attach`, `where`, `stop`, `move`, `start` |
 | `bin/alert` | lists, raises and resolves CRITICAL alerts |
-| `bin/access` | what the agents can act with: ops CLIs logged in, MCP servers, `.env` variable names |
+| `bin/access` | what the agents can act with: ops CLIs logged in, MCP servers, `.env` variable names; `env NAME...`: where a variable is found, checked before calling it missing |
 | `bin/permit` | the permission rules a run needs: `suggest`, `check`, `add`, `note`, `apply` (user settings, with the owner's consent) |
 | `bin/rebase-wt` | brings a worktree's ticket work onto the project branch head |
 | `bin/finish` | commits a ticket as one commit, cherry-picks it onto the project branch, removes the worktree |
@@ -148,7 +150,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/spotlight` | checks that Spotlight does not index the folder that holds the repo and its worktrees (macOS) |
 | `bin/leak` | checks that a change to maxxfactory itself carries nothing private (`/maxxfactory-update`) |
 | `bin/docker-up`, `bin/docker-reap` | start the Docker daemon when it is stopped; remove dead containers |
-| `bin/bgrun` | runs a long command under a stall watchdog |
+| `bin/bgrun` | runs a long command under a stall watchdog; `ls`, `stop <name|all>` |
 | `tests/selftest.sh` | behavioural suite against a fake harness (no quota spent) |
 
 ## Install
@@ -177,6 +179,8 @@ An agent often needs a token (an API key for the app under test, `LINEAR_API_KEY
 ```
 
 That appends `MY_SUPER_TOKEN_NAME=<clipboard>` to `.env` in the current folder (created if missing, readable by you only) and prints only `pbcopyenv: added MY_SUPER_TOKEN_NAME to <path>`, never the value. It refuses an empty or multi-line clipboard and warns when the name is already in the file. Keep `.env` in `.gitignore`.
+
+On a server with no clipboard, run `bin/remote env NAME --repo <repo>` on your own machine instead: it sends this machine's clipboard to `<repo>/.env` there, never printed.
 
 `/maxxfactory-init` offers to install it. By hand (zsh on macOS), from the clone, then open a new terminal and a new session:
 

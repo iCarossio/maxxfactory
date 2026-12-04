@@ -44,7 +44,11 @@ IDENT = re.compile(r'^[A-Z][A-Z0-9]*-\d+$')
 
 def gql(query, variables=None):
     key = os.environ.get('LINEAR_API_KEY')
-    if not key: sys.exit('linear: LINEAR_API_KEY is not set')
+    if not key:  # the environment, then linear_key_file, then the project's .env (autopilot_lib.env_lookup)
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import autopilot_lib as lib
+        key, where = lib.env_lookup('LINEAR_API_KEY')
+        if not key: sys.exit('linear: LINEAR_API_KEY is not set (checked: %s)' % ', '.join(where))
     req = urllib.request.Request(API, data=json.dumps({'query': query, 'variables': variables or {}}).encode(),
                                  headers={'Content-Type': 'application/json', 'Authorization': key})
     try:

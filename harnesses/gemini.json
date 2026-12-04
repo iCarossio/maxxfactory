@@ -2,17 +2,32 @@
   "name": "gemini",
   "binary": "gemini",
   "vendor": "google",
-  "doc": "Google Gemini CLI. Untested in the pools so far: smoke it before adding it to a pool.",
+  "doc": "Google Gemini CLI: Google models on a machine where Antigravity does not run (a headless Linux server). Log in once by running `gemini` interactively (it prints a URL when no browser is available), then smoke it before relying on it.",
   "run": {
     "argv": [
       "-p",
       "{prompt}",
       "-m",
       "{model}",
-      "--yolo"
+      "--approval-mode=yolo",
+      "--skip-trust",
+      "--sandbox=false"
     ],
-    "env": {},
+    "env": {
+      "GEMINI_SANDBOX": "false"
+    },
     "output": "stdout"
+  },
+  "full_access": {
+    "argv": [
+      "--approval-mode=yolo",
+      "--skip-trust",
+      "--sandbox=false"
+    ],
+    "env": {
+      "GEMINI_SANDBOX": "false"
+    },
+    "doc": "the flags and variables that make this CLI run every tool without asking and without a sandbox. maxxfactory passes them itself, to model runs (`run`) and to a coordinator session it starts (`bin/remote start`): it never relies on an alias or a function of the owner's shell (2026-12-04)"
   },
   "list_models": {
     "kind": "none"
@@ -32,5 +47,11 @@
     "note": "chat recordings under ~/.gemini/tmp/<project>/chats; untested, check the first numbers against /stats"
   },
   "coordinator_env": [],
-  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides."
+  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides.",
+  "install": "npm install -g @google/gemini-cli",
+  "account_login": {
+    "file_home": "~/.gemini",
+    "file": "oauth_creds.json",
+    "file_only": true
+  }
 }

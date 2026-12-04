@@ -20,6 +20,8 @@ ticket's worktree, and bin/review.
   pipeline fix <ISSUE> <findings.md>             # the coordinator's own next round (after triage, or instead of a stuck step)
   pipeline retry <ISSUE>                         # a stuck ticket: redo the step that got stuck
   pipeline merge <ISSUE> "<subject>" "<body>"    # merge an approved ticket: rebase, squash, bin/finish (exit 3: conflict)
+Machine (2026-12-03): every command that moves a ticket (run, start, fix, retry, merge) is refused (exit 2) on a
+machine other than state.json `run_host`; `run` takes the lock when no machine holds it. See `bin/remote move`.
   pipeline status                                # the RUN verdict, one line per in-flight ticket, then the ETA lines of bin/eta
   pipeline wait-approval [--interval S] [--tick S] [--stuck-after S]
                                                   # the coordinator's one wake-up job. Returns with: the lines of
@@ -107,6 +109,7 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             'gc_minutes': 60,         # worktree garbage collection (bin/gc) every N minutes; 0: never
             # A run never parks on a coordinator that is silent (out of quota, compacting, turn ended):
             'max_grants': 3,          # file requests of one ticket the loop grants by itself (0: all go to triage)
+            'grant_claim': 'touches',  # 'changed': a file is claimed only when another ticket in flight really changed it
             'reserved_paths': '',     # regex of paths the loop never grants (e.g. `(^|/)package(-lock)?\\.json$`)
             'attention_minutes': 20,  # triage, stuck or approved left unanswered this long: CRITICAL alert (0: never)
             'stack': True,            # a ticket starts on its one unmerged blocker once that blocker's checks passed
@@ -420,7 +423,12 @@ def grant(t, v, st, c, need):
         if overlaps({p}, dnt):
             return False, '%s is on the ticket\'s "Do not touch" line' % p
     for o, ov in st.get('inflight', {}).items():
-        if o != t and isinstance(ov, dict) and overlaps(set(need), touches_of(o) | changed_files(wt_of(st, o, ov), st['branch'])):
+        # `grant_claim: changed` (owner choice): only files the other ticket really changed count as claimed, not the
+        # files its Touches line merely allows; the default keeps both.
+        claim = changed_files(wt_of(st, o, ov), st['branch']) if isinstance(ov, dict) else set()
+        if c.get('grant_claim') != 'changed' and isinstance(ov, dict):
+            claim |= touches_of(o)
+        if o != t and isinstance(ov, dict) and overlaps(set(need), claim):
             return False, 'claimed by %s in flight' % o
     add = ', '.join('`%s`' % p for p in need)
     note = '\nPipeline grant (round %s, %s): Touches widened to %s at the implementer\'s request.\n' % (
@@ -597,15 +605,13 @@ def add_worktree(st, t, c, on=None, ref=None, detach=False):
 def linear_in_progress(t):
     """Best effort: Linear state In Progress, else the team's started state. A failure warns and never blocks the start."""
     try:
-        st = lib.load_state(M)
         env = dict(os.environ)
-        if not env.get('LINEAR_API_KEY'):
-            kf = os.path.expanduser(st.get('linear_key_file') or '')
-            if kf and os.path.exists(kf):
-                env['LINEAR_API_KEY'] = open(kf).read().strip()
-        if not env.get('LINEAR_API_KEY'):
-            print('pipeline start: WARNING Linear state not updated for %s: LINEAR_API_KEY is not set' % t, file=sys.stderr)
+        key, where = lib.env_lookup('LINEAR_API_KEY', M)  # environment, linear_key_file, then the project's .env
+        if not key:
+            print('pipeline start: WARNING Linear state not updated for %s: LINEAR_API_KEY is not set (checked: %s)'
+                  % (t, ', '.join(where)), file=sys.stderr)
             return
+        env['LINEAR_API_KEY'] = key
         p = subprocess.run([os.path.join(os.path.dirname(SELF), 'linear'), 'state', t, 'In Progress', 'started'],
                            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
         if p.returncode != 0:
@@ -1029,7 +1035,8 @@ def tick():
         except Stop as e:
             stuck(t, v['stage'], rnd(v), str(e))
         except Exception as e:  # one broken ticket never stops the clock for the others
-            log('%s: pipeline error %r' % (t, e))
+            import traceback
+            log('%s: pipeline error %r at %s' % (t, e, ' <- '.join('%s:%s' % (f.name, f.lineno) for f in traceback.extract_tb(e.__traceback__)[-4:])))
     for t, v in list(st.get('inflight', {}).items()):
         if isinstance(v, dict) and v.get('stage') == 'starting' and age(v) > 45 * 60 \
                 and not any(('pipeline start ' + t) in x or ('pipeline" start ' + t) in x for x in procs()):
@@ -1126,6 +1133,8 @@ def auto_merge(st, c):
     for t, v in list(st.get('inflight', {}).items()):
         if not isinstance(v, dict) or v.get('stage') != 'approved' or stack_waits(st, v):
             continue
+        if t in ((st.get('pipeline') or {}).get('hold_merge') or []):
+            continue  # the coordinator merges it after a look (UI tickets: screenshots vs the design bar)
         subj = '%s: %s [%s]' % (c['merge_prefix'], ticket_title(t), t)
         body = 'Approved in round %s; full checks passed. Merged by the pipeline (auto_merge).' % rnd(v)
         p = subprocess.run([sys.executable, SELF, 'merge', t, subj, body], cwd=M, env=env(), capture_output=True,
@@ -1570,6 +1579,15 @@ def main(a):
     PD, OUT = lib.pdir(M, 'pipeline'), lib.pdir(M, 'out')
     os.makedirs(PD, exist_ok=True); os.makedirs(OUT, exist_ok=True)
     cmd = a[0]
+    # One machine drives a project's run (state.json `run_host`, lib.run_host_problem). `run` takes the lock when
+    # nobody holds it; every command that moves a ticket is refused on another machine. `status`, `wt` and
+    # `wait-approval` only read and stay allowed everywhere.
+    if cmd in ('run', 'start', 'fix', 'retry', 'merge', '_job'):
+        why = lib.run_host_problem(M)
+        if why:
+            print('pipeline %s: refused: %s' % (cmd, why), file=sys.stderr); sys.exit(2)
+        if cmd == 'run' and not lib.run_host(lib.load_state(M)):
+            lib.claim_run_host(M)
     if cmd == 'run':
         cmd_run(a[1:])
     elif cmd == '_job' and len(a) >= 3:

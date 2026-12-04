@@ -11,11 +11,15 @@ concurrently (implementers, implementer_ids). Never edit state.json with a plain
   state merge <json-object>               # shallow-merge top-level keys
   state implementer <ISSUE> <roster-key>  # record a model (e.g. the coordinator itself before a hands-on fix) as an implementer
                                           # of the ticket, with its canonical identity, so no account or harness of it reviews it
+  state host                              # the machine the project's run belongs to (`run_host`) and this machine's name
+  state host claim [--force]              # take the run for this machine; --force only once the other machine runs nothing
+  state host release <MACHINE>            # hand the run to another machine (bin/remote move does it): refused
+                                          # while the pipeline or a bgrun job of this project runs here
   state migrate                           # move a project started before 2026-11-23 from .autopilot/ to .maxxfactory/
                                           # (.autopilot is left as a link); refused while the pipeline or a bgrun job runs
 Repo: nearest .maxxfactory/state.json above the current directory, or $AUTOPILOT_REPO.
 """
-import json, os, sys
+import json, os, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
@@ -57,6 +61,26 @@ if not a:
     print(__doc__); sys.exit(1)
 repo = lib.find_repo()
 cmd = a[0]
+if cmd == 'host':
+    st = lib.load_state(repo)
+    if len(a) == 1:
+        print(json.dumps({'run_host': st.get('run_host'), 'this_machine': lib.host_id()})); sys.exit(0)
+    if a[1] == 'claim':
+        err = lib.claim_run_host(repo, force='--force' in a)
+        if err:
+            sys.exit('state host claim: ' + err)
+        print('ok: the run of this project belongs to %s' % lib.host_id()); sys.exit(0)
+    if a[1] == 'release' and len(a) == 3:
+        why = lib.run_host_problem(repo, st)
+        if why:
+            sys.exit('state host release: ' + why)
+        busy = (['pipeline'] if lib.clock_alive(repo) else []) + lib.live_bg_jobs(repo)
+        if busy:
+            sys.exit('state host release: refused, still running here: %s (stop them first: bin/remote stop)' % ', '.join(busy))
+        lib.update_state(repo, lambda s: s.update(run_host={'host': a[2], 'since': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                                                             'moved_from': lib.host_id()}))
+        print('ok: the run of this project now belongs to %s' % a[2]); sys.exit(0)
+    print(__doc__); sys.exit(1)
 if cmd == 'migrate':
     print('state migrate: ' + lib.migrate_project_dir(repo)); sys.exit(0)
 if cmd == 'get':

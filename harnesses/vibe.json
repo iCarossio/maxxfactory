@@ -15,6 +15,14 @@
     "env": {},
     "output": "stdout"
   },
+  "full_access": {
+    "argv": [
+      "--auto-approve",
+      "--trust"
+    ],
+    "env": {},
+    "doc": "the flags and variables that make this CLI run every tool without asking and without a sandbox. maxxfactory passes them itself, to model runs (`run`) and to a coordinator session it starts (`bin/remote start`): it never relies on an alias or a function of the owner's shell (2026-12-04)"
+  },
   "list_models": {
     "kind": "none"
   },
@@ -32,5 +40,11 @@
     "note": "Mistral Vibe keeps no token counts in its session store (only the context size); see /usage in an interactive session"
   },
   "coordinator_env": [],
-  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides."
+  "coordinator_env_doc": "variables this CLI sets in the processes it starts: when one is set, the coordinator session runs on this CLI, on the account its account_env names in this process (unset = default home). AUTOPILOT_COORDINATOR=<cli>[/<account>] overrides.",
+  "install": "command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh; ~/.local/bin/uv tool install mistral-vibe",
+  "account_login": {
+    "login": [
+      "--setup"
+    ]
+  }
 }

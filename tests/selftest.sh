@@ -1476,6 +1476,14 @@ PP2=$SCR/permit-proj2; mkdir -p $PP2/.autopilot $SCR/ccdir2; echo '{}' > $PP2/.a
  $H/bin/permit check >/dev/null; echo "global=$? local=$(test -e .claude/settings.local.json && echo yes || echo no)" > $SCR/permit2.out)
 check "permit apply: by default the rules go to the user settings (global on the machine), not the checkout" "$(cat $SCR/permit2.out) $(python3 -c "import json;print('Bash(gh workflow run publish.yml *)' in json.load(open('$SCR/ccdir2/settings.json'))['permissions']['allow'])")" "global=0 local=no True"
 check "access scan: JSON with the three inventories" "$(cd $PP && $H/bin/access scan --json | python3 -c "import json,sys;print(sorted(json.load(sys.stdin)))")" "['cli', 'env', 'mcp']"
+# ---------- a variable is missing only after the environment, linear_key_file and .env were read (2026-12-02) ----------
+EV=$SCR/envrepo; mkdir -p $EV/.maxxfactory && (cd $EV && git init -q -b main && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init && echo '{}' > .maxxfactory/state.json
+ printf 'export TOK_A="v1"\nEMPTY_B=\n# C=x\n' > .env && git worktree add -q $SCR/envrepo-wt/x 2>/dev/null)
+EVO=$( (cd $EV && $H/bin/access env TOK_A >/dev/null; a=$?; $H/bin/access env EMPTY_B >/dev/null; b=$?; $H/bin/access env TOK_A | grep -c v1; echo "a=$a b=$b") | tr '\n' ' ')
+check "access env: a key in .env is set (value never printed), an empty one is missing" "$EVO" "0 a=0 b=1 "
+check "access env: from a worktree, the main checkout's .env is read" "$(cd $SCR/envrepo-wt/x && $H/bin/access env TOK_A >/dev/null; echo $?)" "0"
+check "linear: LINEAR_API_KEY is read from the project's .env" "$(cd $EV && echo LINEAR_API_KEY=k-env >> .env && env -u LINEAR_API_KEY python3 -c "import os,sys;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as l;v,w=l.env_lookup('LINEAR_API_KEY');print(v, w.endswith('/.env'))")" "k-env True"
+check "linear: the not-set error lists what was checked" "$(cd $SCR && mkdir -p noenv && cd noenv && env -u LINEAR_API_KEY $H/bin/linear teams 2>&1 | grep -c 'checked: environment')" "1"
 # ---------- worktrees live in <repo>-wt, next to the repo; Spotlight is checked on the folder that holds both ----------
 WR=$SCR/code/wtrepo; mkdir -p $WR/.autopilot $SCR/old-wt $SCR/else && cd $WR && git init -q -b main && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 RP() { python3 -c "import os,sys;print(os.path.realpath(sys.argv[1]))" "$1"; }
@@ -1736,4 +1744,91 @@ E2S '"queue": ["Q1"], "inflight": {"L": {"stage": "implement", "round": 1, "wt":
 BARS=$(E2E | grep '[█░]' | python3 -c "import json,sys;print(json.dumps(sys.stdin.read())[1:-1])")
 check "eta-guard: the bars without any optimization are sent back; with an Optimizations section, or the ACCELERATE lines, the message passes" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"$BARS\"}") $(grep -c 'proposes no optimization' $SCR/guard.err) $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"$BARS\\nOptimizations: none found; checked lanes, order and parallel starts.\"}") $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"$BARS\\nACCELERATE: pipeline.auto_start is off\"}")" "2 1 0 0"
 E2S '"queue": [], "inflight": {}'
+# --- Remote machines (2026-12-03): one machine drives a project's run; an imported roster takes this machine's home.
+RH=$SCR/rh; mkdir -p $RH/.maxxfactory; echo '{"project": "P", "branch": "main", "done": [], "queue": [], "inflight": {}, "run_host": {"host": "other-box"}}' > $RH/.maxxfactory/state.json
+RHS() { (cd $RH && AUTOPILOT_HOST=me-box $H/bin/"$@" 2>&1; echo "rc=$?"); }
+check "run_host: every command that moves a ticket is refused on another machine (exit 2); status still reads" "$(RHS pipeline fix T-1 /dev/null | grep -c "belongs to machine 'other-box', not 'me-box'") $(RHS pipeline merge T-1 s b | tail -1) $(RHS pipeline start T-1 | tail -1) $(RHS pipeline retry T-1 | tail -1)" "1 rc=2 rc=2 rc=2"
+check "state host claim: refused while another machine holds the run; --force takes it" "$(RHS state host claim | grep -c 'belongs to machine') $(RHS state host claim --force | grep -c 'belongs to me-box') $(J $RH/.maxxfactory/state.json "d['run_host']['host']")" "1 1 me-box"
+check "state host release: the run goes to the named machine and this one is refused afterwards" "$(RHS state host release far-box | grep -c 'now belongs to far-box') $(J $RH/.maxxfactory/state.json "d['run_host']['moved_from']") $(RHS pipeline fix T-1 /dev/null | tail -1)" "1 me-box rc=2"
+echo '{"project": "P", "branch": "main", "done": [], "queue": [], "inflight": {}}' > $RH/.maxxfactory/state.json
+check "run_host: a project that never recorded a machine is taken by the first claim" "$(RHS state host claim | grep -c 'belongs to me-box') $(RHS state host | grep -c '"this_machine": "me-box"')" "1 1"
+mkdir -p $SCR/imp; python3 -c "
+import json;json.dump({'models': {'cx-b': {'cli': 'codex', 'model': 'gpt-6.1-terra', 'level': 2, 'vendor': 'openai', 'subscription': 'paid', 'env': {'CODEX_HOME': '/Users/<u>/.codex-b'}}}, 'note': 'see /home/<u>/x'}, open('$SCR/imp/models.json', 'w'))"
+check "harness init --import: home paths of another machine are rewritten to this machine's home" "$(AUTOPILOT_CONFIG_DIR=$SCR/imp/cfg $H/bin/harness init --import $SCR/imp/models.json >/dev/null; python3 -c "import json,os;r=json.load(open('$SCR/imp/cfg/models.json'));h=os.path.expanduser('~');print(r['models']['cx-b']['env']['CODEX_HOME']==h+'/.codex-b', r['note']==('see '+h+'/x'))")" "True True"
+cat > $SCR/googlecli.py <<'EOF'
+import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l
+ad = l.adapters()
+def ok(cli):
+    m = {'cli': cli, 'model': 'gemini-4-hydrogen', 'level': 2, 'subscription': 'free'}
+    return not [x for x in l.entry_problems({'models': {}}, 'k', m, ad) if 'run only through' in x]
+print(ok('gemini'), ok('agy'), ok('vibe'))
+EOF
+check "vendor -> CLI: Google models run through Antigravity or the Gemini CLI, never another vendor's CLI" "$(python3 $SCR/googlecli.py $H/bin)" "True True False"
+cat > $SCR/headless.py <<'EOF'
+import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l
+ad = {'codex': {'binary': 'codex', 'account_login': {'login': ['login'], 'login_headless': ['login', '--device-auth']}}}
+print(l.login_fix({'cli': 'codex', 'home': None}, ad))
+EOF
+check "logins on a headless machine use the adapter's device-code login" "$(SSH_CONNECTION=x DISPLAY= WAYLAND_DISPLAY= python3 $SCR/headless.py $H/bin)" "codex login --device-auth"
+BG=$SCR/bgstop; mkdir -p $BG/.maxxfactory; echo '{}' > $BG/.maxxfactory/state.json
+(cd $BG && $H/bin/bgrun --name sleeper -- 'sleep 300' >/dev/null 2>&1 &) ; for i in 1 2 3 4 5 6 7 8 9 10; do [ -f $BG/.maxxfactory/jobs/sleeper.json ] && break; sleep 0.3; done
+BGPID=$(J $BG/.maxxfactory/jobs/sleeper.json "d['pid']")
+check "bgrun stop: the job and its processes are stopped" "$(cd $BG && $H/bin/bgrun stop sleeper | grep -c 'sleeper: stopped') $(kill -0 $BGPID 2>/dev/null && echo alive || echo gone) $(cd $BG && $H/bin/bgrun stop nope >/dev/null 2>&1; echo $?)" "1 gone 1"
+AR=$SCR/ar/repo; mkdir -p $AR && git -C $AR init -q && git -C $AR -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C $AR worktree add -q $AR-wt/T-1 -b mf/T-1 2>/dev/null
+mkdir -p $AR/.maxxfactory; echo '{"project": "P", "branch": "main", "inflight": {"T-1": {"wt": "/home/<u>/x-wt/T-1"}}, "run_host": {"host": "me-box", "moved_from": "far-box"}}' > $AR/.maxxfactory/state.json
+mv $SCR/ar $SCR/ar2; AR=$SCR/ar2/repo
+check "remote _arrive: home paths rewritten, worktrees repaired after the copy, the run taken here" "$(AUTOPILOT_HOST=me-box $H/bin/remote _arrive $AR 2>&1 | grep -c '^arrived') $(J $AR/.maxxfactory/state.json "d['inflight']['T-1']['wt']==__import__('os').path.expanduser('~')+'/x-wt/T-1'") $(git -C $AR-wt/T-1 rev-parse --abbrev-ref HEAD 2>&1) $(J $AR/.maxxfactory/state.json "d['run_host']['host']")" "1 True mf/T-1 me-box"
+check "remote: the usage prints and exits 0" "$($H/bin/remote -h >/dev/null; echo $?)" "0"
+cat > $SCR/pcheck.py <<'EOF2'
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader('remote_mod', sys.argv[1] + '/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+n = m.PROJECT_CHECKS[0]
+r = [m.project_check_line(n, None, None, False), m.project_check_line(n, None, '/r', False),
+     m.project_check_line(n, True, '/r', True), m.project_check_line(n, False, '/r', True)]
+print(' '.join(str(b) for _, b in r), r[2][0], 'remote env LINEAR_API_KEY --repo /r' in r[3][0], n in m.OPS)
+EOF2
+check "remote doctor: the tracker key is a gap only when the project's copy there lacks it, never outside a project" "$(python3 $SCR/pcheck.py $H/bin)" "False False False True ok True False"
+cat > $SCR/nocopy.py <<'EOF2'
+import sys, os, importlib.machinery, importlib.util, subprocess
+ld = importlib.machinery.SourceFileLoader('remote_mod', sys.argv[1] + '/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+calls = []
+m.ssh = lambda *a, **k: None
+subprocess.run = lambda argv, **k: (calls.append(argv), type('R', (), {'returncode': 0})())[1]
+m.rsync('/r', 'box', 'u', 'r', delete=True, exclude=['e2e/artifacts'])
+ex = [calls[0][i + 1] for i, x in enumerate(calls[0]) if x == '--exclude']
+print(all(x in ex for x in ('node_modules', '.venv', '.next', '.next-*', '.pytest_cache', 'e2e/artifacts')), '--delete-excluded' in calls[0], 'dist' in ex or 'build' in ex)
+EOF2
+check "remote move: dependencies, caches, build output and the project's move_exclude are not copied, nor deleted on the target" "$(python3 $SCR/nocopy.py $H/bin)" "True False False"
+ARF=$SCR/arf/repo; mkdir -p $ARF && git -C $ARF init -q && git -C $ARF -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+mkdir -p $ARF/.maxxfactory/jobs $ARF-wt; touch $ARF-wt/.marker; echo '{"project": "P", "branch": "main", "pipeline": {"setup": "true"}}' > $ARF/.maxxfactory/state.json
+sleep 300 & STRAY=$!
+echo "{\"name\": \"old\", \"pid\": $STRAY, \"log\": \"$SCR/none.log\", \"idle\": 900, \"started\": \"2020-01-01T00:00:00\", \"status\": \"running\"}" > $ARF/.maxxfactory/jobs/old.json
+echo "{\"name\": \"far\", \"pid\": $STRAY, \"log\": \"$SCR/none.log\", \"idle\": 900, \"started\": \"2099-01-01T00:00:00\", \"status\": \"running\", \"host\": \"far-box\"}" > $ARF/.maxxfactory/jobs/far.json
+check "remote _arrive: a file next to the worktrees is not a worktree (setup runs in directories only)" "$(AUTOPILOT_HOST=me-box $H/bin/remote _arrive $ARF 2>&1 | grep -c '^arrived\|Traceback')" "1"
+check "bgrun: a record whose pid now belongs to another process, or that another machine wrote, is never signalled and lists as stale" "$(cd $ARF && $H/bin/bgrun stop all | grep -c 'not running') $(kill -0 $STRAY 2>/dev/null && echo alive || echo killed) $(cd $ARF && $H/bin/bgrun ls | grep -c ': stale')" "2 alive 2"
+kill $STRAY 2>/dev/null
+check "remote doctor: the tools of the project's checks and setup are read from state.json" "$(python3 - $H/bin <<'EOF2'
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader('remote_mod', sys.argv[1] + '/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+print(' '.join(m.check_tools({'checks': ['just check', 'cd web && npm test'], 'pipeline': {'setup': '[ -f .env ] || cp a b; CI=1 uv sync -q && ./scripts/x.sh'}})))
+EOF2
+)" "just npm uv"
+check "remote: login, doctor and move announce their silent steps; move and start sync the runtime" "$(grep -c 'no output meanwhile' $H/bin/remote) $(grep -c 'rsync prints nothing until' $H/bin/remote) $(grep -c 'sync_runtime(h, ' $H/bin/remote) $(grep -c "print('WAITING: " $H/bin/remote)" "2 1 3 1"
+check "every adapter names its full-access flags once and its run uses all of them; the coordinator a remote starts gets them without a shell function" "$(python3 - $H <<'EOF2'
+import sys, json, glob, importlib.machinery, importlib.util
+H = sys.argv[1]; bad = []
+for f in sorted(glob.glob(H + '/harnesses/*.json')):
+    d = json.load(open(f)); fa = d.get('full_access')
+    if not fa or not (fa['argv'] or fa['env']) or any(a not in d['run']['argv'] for a in fa['argv']) or any(d['run'].get('env', {}).get(k) != v for k, v in fa['env'].items()):
+        bad.append(d['name'])
+ld = importlib.machinery.SourceFileLoader('remote_mod', H + '/bin/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+c = m.coordinator_cmd(json.load(open(H + '/harnesses/claude.json')))
+print(bad, c.startswith('command claude --dangerously-skip-permissions --settings '), c.endswith(' /maxxfactory-continue'))
+EOF2
+)" "[] True True"
 echo "=== $PASS passed, $FAIL failed"

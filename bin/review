@@ -87,7 +87,9 @@ if PLAN:
         ex_vendors.append(lib.vendor_of(reg['models'][coord], ad.get(reg['models'][coord]['cli'])))
     if not ex_vendors:
         sys.exit('review: a plan review needs the planner identity: set `coordinator` (roster key) in .maxxfactory/state.json or EXCLUDE_VENDOR=<vendor>')
-if ROLE == 'express_review':  # two reviewers of two vendors, neither the vendor of a model that wrote the change
+if ROLE == 'express_review' and not (state.get('pipeline') or {}).get('express_review_same_vendor'):
+    # two reviewers of two vendors, neither the vendor of a model that wrote the change; a project whose owner allowed
+    # same-vendor review (`pipeline.express_review_same_vendor`) still never takes an implementer's model id (EX below)
     ex_vendors += [lib.vendor_of(reg['models'][x], ad.get(reg['models'][x]['cli'])) for x in impl_keys if x in reg['models']]
 EX = lib.expand_exclusions(reg, keys=ex_keys, vendors=ex_vendors, identities=impl_ids, ad=ad)
 if not PLAN:
@@ -118,7 +120,16 @@ def chain(reg):
         head += [x for x in order if x not in dry]; spent += dry
     # Last resort for ticket code (lib "Extra credits"): reviewers out of subscription quota on an account whose extra
     # credits the owner declared, after every healthy reviewer of both tiers.
-    credit = [x for x in lib.pool(reg, ROLE, ad) if x not in EX and x not in head + spent and lib.on_credits(reg, x, ROLE, ad)]
+    # Both tiers of the scope are searched (Tier 2, then the Tier 1 backup): when every Tier 2 model implemented the
+    # ticket, a Tier 1 model on a declared-credit account is the only reviewer left (never the coordinator's account).
+    credit = []
+    for role in SCOPE:
+        add = [x for x in lib.pool(reg, role, ad) if x not in EX and x not in head + spent + credit
+               and lib.on_credits(reg, x, ROLE, ad)
+               and not (role == FALLBACK and lib.on_coordinator_account(reg, reg['models'][x], ad.get(reg['models'][x]['cli'])))]
+        if role == FALLBACK:
+            TIER1.update(add)  # a Tier 1 reviewer on credits runs as the logged backup (--fallback-tier1), else run-model refuses it
+        credit += add
     return head + spent + credit
 
 

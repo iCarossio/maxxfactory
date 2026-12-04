@@ -16,6 +16,15 @@
     "env": {},
     "output": "stdout"
   },
+  "full_access": {
+    "argv": [
+      "--dangerously-skip-permissions",
+      "--settings",
+      "{\"sandbox\":{\"enabled\":false}}"
+    ],
+    "env": {},
+    "doc": "the flags and variables that make this CLI run every tool without asking and without a sandbox. maxxfactory passes them itself, to model runs (`run`) and to a coordinator session it starts (`bin/remote start`): it never relies on an alias or a function of the owner's shell (2026-12-04)"
+  },
   "account_env": "CLAUDE_CONFIG_DIR",
   "account_default": "~/.claude",
   "account_detect": "~/.claude-[a-z]",
@@ -83,5 +92,6 @@
       "{account}"
     ],
     "timeout": 240
-  }
+  },
+  "install": "curl -fsSL https://claude.ai/install.sh | bash"
 }

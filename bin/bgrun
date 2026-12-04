@@ -4,6 +4,8 @@
 Usage:
   bgrun [--idle SEC] [--timeout SEC] [--log FILE] [--watch PATH]... [--name NAME] -- <command...>
   bgrun ls        list jobs started by bgrun in this project, with the age of their last output
+  bgrun stop <NAME|all>   stop a running job of this project (TERM, then KILL, with every descendant), e.g. before
+                          the run moves to another machine (bin/remote stop)
 
 The command runs in its own session, with stdin closed and stdout and stderr appended to the log
 (default: .maxxfactory/out/bg-<name>.log). Every 5 s the watchdog checks for progress: the log grew, or a
@@ -142,6 +144,27 @@ def jobs_dir(repo):
     return d
 
 
+def job_alive(j):
+    """True only when the process of a job record is that job, here and now. Rule (2026-12-04): a record is never
+    proof of a process. A project copied from another machine carries that machine's records, and an old record's pid
+    is reused by an unrelated process: `stop` signalled whatever held the pid, with its process group. A record counts
+    only when it says `running`, was written on this machine (`host`; records older than this rule have none), its
+    pid is alive and that process did not start after the record was written."""
+    if j.get('status') != 'running' or j.get('host') not in (None, lib.host_id()):
+        return False
+    try:
+        pid = int(j['pid']); os.kill(pid, 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    try:
+        out = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True,
+                             env=dict(os.environ, LC_ALL='C')).stdout.strip()
+        born = time.mktime(time.strptime(' '.join(out.split()), '%a %b %d %H:%M:%S %Y'))
+        return born <= time.mktime(time.strptime(j['started'], '%Y-%m-%dT%H:%M:%S')) + 5
+    except (OSError, ValueError, KeyError, TypeError):
+        return j.get('host') == lib.host_id()  # start time unreadable: only a record this machine wrote
+
+
 def cmd_ls():
     repo = find_repo()
     if not repo or not os.path.isdir(lib.pdir(repo, 'jobs')):
@@ -156,14 +179,60 @@ def cmd_ls():
             continue
         st = stamp(j['log'])
         age = int(now - st[1] / 1e9) if st else -1
-        print(f"{j['name']}: {j.get('status', '?')} pid={j['pid']} started={j['started']} "
+        status = j.get('status', '?')
+        if status == 'running' and not job_alive(j):
+            status = 'stale (no such job on this machine)'
+        print(f"{j['name']}: {status} pid={j['pid']} started={j['started']} "
               f"last_output={age}s ago idle_limit={j['idle']}s log={j['log']}")
     return 0
+
+
+def cmd_stop(which):
+    repo = find_repo()
+    d = lib.pdir(repo, 'jobs') if repo else ''
+    if not d or not os.path.isdir(d):
+        print('no bgrun jobs')
+        return 0
+    rc = 1 if which != 'all' else 0
+    for name in sorted(os.listdir(d)):
+        p = os.path.join(d, name)
+        try:
+            j = json.load(open(p))
+        except Exception:
+            continue
+        if which not in ('all', j.get('name')):
+            continue
+        rc = 0
+        if not job_alive(j):
+            print(f"{j['name']}: not running")
+            continue
+        pid = int(j['pid'])
+        pids = descendants(pid)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for target in [-pid] + pids:
+                try:
+                    os.killpg(-target, sig) if target < 0 else os.kill(target, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0); time.sleep(0.2)
+                except OSError:
+                    break
+        j['status'] = 'stopped'
+        json.dump(j, open(p, 'w'))
+        print(f"{j['name']}: stopped (pid {pid})")
+    if rc:
+        print(f'bgrun stop: no job named {which}', file=sys.stderr)
+    return rc
 
 
 def main(argv):
     if argv[:1] == ['ls']:
         return cmd_ls()
+    if argv[:1] == ['stop'] and len(argv) == 2:
+        return cmd_stop(argv[1])
     idle, timeout, log, watch, name = 900, None, None, [], None
     i = 0
     while i < len(argv) and argv[i] != '--':
@@ -199,7 +268,8 @@ def main(argv):
     if repo:
         job = os.path.join(jobs_dir(repo), f'{name}.json')
         json.dump({'name': name, 'pid': proc.pid, 'log': log, 'idle': idle, 'timeout': timeout,
-                   'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 'status': 'running', 'cwd': os.getcwd()},
+                   'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 'status': 'running', 'cwd': os.getcwd(),
+                   'host': lib.host_id()},
                   open(job, 'w'))
     t0 = last_move = time.time()
     seen = {p: stamp(p) for p in [log] + watch}

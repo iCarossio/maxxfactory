@@ -2,7 +2,8 @@
 """harness: registry of model CLIs ("harnesses"), accounts and the model roster. Used by the maxxfactory-init skill.
 
   harness init [--import <models.json>] [--force] [--allow-fast]
-                                                       # create $AUTOPILOT_CONFIG_DIR/models.json from templates/models.json (or import an existing roster);
+                                                       # create $AUTOPILOT_CONFIG_DIR/models.json from templates/models.json (or import an existing roster,
+                                                       # its home paths rewritten to this machine's home);
                                                        # speed variants ('-fast' ids) are dropped unless the owner passes --allow-fast
   harness discover                                     # CLIs with a real executable on PATH (a shell alias/function does not count), adapters, accounts on disk
   harness list                                         # roster table: key, cli, model, account, vendor, tier, subscription, roles, health
@@ -11,6 +12,9 @@
                                                        # implementation, fixes and code reviews; never bought by the runtime
   harness check                                        # the policy summary: role -> candidates (tier, account, subscription, health), then
                                                        # every missing piece with what to do; exit 1 when something blocks a role or an entry is refused
+  harness logins --fix [--unknown]                     # run the login command of every account with a problem, one after
+                                                       # another, in this terminal (device code or URL to paste on a headless
+                                                       # machine); --unknown: also the accounts whose state the CLI cannot tell
   harness logins [--min-hours N] [--json]              # every account the run depends on (roster + coordinator): logged in or not, and when
                                                        # the login expires (CLIs that say it); exit 1 when one is logged out or expires within
                                                        # N hours (default 48). `check` includes it. AUTOPILOT_LOGIN_CHECK=off skips it.
@@ -67,6 +71,10 @@ def cmd_init(args):
         print(f'roster exists: {lib.REG} (use --force to overwrite)'); return
     src = os.path.expanduser(opt(args, '--import') or os.path.join(lib.HOME, 'templates', 'models.json'))
     r = lib.read_json(src)
+    if opt(args, '--import'):
+        # A roster made on another machine names that machine's home in account directories and key files
+        # (2026-12-03): every such path is rewritten to this machine's home.
+        r = lib.rewrite_home(r)
     r.setdefault('health', {}); r.setdefault('changelog', []); r.setdefault('models', {})
     for k in [k for k, m in r['models'].items() if lib.is_fast_model(m.get('model', '')) and not m.get('allow_fast')]:
         if '--allow-fast' in args:
@@ -421,6 +429,20 @@ def login_problems(ad, min_hours=48):
 def cmd_logins(args):
     ad = lib.adapters(); mh = float(opt(args, '--min-hours', 48))
     rows = lib.logins(ad=ad, min_hours=mh)
+    if '--fix' in args:
+        todo = [x for x in rows if x['problem'] or ('--unknown' in args and x['logged_in'] is None)]
+        if not todo:
+            print('every account is logged in'); sys.exit(0)
+        for x in todo:
+            cmd = lib.login_fix(x, ad)
+            if x.get('home') and not os.path.isdir(x['home']):
+                # A CLI refuses an account home that does not exist yet (codex: "CODEX_HOME points to ..., but that
+                # path does not exist"), as on a machine set up from another one.
+                os.makedirs(x['home'], mode=0o700, exist_ok=True)
+            print('\n== %s %s: %s\n$ %s' % (x['cli'], x['account'].replace(os.path.expanduser('~'), '~'),
+                                            x['problem'] or 'state unknown', cmd), flush=True)
+            subprocess.run(cmd, shell=True)
+        rows = lib.logins(ad=ad, min_hours=mh)
     if '--json' in args:
         print(json.dumps(rows, indent=1))
     else:

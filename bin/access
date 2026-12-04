@@ -8,6 +8,10 @@ not for clicks.
 
   access scan [--json]     # ops CLIs installed and whether each is logged in, MCP servers of this harness and whether
                            # each is connected, and the NAMES of the variables in ./.env (never a value)
+  access env NAME [NAME...]  # where each variable is found: the environment, linear_key_file or a .env file (the
+                             # project's, then the main checkout's from a worktree); never the value. Exit 1 when one
+                             # is MISSING, with every place checked. Run it before telling the owner a variable is
+                             # missing (2026-12-02: keys present in .env were reported missing).
 
 A CLI is "logged in" when its own read-only identity command exits 0. Extend the list for a project with
 <repo>/.maxxfactory/access.json: {"<name>": ["<binary>", "<arg>", ...]} (the identity command).
@@ -36,7 +40,21 @@ def run(argv, timeout=25):
         return 1, type(e).__name__
 
 
+def env(names):
+    missing = 0
+    for n in names:
+        v, where = lib.env_lookup(n)
+        if v:
+            print('%s: set (%s)' % (n, where))
+        else:
+            missing += 1
+            print('%s: MISSING (checked: %s)' % (n, ', '.join(where)))
+    sys.exit(1 if missing else 0)
+
+
 def main(a):
+    if a[:1] == ['env'] and a[1:]:
+        return env(a[1:])
     if a[:1] != ['scan']:
         print(__doc__); sys.exit(1)
     repo = lib.find_repo(required=False)
@@ -53,9 +71,7 @@ def main(a):
             mt = re.match(r'^(.+?): .* - (.+)$', line.strip())
             if mt:
                 out['mcp'].append({'name': mt.group(1), 'state': re.sub(r'^\W+', '', mt.group(2))})
-    env = os.path.join(repo or '.', '.env')
-    if os.path.exists(env):
-        out['env'] = sorted({mt.group(1) for mt in (re.match(r'\s*(?:export\s+)?([A-Za-z_]\w*)=.', l) for l in open(env, errors='replace')) if mt})
+    out['env'] = sorted({k for p in lib.dotenv_paths(repo) for k, v in lib.read_dotenv(p).items() if v})
     if '--json' in a:
         print(json.dumps(out, indent=1)); return
     print('CLIs installed (not listed: not installed):')

@@ -159,6 +159,133 @@ def load_state(repo):
     return read_json(p) if os.path.exists(p) else {}
 
 
+def host_id():
+    """The name of this machine in a project's `run_host` lock: $AUTOPILOT_HOST, else the short host name."""
+    import socket
+    return (os.environ.get('AUTOPILOT_HOST') or socket.gethostname().split('.')[0] or 'localhost').strip()
+
+
+def run_host(st):
+    """The machine a project's run belongs to (state.json `run_host.host`), or None when the lock was never taken."""
+    rh = st.get('run_host')
+    return rh.get('host') if isinstance(rh, dict) else (rh or None)
+
+
+def run_host_problem(repo, st=None):
+    """Why this machine may not drive the project's run (None = it may).
+
+    Rule (2026-12-03): a project's run belongs to one machine at a time. Two machines that each drive the same
+    pipeline start the same tickets twice, merge in two orders and fight over Linear. state.json `run_host`
+    ({host, since, moved_to}) names the machine; the pipeline refuses to run, start, merge, fix or retry elsewhere.
+    A project that never recorded one (older projects) is taken by the first machine that runs it. The lock moves
+    only with an explicit stop on one machine and start on the other (`bin/remote move`), or `bin/state host claim
+    --force` after the owner has checked the other machine runs nothing."""
+    st = load_state(repo) if st is None else st
+    h = run_host(st)
+    if h and h != host_id():
+        return ('the run of this project belongs to machine %r, not %r (this one). Stop it there and move it with '
+                '`bin/remote move`, or, once nothing runs there, take it with `bin/state host claim --force`'
+                % (h, host_id()))
+    return None
+
+
+def claim_run_host(repo, force=False):
+    """Take the project's run for this machine. Refused when another machine holds it, unless `force`."""
+    out = {}
+
+    def fn(st):
+        h = run_host(st)
+        if h and h != host_id() and not force:
+            out['err'] = run_host_problem(repo, st)
+            return
+        st['run_host'] = {'host': host_id(), 'since': time.strftime('%Y-%m-%dT%H:%M:%S')}
+    update_state(repo, fn)
+    return out.get('err')
+
+
+def rewrite_home(obj, home=None):
+    """A copy of `obj` (a roster, a state file) where every string that starts with a home directory (/Users/<u>,
+    /home/<u>, /root) starts with `home` (default: this machine's) instead. Rule (2026-12-03): a roster or a state
+    file copied from another machine must not send this one to the other's paths (account directories, key files,
+    worktrees)."""
+    home = (home or os.path.expanduser('~')).rstrip('/')
+    if isinstance(obj, dict):
+        return {k: rewrite_home(v, home) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [rewrite_home(v, home) for v in obj]
+    if isinstance(obj, str):
+        # Inside a value too: `CLAUDE_CONFIG_DIR=/Users/<u>/.claude-b`.
+        return re.sub(r'(?<![\w/])(?:/Users/[^/\s]+|/home/[^/\s]+|/root)(?=/|$|\s)', lambda m: home, obj)
+    return obj
+
+
+def dotenv_paths(repo=None, start=None):
+    """The `.env` files a variable is looked up in, in order: the project's (`repo`, else the nearest project or git
+    checkout above `start`/cwd), then the main checkout's when that is a worktree (a worktree has no `.env`: it is
+    gitignored). Only existing files are returned."""
+    start = os.path.abspath(start or os.getcwd())
+    roots = [repo or find_repo(required=False, start=start)]
+    top = subprocess.run(['git', '-C', roots[0] or start, 'rev-parse', '--show-toplevel', '--git-common-dir'],
+                         capture_output=True, text=True)
+    if top.returncode == 0:
+        out = top.stdout.split('\n')
+        roots.append(out[0])
+        common = out[1] if len(out) > 1 else ''
+        if common:
+            common = common if os.path.isabs(common) else os.path.join(roots[0] or start, common)
+            roots.append(os.path.dirname(os.path.realpath(common)))
+    roots.append(start)
+    seen, paths = set(), []
+    for r in roots:
+        if not r:
+            continue
+        p = os.path.join(os.path.realpath(r), '.env')
+        if p not in seen and os.path.isfile(p):
+            seen.add(p); paths.append(p)
+    return paths
+
+
+def read_dotenv(path):
+    """KEY=VALUE lines of a `.env` file (`export ` prefix, comments and surrounding quotes handled)."""
+    out = {}
+    for line in open(path, errors='replace'):
+        m = re.match(r'\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$', line)
+        if not m:
+            continue
+        v = m.group(2).strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+            v = v[1:-1]
+        elif ' #' in v:
+            v = v.split(' #', 1)[0].rstrip()
+        out[m.group(1)] = v
+    return out
+
+
+def env_lookup(name, repo=None, start=None):
+    """(value, source) of a variable, or (None, checked) where `checked` lists every place looked at.
+
+    Rule (2026-12-02): a variable absent from the process environment is not "missing" until the project's `.env`
+    was read: agents kept telling the owner that a key did not exist while it sat in `.env`. Order: the process
+    environment, `linear_key_file` of state.json (LINEAR_API_KEY only), then `dotenv_paths()`. An empty value counts
+    as absent. The value is never printed by callers."""
+    checked = ['environment']
+    if os.environ.get(name):
+        return os.environ[name], 'environment'
+    repo = repo or find_repo(required=False, start=start)
+    if name == 'LINEAR_API_KEY' and repo:
+        kf = os.path.expanduser(load_state(repo).get('linear_key_file') or '')
+        if kf:
+            checked.append('linear_key_file ' + kf)
+            if os.path.exists(kf) and open(kf).read().strip():
+                return open(kf).read().strip(), 'linear_key_file ' + kf
+    paths = dotenv_paths(repo, start)
+    for p in paths:
+        v = read_dotenv(p).get(name)
+        if v:
+            return v, p
+    return None, checked + (paths or ['.env (none found)'])
+
+
 def worktrees_dir(repo, st=None):
     """Where every worktree of a project is created: `<repo>-wt`, next to the repo. Derived from where the repo is
     now, never read from state.json: a recorded path survives a moved or renamed repo and then sends new worktrees to
@@ -742,7 +869,9 @@ def validate_reasons(j):
 # Vendor -> CLI is fixed: a model is only ever reached through its vendor's own CLI (VENDOR_CLIS); any other vendor
 # goes through opencode (OpenCode Go or OpenRouter). An entry that breaks it is refused, not repaired.
 
-VENDOR_CLIS = {'anthropic': ('claude',), 'openai': ('codex',), 'google': ('agy',), 'mistral': ('vibe',), 'xai': ('grok',)}
+# Google has two CLIs of its own (2026-12-03): Antigravity (`agy`, desktop only) and the Gemini CLI (`gemini`, also on a
+# headless Linux machine, where Antigravity does not run).
+VENDOR_CLIS = {'anthropic': ('claude',), 'openai': ('codex',), 'google': ('agy', 'gemini'), 'mistral': ('vibe',), 'xai': ('grok',)}
 OTHER_VENDOR_CLIS = ('opencode', 'pi')
 LEVELS = (0, 1, 2, 3, 4)
 ROLES_DEFAULT = {'implement': [2], 'fix': [2], 'review': [2], 'plan_review': [0, 1], 'premortem': [0, 1],
@@ -2185,10 +2314,13 @@ def login_status(a, home=None):
                 exp = None
             return {'logged_in': bool(d.get(st['json'].get('logged_in', 'loggedIn'))), 'expires_at': exp, 'note': ''}
         return {'logged_in': p.returncode == 0 and bool(re.search(st.get('ok', '.'), out, re.I)), 'expires_at': None, 'note': ''}
-    if spec.get('file') and (home or a.get('account_default')):
-        f = os.path.join(home or os.path.expanduser(a['account_default']), spec['file'])
-        # a missing file proves nothing: CLIs move their credentials (opencode left auth.json for its own store)
-        return {'logged_in': True if os.path.exists(f) else None, 'expires_at': None, 'note': 'login file only'}
+    base = home or a.get('account_default') or spec.get('file_home')
+    if spec.get('file') and base:
+        f = os.path.join(os.path.expanduser(base), spec['file'])
+        # a missing file proves nothing (opencode left auth.json for its own store), unless the adapter says the CLI
+        # keeps its login nowhere else (`file_only`): then a missing file means logged out
+        return {'logged_in': True if os.path.exists(f) else (False if spec.get('file_only') else None),
+                'expires_at': None, 'note': 'login file only'}
     return {'logged_in': None, 'expires_at': None, 'note': 'no login check for this harness'}
 
 
@@ -2225,8 +2357,18 @@ def logins(reg=None, ad=None, min_hours=48, repo=None):
     return rows
 
 
+def headless():
+    """True on a machine without a desktop session (a server reached over SSH): logins must use a device code or a
+    pasted URL instead of opening a browser (adapter `account_login.login_headless`)."""
+    if sys.platform == 'darwin':
+        return bool(os.environ.get('SSH_CONNECTION')) and not os.environ.get('AUTOPILOT_DESKTOP')
+    return not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+
+
 def login_fix(row, ad=None):
     """The command the owner types to log that account in again."""
     a = (ad or adapters())[row['cli']]
-    cmd = '%s %s' % (a.get('binary', row['cli']), ' '.join((a.get('account_login') or {}).get('login') or ['login']))
+    spec = a.get('account_login') or {}
+    argv = (spec.get('login_headless') if headless() else None) or spec.get('login') or ['login']
+    cmd = '%s %s' % (a.get('binary', row['cli']), ' '.join(argv))
     return '%s=%s %s' % (a['account_env'], row['home'], cmd) if row.get('home') and a.get('account_env') else cmd
