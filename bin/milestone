@@ -577,7 +577,7 @@ def drop_review_worktree(repo, wt):
     """Remove a throwaway review worktree. Safe when it is already gone."""
     if not wt:
         return
-    subprocess.run(['git', '-C', repo, 'worktree', 'remove', '--force', wt], capture_output=True, text=True)
+    lib.remove_worktree(repo, wt)
     subprocess.run(['git', '-C', repo, 'worktree', 'prune'], capture_output=True, text=True)
 
 

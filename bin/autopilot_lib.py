@@ -1940,6 +1940,45 @@ def worktree_processes(path):
     return pids
 
 
+def make_removable(path):
+    """Give the owner back the right to delete everything under `path`. Rule (2026-12-04): a worktree is removed even
+    when a build or a test left read-only directories or immutable files in it (`git worktree remove` then fails with
+    "Permission denied" or "Operation not permitted", the ticket could not be finished and the directory stayed).
+    Called only after a removal failed. Returns the number of entries changed."""
+    import stat
+    n = 0
+    if sys.platform == 'darwin':  # the user-immutable flag a test may set on a fixture
+        subprocess.run(['chflags', '-R', 'nouchg', path], capture_output=True)
+    for root, dirs, files in os.walk(path, topdown=True, onerror=lambda e: None):
+        for d in [root] + [os.path.join(root, x) for x in dirs]:
+            try:
+                m = os.lstat(d).st_mode
+                if stat.S_ISDIR(m) and (m & 0o700) != 0o700:
+                    os.chmod(d, m | 0o700); n += 1
+            except OSError:
+                pass
+    return n
+
+
+def remove_worktree(repo, wt):
+    """`git worktree remove --force`, once more after make_removable when it fails. Returns the last git result."""
+    g = git(repo, 'worktree', 'remove', '--force', wt)
+    if g.returncode != 0 and os.path.isdir(wt):
+        make_removable(wt)
+        g = git(repo, 'worktree', 'remove', '--force', wt)
+        known = {os.path.realpath(l[9:]) for l in git(repo, 'worktree', 'list', '--porcelain').stdout.splitlines() if l.startswith('worktree ')}
+        if g.returncode != 0 and os.path.realpath(wt) not in known:
+            # The first attempt already took the worktree out of git and stopped on the files it could not delete:
+            # what is left is a plain directory.
+            try:
+                shutil.rmtree(wt)
+                git(repo, 'worktree', 'prune')
+                g = subprocess.CompletedProcess(g.args, 0, '', '')
+            except OSError as e:
+                g = subprocess.CompletedProcess(g.args, 1, '', str(e))
+    return g
+
+
 def reap_worktree(path, sig=signal.SIGTERM):
     """Stops every process running in a worktree, with its process group. Called before a worktree is
     removed and before a check is restarted: a removed worktree must not leave servers, browsers or a
@@ -2080,7 +2119,7 @@ def gc_worktrees(repo, dry=False, now=None):
                     fh.write(patch)
                 why += ', work saved in %s' % os.path.relpath(f, repo)
         reap_worktree(wt)
-        g = git(repo, 'worktree', 'remove', '--force', wt)
+        g = remove_worktree(repo, wt)
         if g.returncode != 0:
             out.append(('orphan', wt, 'could not be removed: %s' % (g.stderr or g.stdout).strip()[-200:])); continue
         out.append(('removed', wt, why))

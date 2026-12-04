@@ -46,7 +46,10 @@ if [ -d "$WT" ]; then
   # Stop what the ticket's checks left running in the worktree (servers, browsers, test runners) before removing it:
   # a removed worktree must not leave processes behind (2026-11-20: 13 leaked next-server processes).
   python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l; print("reaped", len(l.reap_worktree(sys.argv[2])))' "$(cd "$(dirname "$0")" && pwd)" "$WT" || true
-  git worktree remove --force "$WT"; git branch -q -D "$WTBRANCH"
+  # A build or a test may leave read-only directories or immutable files: the removal is tried again once the owner
+  # can delete them (lib.remove_worktree). The ticket is already on the project branch at this point.
+  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l; g = l.remove_worktree(sys.argv[2], sys.argv[3]); sys.stderr.write(g.stderr or ""); sys.exit(g.returncode)' "$(cd "$(dirname "$0")" && pwd)" "$M" "$WT"
+  git branch -q -D "$WTBRANCH"
 elif [ "${NO_WT:-}" = 1 ]; then
   cd "$M"; git add -A; commit
 else

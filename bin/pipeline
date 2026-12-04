@@ -372,6 +372,13 @@ def touches_of(t):
             if p.strip() and not SHARED.search(p.strip()) and ' ' not in p.strip()}
 
 
+def touches_named(t):
+    """Every path the ticket's `Touches` line names, the shared test and docs paths included."""
+    tf = ticket_file(t)
+    mt = re.search(r'^\W*Touches[^:\n]*:(.*)$', open(tf).read(), re.M | re.I) if os.path.exists(tf) else None
+    return {os.path.normpath(p.strip()) for p in re.findall(r'`([^`]+)`', mt.group(1)) if p.strip() and ' ' not in p.strip()} if mt else set()
+
+
 def changed_files(wt, branch):
     """Files the worktree changed against the project branch (committed, uncommitted and untracked), without the
     shared test and docs paths. Since 2026-11-23 `Touches` is not a fence (an implementer edits every file its
@@ -403,7 +410,7 @@ def grant(t, v, st, c, need):
     waited 4 h 20 for a coordinator session that was silent, with two approved tickets unmerged behind them).
     Granted: every path is inside the repo, is not reserved (`.maxxfactory/` (`.autopilot/` before 2026-11-23), `.git/`, `reserved_paths`, the ticket's
     `Do not touch:` line) and is claimed by no other ticket in flight (its `Touches` and the files it really
-    changed); at most `max_grants` times per ticket. Returns (granted, reason)."""
+    changed; a file its `Touches` names counts even under a shared test or docs directory); at most `max_grants` times per ticket. Returns (granted, reason)."""
     k = int(v.get('grants') or 0)
     if not need:
         return False, 'no NEEDS line'
@@ -430,6 +437,13 @@ def grant(t, v, st, c, need):
             claim |= touches_of(o)
         if o != t and isinstance(ov, dict) and overlaps(set(need), claim):
             return False, 'claimed by %s in flight' % o
+        # Rule (2026-12-04): a file another ticket in flight names in its `Touches` is never granted, even under a
+        # directory that counts as shared tests or docs (`scripts/test/x.mjs` is source, and two tickets were given
+        # the same file). Shared paths stay shareable when no ticket names them.
+        if o != t and isinstance(ov, dict) and c.get('grant_claim') != 'changed':
+            named = sorted(set(need) & touches_named(o))
+            if named:
+                return False, '%s is named in the Touches of %s in flight' % (named[0], o)
     add = ', '.join('`%s`' % p for p in need)
     note = '\nPipeline grant (round %s, %s): Touches widened to %s at the implementer\'s request.\n' % (
         rnd(v), dt.date.today().isoformat(), add)
@@ -922,8 +936,11 @@ def on_final(t, v, st, c):
         if tries >= c['review_retries']:
             stuck(t, 'final', r, 'the full-check job died %d times without a result (%s)' % (tries + 1, fp)); return
         if transition(t, 'final', r, tries=tries + 1):
-            os.remove(fp)
-            log('%s r%s: full-check job died, starting it again' % (t, r))
+            # Rule (2026-12-04): the log of the run that died is kept (`<ISSUE>-<n>.final.dead<k>`): it holds the only
+            # trace of what hung, and the new run starts from an empty file.
+            dead = '%s.dead%d' % (fp, tries + 1)
+            os.replace(fp, dead)
+            log('%s r%s: full-check job died, starting it again (its log: %s)' % (t, r, os.path.relpath(dead, M)))
         return
     if 'CHECK_FAIL' in mk:
         body = check_findings(fp) + ('\nThis is the full suite, run once the review had approved. This round, run the failing '

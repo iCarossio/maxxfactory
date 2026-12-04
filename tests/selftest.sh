@@ -1397,6 +1397,11 @@ check "blocked on a file another in-flight ticket claims -> triage with the reas
 echo '`lib/frozen.ts`' > $PLD/impl.needs; $PL start G-3 >/dev/null 2>&1; TICK
 echo '`package.json`' > $PLD/impl.needs; $PL start G-4 >/dev/null 2>&1; TICK
 check "a Do-not-touch path and a reserved path are never granted" "$(ST G-3) $(ST G-4) $(grep -c 'Do not touch' $PR/.autopilot/pipeline/attention.txt) $(grep -c 'matches reserved_paths' $PR/.autopilot/pipeline/attention.txt)" "1 triage 1 triage 1 1"
+for q in G-5 G-6; do QT $q src/$q.ts; git worktree add -q -b autopilot/$q $SCR/prepo-wt/$q HEAD; done
+sed -i.bak 's|^Touches: `src/G-5.ts`|Touches: `src/G-5.ts`, `scripts/test/pick.mjs`|' .autopilot/tickets/G-5.md; rm -f .autopilot/tickets/G-5.md.bak
+echo '`lib/g5.ts`' > $PLD/impl.needs; $PL start G-5 >/dev/null 2>&1; TICK
+echo '`scripts/test/pick.mjs`' > $PLD/impl.needs; $PL start G-6 >/dev/null 2>&1; TICK
+check "a file another in-flight ticket names in its Touches is never granted, even under a directory that counts as shared tests" "$(ST G-6) $(grep -c 'files not granted: scripts/test/pick.mjs is named in the Touches of G-5 in flight' $PR/.autopilot/pipeline/attention.txt)" "1 triage 1"
 rm -f $PLD/impl.status $PLD/impl.needs; $H/bin/state del pipeline.reserved_paths >/dev/null
 check "tickets waiting for the coordinator past attention_minutes raise coordinator_silent" "$($H/bin/state set inflight.G-2.stage_at '"2020-01-01T00:00:00+00:00"' >/dev/null; TICK; grep -c '"kind": "coordinator_silent"' $PR/.autopilot/alerts.jsonl)" "1"
 for q in G-1 G-2 G-3 G-4; do $H/bin/state del inflight.$q >/dev/null; done; TICK
@@ -1779,6 +1784,24 @@ git -C $AR worktree add -q $AR-wt/T-1 -b mf/T-1 2>/dev/null
 mkdir -p $AR/.maxxfactory; echo '{"project": "P", "branch": "main", "inflight": {"T-1": {"wt": "/home/<u>/x-wt/T-1"}}, "run_host": {"host": "me-box", "moved_from": "far-box"}}' > $AR/.maxxfactory/state.json
 mv $SCR/ar $SCR/ar2; AR=$SCR/ar2/repo
 check "remote _arrive: home paths rewritten, worktrees repaired after the copy, the run taken here" "$(AUTOPILOT_HOST=me-box $H/bin/remote _arrive $AR 2>&1 | grep -c '^arrived') $(J $AR/.maxxfactory/state.json "d['inflight']['T-1']['wt']==__import__('os').path.expanduser('~')+'/x-wt/T-1'") $(git -C $AR-wt/T-1 rev-parse --abbrev-ref HEAD 2>&1) $(J $AR/.maxxfactory/state.json "d['run_host']['host']")" "1 True mf/T-1 me-box"
+RW=$SCR/rw/repo; mkdir -p $RW && git -C $RW init -q && git -C $RW -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C $RW worktree add -q $RW-wt/T-1 -b mf/T-1; mkdir -p $RW-wt/T-1/.tmp/view/deep; echo x > $RW-wt/T-1/.tmp/view/deep/f; chmod -R a-w $RW-wt/T-1/.tmp/view
+check "a worktree with read-only directories left by a build is still removed" "$(git -C $RW worktree remove --force $RW-wt/T-1 >/dev/null 2>&1 && echo removed || echo failed) $(python3 -c "import sys; sys.path.insert(0, '$H/bin'); import autopilot_lib as l; print(l.remove_worktree('$RW', '$RW-wt/T-1').returncode)") $([ -e $RW-wt/T-1 ] && echo left || echo gone) $(git -C $RW worktree list | wc -l | tr -d ' ')" "failed 0 gone 1"
+chmod -R u+w $RW-wt 2>/dev/null
+DF=$SCR/df/repo; mkdir -p $DF && git -C $DF init -q -b main && git -C $DF -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
+git -C $DF worktree add -q $DF-wt/D-1 -b maxxfactory/D-1; mkdir -p $DF/.maxxfactory/pipeline
+echo '{"project": "P", "branch": "main", "inflight": {"D-1": {"stage": "final", "round": 1, "wt": "'$DF'-wt/D-1"}}, "queue": [], "done": []}' > $DF/.maxxfactory/state.json
+cat > $SCR/deadfinal.py <<'EOF2'
+import sys, os, time, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader('pl', sys.argv[1] + '/pipeline')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('pl', ld)); ld.exec_module(m)
+m.M = m.lib.find_repo(); m.PD = m.lib.pdir(m.M, 'pipeline'); m.OUT = m.lib.pdir(m.M, 'out')
+st = m.lib.load_state(m.M); fp = m.final_path('D-1', 1)
+open(fp, 'w').write(m.MARK + 'START x final\nthe test that hung\n'); os.utime(fp, (time.time() - 99999,) * 2)
+m.on_final('D-1', st['inflight']['D-1'], st, m.cfg(st))
+print(os.path.exists(fp), 'the test that hung' in open(fp + '.dead1').read(), m.lib.load_state(m.M)['inflight']['D-1'].get('tries'))
+EOF2
+check "a full check that died is started again and the log of the dead run is kept" "$(cd $DF && AUTOPILOT_HOST=me-box python3 $SCR/deadfinal.py $H/bin 2>&1 | tail -1)" "False True 1"
 E2E=$(bash $H/tests/remote_move_e2e.sh $H 2>&1)
 check "remote move, repo that is a linked worktree: git works on the target, commits and uncommitted work arrive, tracked files under a name that is not copied arrive, build output and dependencies stay, the worktree of a done ticket is collected first" "$(echo "$E2E" | grep '^there:')" "there: status=1 branch=maxxfactory/proj t1=t1 dirty=Ma.txt tracked_dist=tracked built_dist=left deps=left host=far-box wtlist=3 done_wt=collected"
 check "remote move back: the commits made there return, the main repository and what was never copied are untouched here" "$(echo "$E2E" | grep '^here:\|rc=' | tr '\n' ' ')" "fwd rc=0 back rc=0 here: t1=t2 dirty=Ma.txt main_ok=init/0 built_dist=built deps=x host=me-box wtlist=3 "
