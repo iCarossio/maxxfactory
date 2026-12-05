@@ -14,7 +14,9 @@ Who reviews (fail closed, whatever the caller says):
 - the role's tier: a ticket code review is Tier 2 (POOL=review, the default; review_mid / review_high are aliases);
   POOL=plan_review, premortem or milestone_review is Tier 0 first, then Tier 1 when no Tier 0 model of another vendor
   than the planner is eligible and healthy (logged by run-model); POOL=express_review (the Express lane: k=2) is
-  Tier 1, of vendors no implementer of the ticket used. Never Tier 4;
+  Tier 1, of vendors no implementer of the ticket used; when no such reviewer is eligible now, the round is reviewed
+  at once as a Standard ticket (POOL=review, one Tier 2 reviewer), logged "review fallback: Express -> Standard" and
+  in state.json `review_fallbacks[<ISSUE>]` with `lane` standard (2026-12-05). Never Tier 4;
 - a per-ticket plan review (POOL=plan_review on a ticket) is skipped, exit 0, when the ticket file is byte-identical
   to the one `bin/milestone add` wrote at the owner's approval after the milestone plan review (state.json
   `plan_reviewed`), and for a ticket of the Express lane (state.json `lanes`): the same text is never reviewed twice;
@@ -150,6 +152,20 @@ def take(reg, keys, n, taken_vendors=()):
 
 window = float(reg.get('review_wait_minutes', 90)) * 60
 order = chain(reg); pick = take(reg, order, k)
+if ROLE == 'express_review' and len(pick) < MIN:
+    # Express -> Standard (2026-12-05): an Express or Direct review needs Tier 1 reviewers of vendors no implementer
+    # used; when none is eligible now, the round is not left waiting (a ticket sat STUCK in review for hours with a
+    # whole Tier 2 pool idle). It is reviewed as a Standard ticket at once: one Tier 2 code reviewer (POOL=review, with
+    # its own Tier 1 backup, waits and alerts), never a model that implemented the ticket. Logged on stderr and in
+    # state.json `review_fallbacks[<ISSUE>]` (`lane`: standard). The next round tries the Express pool again.
+    why = f'{len(pick)} eligible Tier 1 reviewer(s), need {MIN}'
+    print(f'review fallback: Express -> Standard for {iss} round {n}: {why}; one Tier 2 code reviewer instead', file=sys.stderr, flush=True)
+    lib.update_state(M, lambda st: st.setdefault('review_fallbacks', {}).setdefault(iss, []).append(
+        {'at': lib.now().isoformat(), 'round': n, 'lane': 'standard', 'from': lib.roles(reg)[ROLE], 'to': lib.roles(reg)['review'],
+         'why': why}))
+    e = {x: y for x, y in os.environ.items() if x != 'MIN_REVIEWS'}
+    e['POOL'] = 'review'
+    os.execve(sys.executable, [sys.executable, os.path.realpath(__file__), iss, n, brief, '1'], e)
 tiers = '/'.join(str(lv) for r in SCOPE for lv in lib.roles(reg)[r])
 while len(pick) < MIN:
     ready = lib.vendor_ready_at(reg, SCOPE, max(MIN, 1), EX, ad)

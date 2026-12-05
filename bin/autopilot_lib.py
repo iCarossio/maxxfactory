@@ -1376,6 +1376,45 @@ def raise_alert(repo, kind, key, title, message, details=None):
     return a
 
 
+# --- free space (2026-12-05) -------------------------------------------------------------------
+# A run writes to two places that fill independently: the disk of the repo and its worktrees (build caches, check
+# output), and the temporary directory (TMPDIR, /tmp, CLAUDE_CODE_TMPDIR), which on Linux is often a RAM tmpfs of a
+# few tens of GB. When the temporary directory filled during full checks (ENOSPC), the coordinator session could not
+# run a single command (its CLI writes each command's output there) and went blind, while the main disk had hundreds
+# of GB free. So the pipeline measures both on every pass and, below the floor, starts nothing new.
+SPACE_DEFAULTS = {'min_free_gb': 10, 'min_free_percent': 20}
+
+
+def space_paths(repo):
+    """The directories a run writes to: the repo, its worktrees directory, and every temporary directory in use."""
+    ps = [repo, worktrees_dir(repo), tempfile.gettempdir(), '/tmp', os.environ.get('CLAUDE_CODE_TMPDIR') or '']
+    return [p for p in ps if p]
+
+
+def space_low(repo, cfg=None):
+    """[(path, free_gb, size_gb, floor_gb)] for every filesystem a run writes to whose free space is below its floor.
+    The floor is `min_free_gb`, capped at `min_free_percent` of the filesystem's size so that a small tmpfs is not held
+    forever (state.json `pipeline`, defaults SPACE_DEFAULTS). One entry per filesystem (by device), the first path named."""
+    c = dict(SPACE_DEFAULTS, **{k: v for k, v in (cfg or {}).items() if k in SPACE_DEFAULTS and v is not None})
+    seen, low = set(), []
+    for p in space_paths(repo):
+        q = p
+        while q and not os.path.exists(q):
+            q = os.path.dirname(q.rstrip('/')) or '/'
+        try:
+            dev, u = os.stat(q).st_dev, shutil.disk_usage(q)
+        except OSError:
+            continue
+        if dev in seen:
+            continue
+        seen.add(dev)
+        size, free = u.total / 1e9, u.free / 1e9
+        floor = min(float(c['min_free_gb']), size * float(c['min_free_percent']) / 100)
+        if free < floor:
+            low.append((p, round(free, 1), round(size, 1), round(floor, 1)))
+    return low
+
+
 def resolve_alert(repo, kind, key):
     if not os.path.exists(alerts_path(repo)):
         return

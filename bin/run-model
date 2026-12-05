@@ -112,6 +112,18 @@ now = lib.now
 
 # A harness that blocks on its own question (permission, provider consent) in a headless run. Adapters can add
 # `harness_prompt_patterns`; the generic one below is opencode's wording. The capture group names the tool.
+# The CLI cannot serve the model id on this machine (2026-12-05): a provider not logged in here, a plan that does not
+# include the id, an id withdrawn. opencode prints "Model unavailable: <id>" (exit 1). That is no fault of a round:
+# status `unavailable`, cooled for a day like a missing CLI, instead of an error retried every 30 minutes. Adapters
+# add their own phrases in `unavailable_patterns`.
+UNAVAILABLE = re.compile(r'Model unavailable|model[ _]not[ _]found|ProviderModelNotFound|model .{0,60} (?:is )?not (?:available|supported)', re.I)
+
+
+def unavailable_rx(a):
+    pats = [p for p in (a or {}).get('unavailable_patterns', []) if p]
+    return re.compile('|'.join([UNAVAILABLE.pattern] + [re.escape(p) for p in pats]), re.I)
+
+
 HARNESS_PROMPT = re.compile(r'Cancelled a request for input this run cannot answer:?\s*([^\n\x1b]*)', re.I)
 
 
@@ -170,6 +182,7 @@ def run_one(r, key, role, brief, out, cwd, timeout=None, m=None, probe=False):
     is_quota = lambda s: bool(QUOTA.search(s) or (qrx and qrx.search(s)))
     if code in ('timeout', 'idle', 'waiting_input', 'quota'): status = code
     elif code == 'missing': status = 'unavailable'
+    elif code != 0 and len(body.strip()) < 2000 and unavailable_rx(a).search(text[-2000:]): status = 'unavailable'
     elif code != 0 and is_quota(text): status = 'quota'
     elif len(body.strip()) < 2000 and is_quota(body) and code != 0: status = 'quota'
     elif code != 0 or not body.strip(): status = 'error'
@@ -603,10 +616,25 @@ def discover(apply, allow_fast=False):
             found = [mid for mid in found if not lib.is_fast_model(mid)]
         if found and (m['cli'], m['model']) not in cands:
             cands[(m['cli'], m['model'])] = {'key': key, 'from': m['model'], 'candidates': found, 'kind': kind}
-    out = {'available_counts': {f'{c}/{acc}': len(v[0]) for (c, acc), v in avail.items()},
+    # A roster id the CLI does not list on this machine and account cannot run here (2026-12-05: a roster copied to a
+    # server listed models of a provider logged in only on the laptop; every draw failed with "Model unavailable").
+    # Reported as `not_listed`; with --apply each is cooled for a day (reason `unavailable`), so no draw picks it.
+    not_listed = []
+    for key, m in r['models'].items():
+        a = ad.get(m['cli'])
+        if not a or (a.get('list_models') or {}).get('kind') != 'command' or not lib.installed(a): continue
+        ck = (m['cli'], lib.account_of(m, a))
+        if ck not in avail: avail[ck] = list_models(a, lib.effective_env(m, a))
+        ids, kind = avail[ck]
+        if ids and m['model'] not in ids:
+            not_listed.append({'key': key, 'id': m['model'], 'cli': m['cli'], 'account': ck[1]})
+    out = {'available_counts': {f'{c}/{acc}': len(v[0]) for (c, acc), v in avail.items()}, 'not_listed': not_listed,
            'upgrades': [dict(c, to=c['candidates'][0]) for c in cands.values() if c['kind'] != 'probe'],
            'probes': [c for c in cands.values() if c['kind'] == 'probe'], 'skipped_fast': sorted(skipped)}
     if apply:
+        for x in not_listed:
+            lib.cool(x['key'], 'unavailable: %s is not listed by `%s models` on this machine (account %s): log in to its provider '
+                     'here, then `run-model reset %s`' % (x['id'], x['cli'], x['account'], x['key']), 1440)
         applied = []
         for c in cands.values():
             new = next((mid for mid in c['candidates'] if probe_smoke(r, c['key'], mid)), None)
@@ -634,6 +662,9 @@ def cmd_discover(args):
     out = discover('--apply' in args, '--allow-fast' in args)
     for mid in out['skipped_fast']:
         print('run-model: discover skipped %s: %s' % (mid, lib.FAST_WHY), file=sys.stderr)
+    for x in out['not_listed']:
+        print('run-model: %s (%s) is not listed by `%s models` on this machine: it cannot run here%s'
+              % (x['key'], x['id'], x['cli'], ' (cooled for a day)' if '--apply' in args else ''), file=sys.stderr)
     for x in out.get('applied', []):
         print('run-model: upgraded %s -> %s (%s)' % (x['from'], x['to'], ', '.join(x['keys'])), file=sys.stderr)
     print(json.dumps(out))

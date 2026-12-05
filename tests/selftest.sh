@@ -20,6 +20,7 @@ if [ -f "$f" ] && grep -q 'Reply with exactly: AUTOPILOT_OK' "$f"; then  # a smo
   echo AUTOPILOT_OK; exit 0
 fi
 case " ${FAKE_QUOTA_MODELS:-} " in *" $4 "*) echo 'You have exhausted your capacity on this model. Upgrade your subscription to increase your limits. Resets in 162h57m57s.","status":"RESOURCE_EXHAUSTED","error_code":429'; exit 1;; esac
+case " ${FAKE_UNAVAIL_MODELS:-} " in *" $4 "*) printf '\033[91mError: \033[0mModel unavailable: %s\n' "$4"; exit 1;; esac
 case " ${FAKE_MUTE_MODELS:-} " in *" $4 "*) echo "I could not finish the review."; exit 0;; esac
 if [ -n "${FAKE_TOUCH_REPO:-}" ] && [ -n "${AUTOPILOT_REPO:-}" ]; then
   printf '%s\n' touched > "$AUTOPILOT_REPO/$FAKE_TOUCH_REPO"
@@ -377,6 +378,14 @@ OUT=$(FAKE_BEHAVIOUR=approve $H/bin/review T-1 w3 "$RB" 2>$SCR/nr.err); RC=$?
 check "neither Tier 2 nor Tier 1 for 10 h: NO_REVIEWER exit 2, CRITICAL alert, never the coordinator account nor Tier 4" "$RC $(echo "$OUT" | grep -c '^NO_REVIEWER: review for T-1 round w3: 0 eligible reviewer(s) of Tier 2/1') $(grep -c '^CRITICAL: review for T-1' $SCR/nr.err) $(ls .autopilot/out/ | grep -cE 'T-1-rev-(fk-a|fk-e)-w3')" "2 1 1 0"
 python3 -c "import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['health']={};json.dump(r,open(p,'w'))"; $H/bin/alert ack all >/dev/null
 
+echo "--- Express review: no eligible Tier 1 reviewer -> the round is reviewed as a Standard ticket at once"
+OUT=$(POOL=express_review MIN_REVIEWS=1 FAKE_BEHAVIOUR=approve $H/bin/review T-1 x0 "$RB" 2 2>$SCR/xr.err); RC=$?
+check "a Tier 1 reviewer is eligible: the Express review runs, no fallback" "$RC $(grep -c 'Express -> Standard' $SCR/xr.err)" "0 0"
+COOL 36000 fk-a fk-b
+OUT=$(POOL=express_review MIN_REVIEWS=1 FAKE_BEHAVIOUR=approve $H/bin/review T-1 x1 "$RB" 2 2>$SCR/xr.err); RC=$?
+check "no Tier 1 reviewer: one Tier 2 reviewer at once, no wait, logged on stderr and in review_fallbacks (lane standard)" "$RC $(echo "$OUT" | grep -cE '^fk-(d|f): approve') $(echo "$OUT" | grep -c '^WAITING') $(grep -c '^review fallback: Express -> Standard for T-1 round x1' $SCR/xr.err) $($H/bin/state get review_fallbacks.T-1 | python3 -c "import json,sys;e=json.load(sys.stdin)[-1];print(e['lane'],e['round'],e['to'])")" "0 1 0 1 standard x1 [2]"
+python3 -c "import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['health']={};json.dump(r,open(p,'w'))"; $H/bin/alert ack all >/dev/null
+
 echo "--- review fallback within one call (implementers sonnet + luna, gemini the only other vendor)"
 # fk-s plays claude-sonnet (Tier 2, anthropic), fk-l codex-luna (Tier 3, openai): fk-d (google) is preferred, fk-f
 # (openai terra, never an implementer) is the eligible fallback. fk-o is opus on a second Claude login (Tier 1).
@@ -397,6 +406,10 @@ import json,sys,datetime as d;h=json.load(sys.stdin)['fk-d'];print((d.datetime.f
 CLEARH
 OUT=$(FAKE_MUTE_MODELS=gemini-x FAKE_BEHAVIOUR=approve $H/bin/review T-6 3 "$RB6" 2>/dev/null); RC=$?
 check "drawn gemini gives no verdict (bad output): terra reviews in the same call -> 0" "$RC $(echo "$OUT" | grep -c '^fk-d: all_failed (no verdict)') $(echo "$OUT" | grep -c '^fk-f: approve')" "0 1 1"
+CLEARH
+OUT=$(FAKE_UNAVAIL_MODELS=gemini-x FAKE_BEHAVIOUR=approve $H/bin/review T-6 4 "$RB6" 2>/dev/null); RC=$?
+check "drawn gemini: 'Model unavailable' (its provider is not logged in on this machine): unavailable, cooled a day, terra reviews -> 0" "$RC $(echo "$OUT" | grep -c '^fk-d: all_failed (no verdict)') $(echo "$OUT" | grep -c '^fk-f: approve') $($H/bin/run-model health | python3 -c "
+import json,sys,datetime as d;h=json.load(sys.stdin)['fk-d'];print(h['reason'][:11], (d.datetime.fromisoformat(h['until'])-d.datetime.now(d.timezone.utc)).total_seconds()//3600)")" "0 1 1 unavailable 23.0"
 CLEARH
 # Escalation used up Tier 2: terra implemented a later round too.
 $H/bin/state implementer T-6 fk-f >/dev/null; COOL 36000 fk-d
@@ -446,6 +459,9 @@ DF() { python3 -c "import json,sys;d=json.load(sys.stdin);print([u['to'] for u i
 check "discover skips a newer -fast id (reported), lists it only with the owner's --allow-fast" "$(FAKE_MODELS='grok-4.1-fast grok-4.2-fast' $H/bin/run-model discover 2>/dev/null | DF) $(FAKE_MODELS='grok-4.1-fast grok-4.2-fast' $H/bin/run-model discover --allow-fast 2>/dev/null | DF)" "[] ['grok-4.2-fast'] ['grok-4.2-fast'] []"
 FAKE_MODELS='grok-4.1-fast grok-4.2-fast' $H/bin/run-model discover --apply 2>$SCR/discf.err >/dev/null
 check "discover --apply never switches to a -fast id, says why on stderr" "$(MID | tr ' ' '\n' | grep gx-fast) $(grep -c 'discover skipped grok-4.2-fast: speed variant' $SCR/discf.err)" "gx-fast=grok-4.1-fast/3 1"
+python3 -c "import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['health']={};json.dump(r,open(p,'w'))"
+FAKE_MODELS='gpt-6.2-terra gpt-7-luna' $H/bin/run-model discover --apply 2>$SCR/discn.err >/dev/null
+check "a roster id its CLI does not list on this machine: reported, cooled a day as unavailable; listed ids untouched" "$(python3 -c "import json,os;h=json.load(open(os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json'))['health'];print(sorted(h), h.get('gx-fast',{}).get('reason','')[:43])") $(grep -c 'gx-fast (grok-4.1-fast) is not listed by .grok models. on this machine' $SCR/discn.err)" "['gx-fast'] unavailable: grok-4.1-fast is not listed by 1"
 export AUTOPILOT_CONFIG_DIR=$SCR/cfg3; cd "$SCR/repo3"
 
 echo "--- usage aggregation (fake probe via adapter override)"
@@ -1325,6 +1341,21 @@ printf '# P-warn\n\nDo it.\n\n**Acceptance**\n- works\n' > .autopilot/tickets/P-
 git worktree add -q -b autopilot/P-warn $SCR/prepo-wt/P-warn HEAD
 OUT=$($PL start P-warn 2>&1); RC=$?
 check "start: Linear failure warns and does not block" "$RC $(echo "$OUT" | grep -c 'WARNING Linear state') $(ST P-warn)" "0 1 1 implement"
+# free space: below the floor nothing new starts, running work is never killed, the hold lifts by itself
+$H/bin/state set pipeline.min_free_gb 1000000000 >/dev/null; $H/bin/state set pipeline.min_free_percent 100 >/dev/null
+S0=$(ST P-warn); N0=$(wc -l < $PLD/rm.log | tr -d ' '); TICK
+check "free space below the floor: the pass advances no ticket and starts no run; HOLD line under RUN; CRITICAL alert" "$(ST P-warn) $(wc -l < $PLD/rm.log | tr -d ' ') $($PL status | sed -n 2p | grep -c '^HOLD: free space low on ') $($H/bin/alert list | grep -c 'free space low')" "$S0 $N0 1 1"
+printf '# P-hold\n\nDo it.\n' > .autopilot/tickets/P-hold.md; git worktree add -q -b autopilot/P-hold $SCR/prepo-wt/P-hold HEAD
+OUT=$($PL start P-hold 2>&1); RC=$?
+check "pipeline start refuses while space is low" "$RC $(echo "$OUT" | grep -c '^pipeline start: HOLD: free space low') $(ST P-hold)" "1 1 gone"
+: > $PR/.autopilot/pipeline/approved.txt; : > $PR/.autopilot/pipeline/attention.txt
+check "wait-approval wakes on a hold that began during the wait" "$(timeout 30 $PL wait-approval --interval 1 --tick 20 | grep -c '^HOLD: free space low')" "1"
+$H/bin/state set pipeline.min_free_gb 0 >/dev/null; TICK
+check "space back: hold lifted, alert resolved, the ticket moves on" "$(ST P-warn | cut -d' ' -f2) $($PL status | grep -c '^HOLD:') $($H/bin/alert list | grep 'free space low' | grep -c resolved)" "review 0 1"
+$H/bin/state del pipeline.min_free_gb >/dev/null; $H/bin/state del pipeline.min_free_percent >/dev/null; $H/bin/alert ack all >/dev/null 2>&1
+check "the default floor: min(10 GB, 20% of the size) per filesystem, the temporary directory included" "$(python3 -c "
+import sys,tempfile;sys.path.insert(0,'$H/bin');import autopilot_lib as l
+print(l.SPACE_DEFAULTS, tempfile.gettempdir() in l.space_paths('$PR'), '/tmp' in l.space_paths('$PR'))")" "{'min_free_gb': 10, 'min_free_percent': 20} True True"
 echo "--- pipeline: blockers on start, dead rounds, two-level checks, converging reviews, auto start and merge"
 QT() { printf '# %s title\n\nDo it.\n\nTouches: `%s`, `tests/`\n\n**Acceptance**\n- works\n' $1 $2 > .autopilot/tickets/$1.md; }
 $H/bin/state set inflight '{}' >/dev/null; : > $PR/.autopilot/pipeline/approved.txt; rm -f $PLD/review.rcs

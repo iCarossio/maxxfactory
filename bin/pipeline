@@ -70,7 +70,8 @@ full checks decide (pass: approved; fail: a fix round, then the checks again, up
 Express lane (2026-11-25): a ticket listed in state.json `lanes` as `express` (written by `bin/milestone add` for a
 small change with no risk flag) is implemented by a Tier 1 model (role express_implement, every round) and each
 review is two Tier 1 reviewers of two vendors, none the implementer's, in parallel (role express_review); when only
-one such vendor is eligible, that one reviews and the round does not wait (`express_min_reviews`: 2 to wait for both).
+one such vendor is eligible, that one reviews and the round does not wait (`express_min_reviews`: 2 to wait for both);
+when none is, the round is reviewed as a Standard ticket (one Tier 2 reviewer) at once (bin/review, 2026-12-05).
 New worktrees get the dependency directories of the main checkout (`clone_dirs`, default node_modules) as a
 copy-on-write clone when the lockfiles next to them are identical; the `setup` command then sees
 MAXXFACTORY_DEPS_CLONED=1 and can skip its install.
@@ -83,9 +84,16 @@ a fence for the reviewer: each round logs `outside Touches: ...`).
 A blocked implementer that only asks for files (`NEEDS:` line) is granted them by the loop, `max_grants` times per
 ticket, unless a path is reserved (`.maxxfactory/` (`.autopilot/` before 2026-11-23), `reserved_paths`, the ticket's `Do not touch:` line) or claimed by
 another ticket in flight; triage, stuck or approved tickets unanswered for `attention_minutes` raise a CRITICAL alert, up to `target_inflight` (0: 2 x max_jobs).
+Free space (2026-12-05): every pass measures the repo's disk, its worktrees directory and every temporary directory
+(TMPDIR, /tmp, CLAUDE_CODE_TMPDIR; a Linux /tmp is often a RAM tmpfs). Below min(`min_free_gb` 10, `min_free_percent` 20
+of the size) on any of them, the pass holds: no new check, review, model run, merge or auto start, while running ones go
+on; a CRITICAL alert, a `HOLD:` line under the `RUN:` line of `pipeline status`, `wait-approval` wakes once,
+`pipeline start` refuses (`--force` overrides). The hold lifts by itself once space is back.
+Express review fallback (2026-12-05): when no Tier 1 reviewer is eligible for an Express or Direct review, bin/review
+gives the round to the Standard review at once (one Tier 2 code reviewer, never an implementer's model), see bin/review.
 Settings: state.json `pipeline` {interval 60, max_jobs 3, max_rounds 5, max_rounds_hard 8, max_merges 3,
 review_retries 3, impl_retries 3, retry_minutes 10, check_timeout_minutes 60, check_silence_minutes 25, max_full_jobs 2,
-auto_merge false, auto_start false, target_inflight 0, setup "", merge_prefix "feat"}. With the worktree garbage
+auto_merge false, auto_start false, target_inflight 0, setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20}. With the worktree garbage
 collection (`gc_minutes`) the loop also runs the `bin/ci` check: a CI run on a push of the draft project branch is a CRITICAL alert. Log: .maxxfactory/pipeline/pipeline.log.
 Tests: PIPELINE_SYNC=1 runs every dispatch in the foreground; PIPELINE_RUN_MODEL, PIPELINE_REVIEW, PIPELINE_FINISH
 (any bin script name) replace that script.
@@ -117,7 +125,10 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             # Express review: two Tier 1 reviewers of two vendors run at once when two are eligible; with 1 (default) the
             # review does not wait for a second vendor that is out of quota (one reviewer of another vendor than the
             # implementer then decides, as for any ticket); 2 waits for both.
-            'express_min_reviews': 1}  # dependency dirs cloned (copy-on-write) from the main checkout into a new worktree
+            'express_min_reviews': 1,  # dependency dirs cloned (copy-on-write) from the main checkout into a new worktree
+            # Free space (lib.space_low): below min(min_free_gb, min_free_percent of the size) on the repo's disk or on a
+            # temporary directory, nothing new starts (see space_guard).
+            'min_free_gb': lib.SPACE_DEFAULTS['min_free_gb'], 'min_free_percent': lib.SPACE_DEFAULTS['min_free_percent']}
 DRIVEN = ('implement', 'merge', 'rebase', 'review', 'final', 'stacked')
 LOCKFILES = ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock', 'npm-shrinkwrap.json')
 SHARED = re.compile(r'(^|/)(tests?|__tests__|docs)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.py$')
@@ -1030,11 +1041,57 @@ def sync_attention(st):
         write_lines(p, want)
 
 
+def space_hold_path():
+    return os.path.join(PD, 'space-hold.json')
+
+
+def space_hold():
+    """The hold the last pass recorded (dict with `line`), or None."""
+    try:
+        return json.load(open(space_hold_path()))
+    except (OSError, ValueError):
+        return None
+
+
+def space_guard(c):
+    """Free space, every pass (2026-12-05): below the floor on the repo's disk or on a temporary directory (a Linux
+    /tmp is often a RAM tmpfs; when it fills, every coordinator command fails with ENOSPC), the pass starts nothing
+    new: no ticket step is advanced (a step's next move is always a new check, review or model run), no merge, no
+    auto start. Running checks and model runs are never killed; their results wait for the space to come back. A
+    CRITICAL alert names the filesystem; `pipeline status` prints a HOLD line; the hold lifts by itself. Returns the
+    hold line, or None."""
+    try:
+        low = lib.space_low(M, c)
+    except Exception as e:  # a failed measurement never stops the clock
+        log('space check error %r' % (e,)); return None
+    was = space_hold()
+    if not low:
+        if was:
+            os.remove(space_hold_path()); log('free space back: hold lifted')
+        lib.resolve_alert(M, 'space', 'run')
+        return None
+    line = 'HOLD: free space low on %s: no new check or model run starts until space is freed (running ones go on)' % '; '.join(
+        '%s %.1f GB free of %.1f GB (floor %.1f GB)' % x for x in low)
+    if not was or was.get('line') != line:
+        json.dump({'line': line, 'at': (was or {}).get('at') or lib.now().isoformat(), 'low': low,
+                   'notified': (was or {}).get('notified')}, open(space_hold_path(), 'w'))
+        if not was:
+            log(line)
+    lib.raise_alert(M, 'space', 'run', 'CRITICAL: free space low, the pipeline holds new work',
+                    '%s. Free space there (worktree build caches under <worktree>/.tmp, stale temporary files), or lower '
+                    'pipeline.min_free_gb / min_free_percent' % line, {'low': low})
+    return line
+
+
 def tick():
     global _PROCS
     _PROCS, STARTED[0], STARTED[1] = None, 0, 0
     st = lib.load_state(M)
     c = cfg(st)
+    if space_guard(c):
+        # Hold: watch only (logins, the coordinator, garbage collection, which frees space); start nothing.
+        sync_attention(lib.load_state(M)); collect(c); watch_logins(c); watch_coordinator(lib.load_state(M), c)
+        return len(lib.load_state(M).get('inflight', {}))
     for t, v in list(st.get('inflight', {}).items()):
         if not isinstance(v, dict) or v.get('stage') not in DRIVEN or not os.path.isdir(wt_of(st, t, v)):
             continue
@@ -1316,6 +1373,9 @@ def cmd_wt(a):
 
 def cmd_start(t, a):
     st = lib.load_state(M)
+    h = space_guard(cfg(st))
+    if h and '--force' not in a:
+        sys.exit('pipeline start: %s' % h)
     wt = a[a.index('--wt') + 1] if '--wt' in a else wt_of(st, t, {})
     if not os.path.isdir(wt):
         sys.exit('pipeline start: no worktree %s (create it: pipeline wt %s)' % (wt, os.path.basename(wt)))
@@ -1533,6 +1593,9 @@ def cmd_status():
     verdict = [x for x in eta if x.startswith('RUN: ')] or [lib.run_state(M, st)['line']]
     eta = [x for x in eta if not x.startswith('RUN: ')]
     print(verdict[0])
+    h = space_hold()
+    if h:
+        print(h['line'])
     print()
     if not inf:
         print('no ticket in flight')
@@ -1567,6 +1630,12 @@ def cmd_wait(a):
         # nothing left to approve. So the wait also ends when the run is over, waits on the owner, or stopped moving.
         rs = lib.run_state(M)
         now = time.time()
+        h = space_hold()
+        if h and not h.get('notified'):  # each hold wakes the coordinator once
+            h['notified'] = lib.now().isoformat(); json.dump(h, open(space_hold_path(), 'w'))
+            print(h['line'])
+            print(rs['line'])
+            return
         if rs['state'] in ('DONE', 'WAITING ON OWNER'):
             settled += 1
             if settled >= 2:  # two readings: a merge in progress is not the end of the run
