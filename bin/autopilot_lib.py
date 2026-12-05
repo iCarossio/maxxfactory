@@ -1962,8 +1962,22 @@ def ticket_shape_errors(tickets, deps=None):
 
 def worktree_processes(path):
     """Process ids whose working directory is `path` or below it (servers, browsers, test runners a
-    ticket's checks started there). One `lsof` pass over every process's cwd; empty when lsof fails."""
+    ticket's checks started there). On Linux, read from /proc; elsewhere one `lsof` pass over every process's cwd;
+    empty when lsof fails. Rule (2026-12-04): lsof is often missing on a fresh Linux server, and an empty answer made
+    every reap a no-op there (orphaned test runs kept machine-wide build slots after each silence stop)."""
     root = os.path.realpath(path).rstrip('/') + '/'
+    if os.path.isdir('/proc/self'):
+        pids = []
+        for d in os.listdir('/proc'):
+            if not d.isdigit() or int(d) == os.getpid():
+                continue
+            try:
+                cwd = os.path.realpath(os.readlink('/proc/%s/cwd' % d)).rstrip('/') + '/'
+            except OSError:
+                continue
+            if cwd.startswith(root):
+                pids.append(int(d))
+        return pids
     try:
         out = subprocess.run(['lsof', '-a', '-d', 'cwd', '-Fpn'], capture_output=True, text=True, timeout=60).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -2026,18 +2040,37 @@ def reap_worktree(path, sig=signal.SIGTERM):
     pids = worktree_processes(path)
     inside, done = set(pids), []
     me = os.getpgid(0)
-    for pid in pids:
+
+    def send(pid, s):
         try:
             pg = os.getpgid(pid)
             # A whole group goes only when its leader also runs in the worktree and it is not our own group:
             # a stray process must never take an unrelated group (the coordinator's shell, a test runner) with it.
             if pg in inside and pg != me:
-                os.killpg(pg, sig)
+                os.killpg(pg, s)
             else:
-                os.kill(pid, sig)
+                os.kill(pid, s)
+            return True
         except (ProcessLookupError, PermissionError):
-            continue
-        done.append(pid)
+            return False
+
+    for pid in pids:
+        if send(pid, sig):
+            done.append(pid)
+    # Rule (2026-12-04): some test runners ignore SIGTERM and stop only on SIGINT (a node test runner survived every
+    # silence stop, was reparented to init and kept the machine-wide build slots, so each rerun waited at 0% CPU).
+    # Then SIGINT, and SIGKILL whatever still runs in the worktree.
+    if done and sig != signal.SIGKILL:
+        for s, wait in ((signal.SIGINT, 5), (signal.SIGKILL, 1)):
+            deadline = time.time() + wait
+            while time.time() < deadline and worktree_processes(path):
+                time.sleep(0.5)
+            left = worktree_processes(path)
+            if not left:
+                break
+            inside = set(left)
+            for pid in left:
+                send(pid, s)
     return done
 
 
