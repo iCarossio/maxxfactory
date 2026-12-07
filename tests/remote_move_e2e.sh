@@ -17,16 +17,18 @@ chmod +x $MV/fbin/ssh $MV/fbin/rsync
 mkdir -p $HA/mf $HA/cfg; (cd $H && tar -cf - --exclude .git --exclude __pycache__ bin harnesses templates prompts 2>/dev/null) | tar -xf - -C $HA/mf
 echo '{"hosts": {"box": {"user": "runner"}}, "default": "box"}' > $HA/cfg/remote.json
 G="git -c user.email=t@t -c user.name=t"
-mkdir -p $HA/code/main && cd $HA/code/main && git init -q -b main . && mkdir -p web/dist && echo tracked > web/dist/keep.js && echo src > a.txt && echo 'node_modules' > .gitignore && $G add -A && $G commit -q -m init
+mkdir -p $HA/code/main && cd $HA/code/main && git init -q -b main . && mkdir -p web/dist && echo tracked > web/dist/keep.js && echo src > a.txt && printf 'node_modules\n.env\n' > .gitignore && $G add -A && $G commit -q -m init
 git worktree add -q $HA/code/main-wt/proj -b maxxfactory/proj && git worktree add -q $HA/code/main-wt/proj-wt/T-1 -b maxxfactory/T-1 && git worktree add -q $HA/code/main-wt/proj-wt/T-0 -b maxxfactory/T-0
 cd $HA/code/main-wt/proj-wt/T-1 && echo work > t1.txt && $G add -A && $G commit -q -m t1 && echo dirty >> a.txt && mkdir -p node_modules && echo x > node_modules/dep.js
 P=$HA/code/main-wt/proj; mkdir -p $P/.maxxfactory $P/dist; echo built > $P/dist/out.js
 echo '{"project": "P", "branch": "maxxfactory/proj", "inflight": {"T-1": {"wt": "'$P'-wt/T-1"}}, "queue": [], "done": ["T-0"], "pipeline": {"move_exclude": ["dist"]}}' > $P/.maxxfactory/state.json
-touch $P-wt/.marker
+touch $P-wt/.marker; OU=olduser  # a server home that is not this one
+mkdir -p $P/.maxxfactory/tickets $P/.maxxfactory/out; echo "CHECKS_FAST: /home/$OU/code/proj/.maxxfactory/bin/affected-tests py" > $P/.maxxfactory/tickets/T-1.md
+echo "see /home/$OU/code/proj-wt/T-1/a.txt" > $P/.maxxfactory/out/T-1-findings-2.md; echo "ran /home/$OU/code/proj/x" > $P/.maxxfactory/out/T-0-impl-1.md.log; echo "KEY_FILE=/home/$OU/.config/k" > $P-wt/T-1/.env
 run() { HOME=$HA PATH=$MV/fbin:$PATH AUTOPILOT_CONFIG_DIR=$HA/cfg AUTOPILOT_HOST=me-box $HA/mf/bin/remote "$@"; }
 run move $P --to box > $MV/fwd.log 2>&1; echo "fwd rc=$?"
 BP=$HB/code/main-wt/proj
-echo "there: status=$(git -C $BP status --porcelain 2>&1 | wc -l | tr -d ' ') branch=$(git -C $BP rev-parse --abbrev-ref HEAD 2>&1) t1=$(git -C $BP-wt/T-1 log --format=%s -1 2>&1) dirty=$(git -C $BP-wt/T-1 status --porcelain 2>&1 | tr -d ' \n') tracked_dist=$(cat $BP/web/dist/keep.js 2>&1) built_dist=$([ -e $BP/dist/out.js ] && echo copied || echo left) deps=$([ -e $BP-wt/T-1/node_modules ] && echo copied || echo left) host=$(python3 -c "import json;print(json.load(open('$BP/.maxxfactory/state.json'))['run_host']['host'])" 2>&1) wtlist=$(git -C $BP worktree list 2>/dev/null | grep -c "$HB") done_wt=$([ -e $BP-wt/T-0 ] && echo sent || echo collected)"
+echo "there: status=$(git -C $BP status --porcelain 2>&1 | wc -l | tr -d ' ') branch=$(git -C $BP rev-parse --abbrev-ref HEAD 2>&1) t1=$(git -C $BP-wt/T-1 log --format=%s -1 2>&1) dirty=$(git -C $BP-wt/T-1 status --porcelain 2>&1 | tr -d ' \n') tracked_dist=$(cat $BP/web/dist/keep.js 2>&1) built_dist=$([ -e $BP/dist/out.js ] && echo copied || echo left) deps=$([ -e $BP-wt/T-1/node_modules ] && echo copied || echo left) host=$(python3 -c "import json;print(json.load(open('$BP/.maxxfactory/state.json'))['run_host']['host'])" 2>&1) wtlist=$(git -C $BP worktree list 2>/dev/null | grep -c "$HB") done_wt=$([ -e $BP-wt/T-0 ] && echo sent || echo collected) paths=$(grep -c "$HB/" $BP/.maxxfactory/tickets/T-1.md $BP/.maxxfactory/out/T-1-findings-2.md $BP-wt/T-1/.env | cut -d: -f2 | tr -d "\n")/$(cat $BP/.maxxfactory/tickets/T-1.md $BP/.maxxfactory/out/T-1-findings-2.md $BP-wt/T-1/.env | grep -c "/home/$OU") log_kept=$(grep -c "/home/$OU" $BP/.maxxfactory/out/T-0-impl-1.md.log)"
 # work goes on there, then the run comes back
 (cd $BP-wt/T-1 && echo more > t2.txt && $G add t2.txt && $G commit -q -m t2)
 run move $P --to local > $MV/back.log 2>&1; echo "back rc=$?"

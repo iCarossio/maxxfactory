@@ -1834,7 +1834,7 @@ print(os.path.exists(fp), 'the test that hung' in open(fp + '.dead1').read(), m.
 EOF2
 check "a full check that died is started again and the log of the dead run is kept" "$(cd $DF && AUTOPILOT_HOST=me-box python3 $SCR/deadfinal.py $H/bin 2>&1 | tail -1)" "False True 1"
 E2E=$(bash $H/tests/remote_move_e2e.sh $H 2>&1)
-check "remote move, repo that is a linked worktree: git works on the target, commits and uncommitted work arrive, tracked files under a name that is not copied arrive, build output and dependencies stay, the worktree of a done ticket is collected first" "$(echo "$E2E" | grep '^there:')" "there: status=1 branch=maxxfactory/proj t1=t1 dirty=Ma.txt tracked_dist=tracked built_dist=left deps=left host=far-box wtlist=3 done_wt=collected"
+check "remote move, repo that is a linked worktree: git works on the target, commits and uncommitted work arrive, tracked files under a name that is not copied arrive, build output and dependencies stay, the worktree of a done ticket is collected first, home paths rewritten in the ticket file, the in-flight findings and the worktree .env but not in a done ticket's log" "$(echo "$E2E" | grep '^there:')" "there: status=1 branch=maxxfactory/proj t1=t1 dirty=Ma.txt tracked_dist=tracked built_dist=left deps=left host=far-box wtlist=3 done_wt=collected paths=111/0 log_kept=1"
 check "remote move back: the commits made there return, the main repository and what was never copied are untouched here" "$(echo "$E2E" | grep '^here:\|rc=' | tr '\n' ' ')" "fwd rc=0 back rc=0 here: t1=t2 dirty=Ma.txt main_ok=init/0 built_dist=built deps=x host=me-box wtlist=3 "
 RC=$SCR/rcfg; mkdir -p $RC
 RS() { AUTOPILOT_CONFIG_DIR=$RC USER=runner $H/bin/remote "$@" 2>&1; }

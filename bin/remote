@@ -39,7 +39,7 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
                                          # stop the run, collect the worktrees no ticket needs (bin/gc), hand its lock
                                          # to the target, copy the repo, its .maxxfactory and its
                                          # <repo>-wt there (same path under the home; NO_COPY and the project's `pipeline.move_exclude` are not copied),
-                                         # repair the worktrees and rewrite home paths. A repo that is a linked worktree
+                                         # repair the worktrees and rewrite home paths (state.json, ticket files, in-flight briefs, findings, .env). A repo that is a linked worktree
                                          # takes along the objects, its branches and its worktree records of the
                                          # repository it belongs to. Refused when the target copy holds
                                          # the run, or exists and was not left by a previous move (--force)
@@ -799,13 +799,62 @@ def cmd_move(a):
     print('moved. The run belongs to %s. Start it: remote start %s%s' % (target_id, repo, '' if src_is_here else ' --local'))
 
 
+LIVE_SKIP = ('.log', '.jsonl', '.lock', '.old', '.patch')
+
+
+def live_files(repo, dirs, st):
+    """The project files the run reads again after a move, besides state.json: the ticket files (their `CHECKS:` and
+    `CHECKS_FAST:` lines are run as written), the project's own scripts and notes at the top of its directory, every
+    file of an in-flight ticket (briefs, findings, check scripts: `pipeline retry` and `fix` reuse them), and the `.env`
+    of the repo and of each worktree (a worktree's `.env` is written there by `setup`). Logs and the history of done
+    tickets stay as they were: they are evidence, not input."""
+    p = lib.pdir(repo)
+    out = [os.path.join(repo, '.env')] + [os.path.join(d, '.env') for d in dirs]
+    for sub in ('tickets', 'bin'):
+        d = os.path.join(p, sub)
+        out += [os.path.join(d, f) for f in sorted(os.listdir(d))] if os.path.isdir(d) else []
+    out += [os.path.join(p, f) for f in sorted(os.listdir(p)) if f != 'state.json'] if os.path.isdir(p) else []
+    live = [str(i) for i in (st.get('inflight') or {})]
+    for sub in ('briefs', 'out', 'pipeline'):
+        d = os.path.join(p, sub)
+        if live and os.path.isdir(d):
+            out += [os.path.join(d, f) for f in sorted(os.listdir(d)) if any(f.startswith(i + '-') or f.startswith(i + '.') for i in live)]
+    return [f for f in out if os.path.isfile(f) and not os.path.islink(f) and not f.endswith(LIVE_SKIP)]
+
+
+def rewrite_home_files(files, home=None):
+    """Rewrites the other machine's home paths in each text file (lib.rewrite_home, the rule state.json follows), in
+    place and keeping its mode. Returns the files changed. Rule (2026-12-07): after a move the run had state.json right
+    and still ran ticket `CHECKS_FAST:` lines and resumed rounds whose findings named the server's paths."""
+    changed = []
+    for f in files:
+        try:
+            if os.path.getsize(f) > 8 << 20:
+                continue
+            body = open(f, encoding='utf-8').read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        new = lib.rewrite_home(body, home)
+        if new != body:
+            tmp = f + '.mf-arrive'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                fh.write(new)
+            os.chmod(tmp, os.stat(f).st_mode & 0o7777)
+            os.replace(tmp, f)
+            changed.append(f)
+    return changed
+
+
 def cmd_arrive(a):
-    """On the target, after the copy: home paths rewritten, worktrees repaired, the lock taken."""
+    """On the target, after the copy: home paths rewritten (state and the files the run reads), worktrees repaired,
+    the lock taken."""
     repo = os.path.realpath(os.path.expanduser(a[0]))
     lib.update_state(repo, lambda st: st.update(lib.rewrite_home(dict(st))))
     wt = lib.worktrees_dir(repo)
     dirs = [os.path.join(wt, d) for d in sorted(os.listdir(wt))] if os.path.isdir(wt) else []
     dirs = [d for d in dirs if os.path.isdir(d)]  # a marker file next to the worktrees is not one
+    changed = rewrite_home_files(live_files(repo, dirs, lib.load_state(repo)))
+    print('home paths rewritten in %d file(s) the run reads (tickets, in-flight briefs and findings, .env)' % len(changed), flush=True)
     main = os.path.realpath(os.path.expanduser(opt(a, '--main'))) if opt(a, '--main') else None
     if main:  # the project repo is a linked worktree: both ends of each link name this machine's paths again
         for d in [repo] + dirs:
