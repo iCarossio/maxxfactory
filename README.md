@@ -60,7 +60,7 @@ The default tier table (`DEFAULT_TIER_TABLE` in `bin/autopilot_lib.py`, overrida
 
 | Tier | Examples | Role |
 |---|---|---|
-| 0 frontier | Claude Fable and Mythos, GPT-6 Astra, Gemini 4 Carbon | planning: the planner session, pre-mortems, plan reviews, milestone reviews; any other role only with `--allow-tier0` |
+| 0 frontier | Claude Fable and Mythos, GPT-6.3 Astra (`gpt-6.3-astra`, Codex CLI 0.177.1+), Gemini 4 Carbon | planning: the planner session, pre-mortems, plan reviews, milestone reviews; any other role only with `--allow-tier0` |
 | 1 flagship | Claude Opus, GPT-6.1 Sol, Gemini 4 Argon, GLM-5.3, Kimi K3, Qwen 3.8 Max, DeepSeek V4 Pro, Muse Spark | coordination; the Express lane (implements a small change, two vendors review its final diff) and the Direct lane (one implements, one other reviews once); implementation, fixes and code reviews of a project on the `max` profile; backup for the plan roles when no Tier 0 is eligible, and backup code reviewer |
 | 2 balanced | Claude Sonnet, GPT-6.1 Terra, Gemini 4 Hydrogen, Gemini 3.8 Flash, Grok 4.7 and 4.3, Mistral Large 4 ("Le Chonk", through Vibe), DeepSeek V4.1 Flash, Qwen 3.8 Flash and Plus, GLM-5.3 Flash (paid ids, e.g. OpenCode Go), GLM-5.4 on a Z.ai coding plan (through opencode; about 50% more usage than 5.3 there) | implement and review tickets on the `standard` profile (never the same model on one ticket) |
 | 3 fast | Claude Haiku, GPT-6 Luna, Gemini Flash-Lite | implementation, only in a project pinned to it |

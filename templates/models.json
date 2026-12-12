@@ -54,6 +54,18 @@
     "idle": 900
   },
   "models": {
+    "codex-astra": {
+      "cli": "codex",
+      "model": "gpt-6.3-astra",
+      "family": "gpt-*-astra",
+      "tier": "codex-astra",
+      "no_implement": true,
+      "cost": "high",
+      "vendor": "openai",
+      "level": 0,
+      "capacity": 1,
+      "note": "Tier 0 (frontier): GPT-6.3 Astra since 2026-12-12; Codex CLI 0.177.1 or later lists it"
+    },
     "codex-sol": {
       "cli": "codex",
       "model": "gpt-6.1-sol",
