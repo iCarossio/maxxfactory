@@ -636,6 +636,14 @@ def review_exemptions(repo, reg):
     return {k for k, m in reg['models'].items() if model_identity(m) in ids}
 
 
+def review_excludes_implementers(reg):
+    """models.json `review_exclude_implementers`, default false (owner, 2026-12-12). True: a ticket review never takes a
+    model that implemented the ticket (any account or harness), prefers a vendor no implementer used, and an Express
+    review takes no implementer's vendor. False: any eligible reviewer of the role's tier may review the ticket, the
+    same vendor or the same model included. Plan reviews exclude the planner either way."""
+    return bool(reg.get('review_exclude_implementers', False))
+
+
 def implementers_of(repo, issue):
     """(roster keys, model identities) recorded for a ticket. Identities survive roster edits."""
     st = load_state(repo) if repo else {}

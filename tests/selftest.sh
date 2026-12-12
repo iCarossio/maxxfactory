@@ -86,7 +86,7 @@ python3 -c "
 import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['roles']['implement']=[3];r['roles']['fix']=[3];json.dump(r,open(p,'w'))"
 python3 "$SCR/fakeads.py" $AUTOPILOT_CONFIG_DIR
 python3 -c "
-import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['models']={};r['codex_auto_reset']=False;json.dump(r,open(p,'w'))"
+import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['models']={};r['codex_auto_reset']=False;r['review_exclude_implementers']=True;json.dump(r,open(p,'w'))"
 $H/bin/harness new fakecli --binary fakecli --vendor by_model --argv '["-p","{prompt}","--model","{model}"]' >/dev/null
 $H/bin/harness add-model fk-a --cli claude --model claude-x-5 --level 1 --no-implement >/dev/null
 $H/bin/harness add-model fk-b --cli codex --model gpt-x --level 1 --no-implement --subscription paid >/dev/null
@@ -131,6 +131,17 @@ check "harness_prompt raises a CRITICAL alert naming the tool" "$(cat .autopilot
 # roster change: upgrade fk-c's model id; identity must still exclude a key with the old model
 $H/bin/harness remove fk-c >/dev/null
 $H/bin/run-model run review "$RB" .autopilot/out/x.md --cwd "$PWD" --model fk-c2 >/dev/null 2>&1; check "after the implementer key is removed, same identity still refused" "$?" "4"
+echo "--- review_exclude_implementers off (the default): the same model may review its own ticket"
+python3 -c "
+import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r.pop('review_exclude_implementers',None);json.dump(r,open(p,'w'))"
+check "the switch defaults to off" "$(python3 -c "import sys,os;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as l;print(l.review_excludes_implementers(l.load_reg(warn=False)))")" "False"
+SK=$($H/bin/state get implementers.T-1); SI=$($H/bin/state get implementer_ids.T-1); $H/bin/state implementer T-1 fk-f >/dev/null
+FAKE_BEHAVIOUR=approve $H/bin/run-model run review "$RB" .autopilot/out/x.md --cwd "$PWD" --model fk-f >/dev/null 2>&1; check "switch off: a Tier 2 model that implemented the ticket may review it" "$?" "0"
+FAKE_BEHAVIOUR=approve $H/bin/run-model run review "$($H/bin/mkbrief plan T-1 1 .autopilot/tickets/T-1.md)" .autopilot/out/p.md --cwd "$PWD" --pool plan_review --model fk-a >/dev/null 2>&1; check "switch off: the planner is still refused for its own plan review" "$?" "4"
+python3 -c "
+import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['review_exclude_implementers']=True;json.dump(r,open(p,'w'))"
+FAKE_BEHAVIOUR=approve $H/bin/run-model run review "$RB" .autopilot/out/x.md --cwd "$PWD" --model fk-f >/dev/null 2>&1; check "switch on: the same model is refused" "$?" "4"
+$H/bin/state set implementers.T-1 "$SK" >/dev/null; $H/bin/state set implementer_ids.T-1 "$SI" >/dev/null
 
 echo "--- plan-review purpose enforced in the runner"
 PB=$($H/bin/mkbrief plan T-1 1 .autopilot/tickets/T-1.md)

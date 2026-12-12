@@ -36,8 +36,9 @@ Hard rules enforced here:
 - every implementer dispatched for a ticket is recorded in state.json `implementers[<ISSUE>]` BEFORE it runs (even if it
   later times out: it may have edited files), with the issue from --issue or the brief name `<ISSUE>-impl-<n>.md`;
 - a review run needs a ticket identity (--issue, or brief `<ISSUE>-review|plan|diag-...`, inside a project) or --standalone
-  (a pre-mortem or a repo-level review with its own exclusions); it never uses a recorded implementer, nor any key running
-  the same underlying model on another account or harness, nor a vendor given by --exclude-vendor, whatever --model /
+  (a pre-mortem or a repo-level review with its own exclusions); with models.json `review_exclude_implementers` true
+  it never uses a recorded implementer, nor any key running the same underlying model on another account or harness
+  (default false: the same vendor or model may review a ticket); it never uses a vendor given by --exclude-vendor, whatever --model /
   --prefer / fallbacks say (status `excluded`, exit 4);
 - a ticket code review runs a Tier 1 model only with --fallback-tier1 and --model (bin/review's logged backup when no
   Tier 2 reviewer is eligible, lib.REVIEW_FALLBACK), never on the coordinator's own account;
@@ -384,7 +385,7 @@ def cmd_run(args):
     ex_vendors = [v for v in (args[args.index('--exclude-vendor') + 1] if '--exclude-vendor' in args else '').split(',') if v]
     if kind == 'review' and not (issue and repo) and '--standalone' not in args:
         print(json.dumps({'status': 'error', 'role': role, 'reason': 'a review run needs --issue <ID> inside a project with .maxxfactory/state.json (or a brief named <ISSUE>-review-<n>.md), or --standalone for a review that is not about a ticket'})); sys.exit(4)
-    keys_, ids_ = lib.implementers_of(repo, issue) if kind == 'review' and issue and repo else ([], [])
+    keys_, ids_ = lib.implementers_of(repo, issue) if (kind == 'review' and issue and repo and (role in lib.PLAN_ROLES or lib.review_excludes_implementers(r))) else ([], [])
     if role in lib.PLAN_ROLES:
         coord = lib.load_state(repo).get('coordinator') if repo else None
         if coord in r['models']:

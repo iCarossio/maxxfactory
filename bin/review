@@ -80,7 +80,7 @@ if POOL == 'plan_review':
     if _rec.get('sha') and os.path.exists(_tf) and lib.file_digest(_tf) == _rec['sha']:
         print('SKIPPED %s: ticket file unchanged since the milestone plan review (%s)' % (iss, _rec.get('review') or 'approved plan')); sys.exit(0)
 
-impl_keys, impl_ids = lib.implementers_of(M, iss)
+impl_keys, impl_ids = lib.implementers_of(M, iss) if (PLAN or lib.review_excludes_implementers(reg)) else ([], [])  # off by default (owner 2026-12-12)
 ex_keys = [e for e in os.environ.get('EXCLUDE', '').split(',') if e] + impl_keys
 ex_vendors = [v for v in os.environ.get('EXCLUDE_VENDOR', '').split(',') if v]
 if PLAN:
