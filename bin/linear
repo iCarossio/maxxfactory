@@ -436,8 +436,38 @@ def cmd_project_milestones(a):
     for m in project_milestones(a[0]): print(f"{m['id']}  {m.get('targetDate') or '-':<10} {m['name']}")
 
 
+CONTENT_MAX = 100_000  # characters; Linear refuses a project content much larger (a 397 KB PLAN.md was refused)
+
+
+def fit_content(body, limit=CONTENT_MAX):
+    """`body` if it fits in `limit` characters. Else the largest `## ` sections are shortened, one at a time, to a
+    pointer to the full text in PLAN.md on the project branch; the section named "Decision log" comes last and keeps
+    its newest entries (the end of the section). Rule (2026-12-12): a long-running project's PLAN.md outgrew Linear's
+    project content limit, and every `milestone add` and plan sync failed on it."""
+    if len(body) <= limit:
+        return body
+    parts = re.split(r'(?m)^(## .*)$', body)
+    head, secs = parts[0], [[parts[i], parts[i + 1]] for i in range(1, len(parts), 2)]
+    note = '\n\n_(%d KB shortened here; the full text is in PLAN.md on the project branch.)_\n\n'
+    is_log = lambda x: x[0].strip().lower().startswith('## decision log')
+    for sec in sorted(secs, key=lambda x: (is_log(x), -len(x[1]))):  # the Decision log last: its newest entries matter
+        size = len(head) + sum(len(t) + len(b) for t, b in secs)
+        if size <= limit:
+            break
+        over, kb = size - limit, len(sec[1]) // 1024
+        if is_log(sec):
+            keep = max(0, len(sec[1]) - over - 200)
+            tail = sec[1][len(sec[1]) - keep:]
+            tail = tail[tail.find('\n') + 1:] if keep else ''
+            sec[1] = (note % kb).replace('shortened here', 'of older decisions shortened here') + tail
+        else:
+            sec[1] = note % kb
+    out = head + ''.join(t + b for t, b in secs)
+    return out if len(out) <= limit else out[:limit - 80] + '\n\n_(cut; the full text is in PLAN.md.)_\n'
+
+
 def cmd_project_content(a):
-    body = open(a[1]).read()
+    body = fit_content(open(a[1]).read())
     gql('mutation($id:String!,$i:ProjectUpdateInput!){projectUpdate(id:$id,input:$i){success}}', {'id': a[0], 'i': {'content': body}}); print('ok')
 
 

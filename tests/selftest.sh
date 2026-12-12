@@ -72,6 +72,15 @@ for cli in sys.argv[2:] or ['claude', 'codex', 'grok', 'agy', 'opencode', 'vibe'
 EOF
 $H/bin/harness init >/dev/null
 check "a fresh roster implements and fixes at Tier 2" "$(python3 -c "import json,os;r=json.load(open(os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json'))['roles'];print(r['implement'],r['fix'])")" "[2] [2]"
+FIT=$(python3 - "$H/bin/linear" <<'PY'
+import importlib.machinery, importlib.util, sys
+l = importlib.machinery.SourceFileLoader('lin', sys.argv[1]); m = importlib.util.module_from_spec(importlib.util.spec_from_loader('lin', l)); l.exec_module(m)
+big = '# P\n## Milestones\n' + 'm' * 60000 + '\n## Decision log\n' + ''.join('- D-%d %s\n' % (i, 'x' * 50) for i in range(3000)) + '## Approval\nok\n'
+o = m.fit_content(big, 30000)
+print(len(o) <= 30000, 'D-2999' in o, 'D-0 ' in o, '## Approval' in o, m.fit_content('# P\n## A\nx\n', 30000) == '# P\n## A\nx\n')
+PY
+)
+check "a PLAN.md over Linear's content limit is shortened: other sections first, the newest decisions kept" "$FIT" "True True False True True"
 # The tests below were written for Tier 3 implementation with Tier 3 fake accounts (fk-c*): pin it explicitly.
 python3 -c "
 import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['roles']['implement']=[3];r['roles']['fix']=[3];json.dump(r,open(p,'w'))"

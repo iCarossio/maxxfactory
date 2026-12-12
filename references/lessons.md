@@ -340,3 +340,11 @@ Symptom: a run moved to a server and back resumed with state.json right, yet its
 Cause: `_arrive` rewrote home paths in state.json only. The run also reads the ticket files (their check lines run as written), the briefs, findings and check scripts of the tickets in flight (`pipeline fix` and `retry` reuse them), the project's own scripts, and each worktree's `.env`.
 What the runtime does now: `_arrive` also rewrites the other machine's home paths, with the rule state.json follows, in those files: `tickets/`, `bin/` and the top-level files of the project directory, every file of an in-flight ticket under `briefs/`, `out/` and `pipeline/`, and the `.env` of the repo and of each worktree. Logs and the files of done tickets are left as they were: they are evidence, not input. It prints how many files it changed. The move test checks a ticket file, an in-flight finding and a worktree `.env` are rewritten, and a done ticket's log is not.
 Running projects: nothing is required. A project that moved before this and still has such paths: run `bin/remote _arrive <repo>` on the machine that holds it (it is repeatable).
+
+## The project page in Linear stopped syncing once PLAN.md grew past Linear's limit (2026-12-12)
+
+Symptom: `milestone add` created every issue, then failed with `Argument Validation Error` on `projectUpdate`; every
+later plan sync would fail the same way. Cause: PLAN.md had grown to about 400 KB (a long Decision log and many
+milestone sections), and the whole file was sent as the project content. Fix: `bin/linear` fits the content under
+`CONTENT_MAX` (100,000 characters): the largest sections become a pointer to PLAN.md on the project branch, and the
+Decision log is shortened last, keeping its newest entries. PLAN.md in the repository is never shortened.
