@@ -348,3 +348,22 @@ later plan sync would fail the same way. Cause: PLAN.md had grown to about 400 K
 milestone sections), and the whole file was sent as the project content. Fix: `bin/linear` fits the content under
 `CONTENT_MAX` (100,000 characters): the largest sections become a pointer to PLAN.md on the project branch, and the
 Decision log is shortened last, keeping its newest entries. PLAN.md in the repository is never shortened.
+
+## A release waited on the owner to move a signature to a commit with the same output (2026-12-13)
+
+Symptom: a release candidate was ready, every check green, and the coordinator held it for about 45 minutes asking the
+owner, twice, to move their signature from the signed commit to a new one: first a merge of the default branch, then the
+same merge plus a fix to one check script. The reviewed site files were identical to what the owner had signed. The owner:
+"It does not make any sense to make me sign a specific commit just because of a SEO check."
+Cause: the project's release gate accepted only notes after the signed SHA, and the run rules listed "an open gate
+waiting for sign-off" and "approvals" among the owner's decisions, so the coordinator treated a commit change as a new
+sign-off and asked.
+What the runtime does now: a signature approves the output reviewed, not a commit. The coordinator carries it forward by
+a decision (`--source check:` with the diff of the reviewed paths and the checks) when only merges, rebases, CI, check, test,
+tooling or script changes happened, and asks again only when the user-visible output changed beyond the drift tolerance.
+A gate that pins the signed SHA is fixed to accept a recorded carry-forward. More generally the owner is asked only to
+spend money, for an irreversible production action, for a product or design choice with no default, or for an access;
+a technical decision with a recommendation is taken and logged. An ask unanswered after `owner_answer_minutes` (default 120)
+is settled with the lowest-risk option, except spending.
+Running projects: on the next resume, open asks in `.maxxfactory/owner-decisions.md` that are no longer the owner's are decided and
+removed. A project gate that pins the signed SHA is changed as above.
