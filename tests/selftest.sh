@@ -170,6 +170,18 @@ $H/bin/alert ack all >/dev/null 2>&1
 mkdir -p $SCR/sp; touch $SCR/sp/f
 check "spotlight: indexed tree -> SPOTLIGHT line, exit 1" "$(AUTOPILOT_MDFIND=$SCR/mdfind FAKE_MD_COUNT=7 $H/bin/spotlight check $SCR/sp | grep -c 'SPOTLIGHT: .*indexed (7 items)') $(AUTOPILOT_MDFIND=$SCR/mdfind FAKE_MD_COUNT=7 $H/bin/spotlight check $SCR/sp >/dev/null; echo $?)" "1 1"
 check "spotlight: excluded tree -> exit 0" "$(AUTOPILOT_MDFIND=$SCR/mdfind FAKE_MD_COUNT=0 $H/bin/spotlight check $SCR/sp >/dev/null; echo $?)" "0"
+mkdir -p $SCR/sph/.npm $SCR/sph/Library/Caches $SCR/sp2; touch $SCR/sph/.npm/f $SCR/sph/Library/Caches/f
+python3 -c "import plistlib; plistlib.dump({'Exclusions': ['/kept'], 'Other': 1}, open('$SCR/sp.plist', 'wb'), fmt=plistlib.FMT_BINARY)"
+check "spotlight caches: the caches that exist under the home directory, indexed -> exit 1" "$(HOME=$SCR/sph AUTOPILOT_MDFIND=$SCR/mdfind FAKE_MD_COUNT=5 $H/bin/spotlight caches | grep -c '^SPOTLIGHT: .*/sph/\(.npm\|Library/Caches\) indexed (5 items)') $(HOME=$SCR/sph AUTOPILOT_MDFIND=$SCR/mdfind FAKE_MD_COUNT=5 $H/bin/spotlight caches >/dev/null; echo $?)" "2 1"
+if [ "$(id -u)" != 0 ]; then check "spotlight exclude without root: prints the sudo command, exit 1, writes nothing" "$(HOME=$SCR/sph $H/bin/spotlight exclude | grep -c "sudo .*/bin/spotlight exclude .*/sph/.npm .*/sph/Library/Caches") $(HOME=$SCR/sph $H/bin/spotlight exclude >/dev/null; echo $?)" "1 1"; fi
+check "spotlight exclude: appends to Exclusions, keeps the other keys and the binary format, exit 0" "$(AUTOPILOT_SPOTLIGHT_PLIST=$SCR/sp.plist $H/bin/spotlight exclude $SCR/sp $SCR/sp2 >/dev/null; echo $?) $(python3 -c "
+import os, plistlib
+raw = open('$SCR/sp.plist', 'rb').read(); c = plistlib.loads(raw)
+print([os.path.basename(x) for x in c['Exclusions']], c['Other'], raw.startswith(b'bplist'))")" "0 ['kept', 'sp', 'sp2'] 1 True"
+check "spotlight exclude: a folder already in the list is not added twice" "$(AUTOPILOT_SPOTLIGHT_PLIST=$SCR/sp.plist $H/bin/spotlight exclude $SCR/sp | grep -c 'already excluded') $(python3 -c "import plistlib; print(len(plistlib.load(open('$SCR/sp.plist', 'rb'))['Exclusions']))")" "1 3"
+check "spotlight exclude: a path that is not a directory is refused, nothing written" "$(AUTOPILOT_SPOTLIGHT_PLIST=$SCR/sp.plist $H/bin/spotlight exclude $SCR/sp $SCR/nope >/dev/null; echo $?) $(python3 -c "import plistlib; print(len(plistlib.load(open('$SCR/sp.plist', 'rb'))['Exclusions']))")" "2 3"
+check "spotlight exclude: an unreadable list -> exit 1 and the Full Disk Access message" "$(AUTOPILOT_SPOTLIGHT_PLIST=$SCR/absent.plist $H/bin/spotlight exclude $SCR/sp | grep -c 'Full Disk Access'; AUTOPILOT_SPOTLIGHT_PLIST=$SCR/absent.plist $H/bin/spotlight exclude $SCR/sp >/dev/null; echo $?)" "1
+1"
 check "credit: a usage reading scoped by window_groups does not weight other models of the account" "$(python3 -c "
 import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
 a={'usage':{'window_groups':{'.':'^opencode-go/'}}}

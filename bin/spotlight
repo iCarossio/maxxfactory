@@ -15,14 +15,33 @@ When the parent is the home directory or a volume root, the repo and its worktre
 empty directory cannot be checked): better, move the repo into a folder for code (e.g. ~/code) and exclude that folder.
 A `.noindex` suffix on a folder name is not a substitute: a worktrees directory named that way was still indexed
 (2026-11-22). macOS gives no CLI for Search Privacy without root (`mdutil` works per volume, not per folder), so the
-owner adds the folder once by hand.
+owner adds the folder once by hand, or runs the `sudo` command that `exclude` prints.
+
+  spotlight caches           # check the caches every agent fills, under the home directory; same output and exit as check
+  spotlight exclude [DIR...] # print the `sudo` command that adds DIR... to Search Privacy; exit 1 (nothing is changed)
+  sudo spotlight exclude DIR...   # add them: exit 0 when every DIR is in the list after `mds` restarted
+
+The caches (2026-12-14): the state directories of the coding CLIs (sessions, logs, checkpoints) and the package and
+build caches (`~/.npm`, `~/.cache`, `~/Library/Caches`, ...) hold hundreds of thousands of files that agents rewrite
+all day, outside every code folder; a dot in a directory name does not keep Spotlight out of it. Without DIR, `exclude`
+takes the caches that exist. A folder with documents the owner searches for (application data, a notes folder) is never
+in that list: the owner names it as a DIR.
+
+As root, `exclude` appends the paths to `Exclusions` in `/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist`
+(the list behind Search Privacy), keeps a copy of the file as it was, restarts `mds`, reads the list back and fails when
+an entry is gone. It refuses a path that is not an existing directory, and a volume root. The file is protected: the
+terminal that runs `sudo` needs Full Disk Access (System Settings > Privacy & Security), else nothing is written and the
+message says so. `sudo` asks for a password, so the owner runs the command in their own terminal, never an agent.
 """
-import os, subprocess, sys
+import os, plistlib, shlex, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
 
 PANE = 'x-apple.systempreferences:com.apple.Spotlight-Settings.extension'
+PLIST = '/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist'
+CACHES = ('.claude', '.codex', '.cursor', '.gemini', '.grok', '.npm', '.cache', '.local', '.bun', '.cargo', '.docker',
+          'Library/Caches', 'Library/pnpm', 'Library/Developer')
 
 
 def default_dirs():
@@ -33,12 +52,83 @@ def default_dirs():
     return lib.spotlight_dirs(repo)
 
 
+def cache_dirs():
+    home = os.path.realpath(os.path.expanduser('~'))
+    return [d for d in (os.path.join(home, x) for x in CACHES) if os.path.isdir(d)]
+
+
+def exclude(dirs):
+    """Non-root: print the sudo command, exit 1. Root (or a test plist): write the exclusions, exit 0 when they hold."""
+    plist = os.environ.get('AUTOPILOT_SPOTLIGHT_PLIST')  # tests: a file of their own, no root, no mds restart
+    if not plist and os.geteuid() != 0:
+        dirs = dirs or cache_dirs()
+        if not dirs:
+            print('spotlight: no folder to exclude'); return 0
+        for d in dirs:
+            print('spotlight: to exclude %s' % d)
+        print('Run in your own terminal (it needs Full Disk Access: System Settings > Privacy & Security):')
+        print('  sudo %s exclude %s' % (shlex.quote(os.path.realpath(__file__)), ' '.join(shlex.quote(d) for d in dirs)))
+        return 1
+    if not dirs:
+        print('spotlight: as root, name every DIR; run `spotlight exclude` without sudo, it prints the command')
+        return 2
+    for d in dirs:
+        if not os.path.isdir(d) or os.path.ismount(d):
+            print('spotlight: %s refused (not an existing directory, or a volume root): nothing written' % d)
+            return 2
+    plist = plist or PLIST
+    try:
+        raw = open(plist, 'rb').read()
+        cfg = plistlib.loads(raw)
+    except (OSError, plistlib.InvalidFileException, ValueError) as e:
+        print('spotlight: cannot read %s (%s): nothing written. Give the terminal Full Disk Access '
+              '(System Settings > Privacy & Security), restart it, and run the command again.' % (plist, e))
+        return 1
+    have = list(cfg.get('Exclusions') or [])
+    new = [d for d in dirs if d not in have]
+    for d in dirs:
+        print('spotlight: %s %s' % (d, 'to add' if d in new else 'already excluded'))
+    if not new:
+        return 0
+    fd, bak = tempfile.mkstemp(prefix='spotlight-exclusions-', suffix='.plist')
+    with os.fdopen(fd, 'wb') as f:
+        f.write(raw)
+    print('spotlight: copy of the list as it was: %s' % bak)
+    cfg['Exclusions'] = have + new
+    fmt = plistlib.FMT_BINARY if raw.startswith(b'bplist') else plistlib.FMT_XML
+    try:
+        with open(plist, 'wb') as f:
+            plistlib.dump(cfg, f, fmt=fmt)
+    except OSError as e:
+        print('spotlight: cannot write %s (%s). Give the terminal Full Disk Access and run the command again.' % (plist, e))
+        return 1
+    if plist == PLIST:
+        if subprocess.run(['launchctl', 'kickstart', '-k', 'system/com.apple.metadata.mds'], capture_output=True,
+                          stdin=subprocess.DEVNULL).returncode != 0:
+            subprocess.run(['killall', 'mds'], capture_output=True, stdin=subprocess.DEVNULL)
+        time.sleep(3)
+    try:
+        now = plistlib.loads(open(plist, 'rb').read()).get('Exclusions') or []
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        now = []
+    gone = [d for d in new if d not in now]
+    if gone:
+        print('spotlight: not in the list after the restart of mds: %s. Add by hand: System Settings > Spotlight > '
+              'Search Privacy > "+".' % ' and '.join(gone))
+        return 1
+    print('spotlight: %d added. `spotlight check DIR...` shows them not indexed once mds dropped their index.' % len(new))
+    return 0
+
+
 def main(a):
-    if not a or a[0] not in ('check', 'fix'):
+    if not a or a[0] not in ('check', 'fix', 'caches', 'exclude'):
         print(__doc__); sys.exit(2)
-    if sys.platform != 'darwin' and not os.environ.get('AUTOPILOT_MDFIND'):
+    if sys.platform != 'darwin' and not os.environ.get('AUTOPILOT_MDFIND') and not os.environ.get('AUTOPILOT_SPOTLIGHT_PLIST'):
         print('spotlight: not macOS, nothing to check'); return 0
-    dirs = [os.path.realpath(os.path.expanduser(d)) for d in a[1:]] or default_dirs()
+    given = [os.path.realpath(os.path.expanduser(d)) for d in a[1:]]
+    if a[0] == 'exclude':
+        return exclude(given)
+    dirs = cache_dirs() if a[0] == 'caches' else given or default_dirs()
     bad = lib.spotlight_indexed(dirs)
     for d in dirs:
         n = dict(bad).get(d)
@@ -52,6 +142,7 @@ def main(a):
         return 0
     print('Fix: System Settings > Spotlight > Search Privacy > "+", add %s, then run `spotlight check` again.'
           % ' and '.join(d for d, _ in bad))
+    print('Or: `spotlight exclude %s` prints a sudo command that adds them.' % ' '.join(shlex.quote(d) for d, _ in bad))
     if a[0] == 'fix' and sys.platform == 'darwin':
         subprocess.run(['open', PANE], stdin=subprocess.DEVNULL)
         print('spotlight: opened Search Privacy')
