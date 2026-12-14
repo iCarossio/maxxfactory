@@ -1,21 +1,22 @@
 #!/bin/bash
 # rebase-wt <worktree> [branch] : bring a worktree's ticket work onto the current project branch head.
 # branch: the project branch (default: the branch of the main checkout, the first entry of `git worktree list`).
-# - uncommitted work only: stash (unique, found by its own message, never by stack position) -> fast-forward -> apply.
-# - work already committed on the ticket branch (a `finish` whose cherry-pick conflicted, a merge round that finished
-#   a rebase): the uncommitted work (untracked files included) is committed on the ticket branch as `autopilot-wip ...`,
-#   every ticket commit is rebased onto the project branch, then the wip commit is turned back into uncommitted work.
+# - the uncommitted work (untracked files included) is committed on the ticket branch as `autopilot-wip ...`, every
+#   ticket commit is rebased onto the project branch (a plain fast-forward when the ticket has none), then the wip
+#   commit is turned back into uncommitted work.
 #   On a conflict the rebase is LEFT IN PROGRESS so that a merge round can resolve it (`git add`,
 #   `GIT_EDITOR=true git rebase --continue`); the wip commit then stays a commit of the ticket branch (`finish` and
 #   `pipeline merge` squash the ticket into one commit). Aborting it instead would only make every later call hit the
 #   same conflict again.
+# - never `git stash` (2026-12-14): the stash stack is shared by every worktree of a repo, an entry kept after a
+#   conflict was dropped by nobody and hundreds piled up in the owner's `git stash list`; `stash apply` also skipped
+#   silently an untracked file whose path now exists on the branch. A wip commit conflicts on that path instead.
 # - a rebase already in progress, or unresolved (UU) files: nothing is touched, CONFLICT is reported again.
 # - STACK_DROP=1 (bin/pipeline, once the blocker a stacked ticket started on is merged): the stack commit (subject
 #   `maxxfactory-stack <ISSUE> ...`, the blocker's unreviewed work the ticket was started on) and every commit under it
 #   are left behind: only the ticket's own work is replayed onto the project branch, which now holds the merged blocker.
-# The whole operation holds a repo-level lock: the stash stack is shared by every worktree of a repo, so two
-# parallel rebase-wt calls must never interleave. On conflicts it prints `CONFLICT ...` and the files and exits 3
-# (a stash kept is named: resolve in the worktree, then `git reset -q && git stash drop <ref>`).
+# The whole operation holds a repo-level lock (`bin/gc` takes the same one to drop the entries older versions left).
+# On conflicts it prints `CONFLICT ...` and the files and exits 3.
 set -e
 W=$1; [ -d "$W" ] || { echo "rebase-wt: no such worktree $W"; exit 1; }
 cd "$W"
@@ -35,37 +36,22 @@ if in_rebase; then
   echo "CONFLICT (a rebase onto $BRANCH is in progress in $W: resolve, git add, GIT_EDITOR=true git rebase --continue)"; unmerged; exit 3
 fi
 if [ -n "$(unmerged)" ]; then echo "CONFLICT (unresolved files in $W: resolve them, then git add them)"; unmerged; exit 3; fi
-AHEAD=$(git rev-list --count "$BRANCH..HEAD")
-if [ "$AHEAD" != 0 ]; then
-  WIP="autopilot-wip $TAG"
-  if [ -n "$(git status --porcelain)" ]; then
-    ID=(); git config user.email >/dev/null || ID=(-c user.name=autopilot -c user.email=autopilot@localhost)
-    git add -A; git "${ID[@]}" commit -q --no-verify -m "$WIP"
-  fi
-  STACK=""
-  if [ "${STACK_DROP:-}" = 1 ]; then
-    STACK=$(git log --format='%H %s' "$BRANCH..HEAD" | awk '$2 == "maxxfactory-stack" {print $1; exit}')
-  fi
-  if ! { if [ -n "$STACK" ]; then git rebase --onto "$BRANCH" "$STACK"; else git rebase "$BRANCH"; fi; } >/dev/null 2>&1; then
-    if in_rebase; then
-      echo "CONFLICT (rebase of the ticket commits onto $BRANCH left in progress in $W: resolve, git add, GIT_EDITOR=true git rebase --continue; the uncommitted work is the commit \"$WIP\")"
-      unmerged; exit 3
-    fi
-    [ "$(git log -1 --format=%s)" = "$WIP" ] && git reset -q HEAD~1
-    echo "rebase-wt: git rebase onto $BRANCH failed in $W"; exit 1
-  fi
-  if [ "$(git log -1 --format=%s)" = "$WIP" ]; then git reset -q HEAD~1; fi
-  echo "REBASED $(git rev-parse --short HEAD)"; exit 0
+WIP="autopilot-wip $TAG"
+if [ -n "$(git status --porcelain)" ]; then
+  ID=(); git config user.email >/dev/null || ID=(-c user.name=autopilot -c user.email=autopilot@localhost)
+  git add -A; git "${ID[@]}" commit -q --no-verify -m "$WIP"
 fi
-git stash push -u -q -m "$TAG" || true
-REF=$(git stash list --format='%gd %gs' | awk -v t="$TAG" '$0 ~ t {print $1; exit}')
-git merge -q --ff-only "$BRANCH"
-if [ -n "$REF" ]; then
-  SHA=$(git rev-parse "$REF")
-  if ! git stash apply -q "$SHA" 2>/dev/null; then
-    echo "CONFLICT"; unmerged; echo "stash kept: $REF ($TAG)"; exit 3
-  fi
-  DROP=$(git stash list --format='%gd %gs' | awk -v t="$TAG" '$0 ~ t {print $1; exit}')
-  [ -n "$DROP" ] && git stash drop -q "$DROP"
+STACK=""
+if [ "${STACK_DROP:-}" = 1 ]; then
+  STACK=$(git log --format='%H %s' "$BRANCH..HEAD" | awk '$2 == "maxxfactory-stack" {print $1; exit}')
 fi
+if ! { if [ -n "$STACK" ]; then git rebase --onto "$BRANCH" "$STACK"; else git rebase "$BRANCH"; fi; } >/dev/null 2>&1; then
+  if in_rebase; then
+    echo "CONFLICT (rebase of the ticket commits onto $BRANCH left in progress in $W: resolve, git add, GIT_EDITOR=true git rebase --continue; the uncommitted work is the commit \"$WIP\")"
+    unmerged; exit 3
+  fi
+  [ "$(git log -1 --format=%s)" = "$WIP" ] && git reset -q HEAD~1
+  echo "rebase-wt: git rebase onto $BRANCH failed in $W"; exit 1
+fi
+if [ "$(git log -1 --format=%s)" = "$WIP" ]; then git reset -q HEAD~1; fi
 echo "REBASED $(git rev-parse --short HEAD)"

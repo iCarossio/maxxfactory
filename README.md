@@ -107,7 +107,7 @@ Google models run through Antigravity on a desktop, or through the Gemini CLI, G
 - **Quota recovery.** `run-model usage --apply` cools down exhausted models until their exact reset; free Codex and Claude weekly resets are claimed automatically (`codex_auto_reset`, `claude_auto_reset`; never a paid option). An account on which the owner declared extra credits can still run ticket work after its quota, last in the draw.
 - **One commit per ticket.** `bin/rebase-wt` brings a worktree onto the project branch head, `bin/finish` commits the ticket as one commit, cherry-picks it onto the project branch and removes the worktree.
 - **Free space watched.** Every pass the pipeline measures the repo's disk and every temporary directory (a Linux `/tmp` is often a RAM tmpfs, and when it fills the coordinator cannot run a single command). Below the floor (`pipeline.min_free_gb`, `min_free_percent`) it starts nothing new, lets running work finish, raises a CRITICAL alert and prints `HOLD:` under the run verdict; it resumes by itself.
-- **Only live worktrees.** The pipeline removes finished and never-started worktrees and their branches every hour (`bin/gc`), stops what still runs in them, and reports the ones that hold unmerged work instead of deleting them.
+- **Only live worktrees.** The pipeline removes finished and never-started worktrees and their branches every hour (`bin/gc`), stops what still runs in them, and reports the ones that hold unmerged work instead of deleting them. No script stashes: `git stash list` holds only what a person or a coordinator put there.
 - **Worktrees next to the repo.** Every worktree is created in `<repo>-wt`, beside the repo (`bin/pipeline wt`), wherever the repo is now: the path is derived, never recorded, so a moved repo cannot send worktrees to a forgotten folder.
 - **CI once, at the end.** The project's PR is a draft for the whole run and no CI run starts on its pushes (one per ticket): the checks in the worktrees are the gate during the run, CI is the gate of the merge. `bin/ci check` and the pipeline alert when a workflow runs anyway.
 - **Spotlight off.** `bin/spotlight check` (macOS): agents rewrite thousands of files an hour, and an indexed tree keeps Spotlight busy all day. The folder that holds the repo and its `<repo>-wt` must be excluded: init, plan, plan-more, run and resume all check it; `bin/eta` warns while it is indexed. Init also checks the caches under the home directory (`bin/spotlight caches`: the coding CLIs' state directories, package and build caches) and offers `bin/spotlight exclude`.
@@ -144,7 +144,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/permit` | the permission rules a run needs: `suggest`, `check`, `add`, `note`, `apply` (user settings, with the owner's consent) |
 | `bin/rebase-wt` | brings a worktree's ticket work onto the project branch head |
 | `bin/finish` | commits a ticket as one commit, cherry-picks it onto the project branch, removes the worktree |
-| `bin/gc` | removes the worktrees and branches no ticket needs any more (`--dry-run`) |
+| `bin/gc` | removes the worktrees and branches no ticket needs any more, and the stash entries an older `rebase-wt` left for them (`--dry-run`) |
 | `bin/tokens` | tokens consumed per harness and account, from the CLIs' local logs |
 | `bin/linear` | minimal Linear GraphQL client (`LINEAR_API_KEY`) for harnesses without Linear tools |
 | `bin/codex-reset`, `bin/claude-reset` | claim a free weekly usage reset on one account (never a paid option) |

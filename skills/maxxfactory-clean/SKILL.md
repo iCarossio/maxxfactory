@@ -35,7 +35,7 @@ Goal: at the end, `git status` is empty, `git worktree list` holds only the main
    - upstream `[gone]` and every commit merged: delete. Unmerged commits, ahead of its upstream, or no upstream with commits of its own: work in progress, keep and report.
    Never delete a remote branch, never force-push, never rewrite pushed history.
 
-6. **Stashes.** `git stash list`. Report each one (age, message, `git stash show --stat`); never drop a stash unless its changes are already in the current branch (`git diff stash@{n}^ stash@{n}` applies as a no-op), then drop it.
+6. **Stashes.** `git stash list`. In an autopilot project `bin/gc` (step 3) has already dropped the entries an older `rebase-wt` left for worktrees that are gone (`GC stash ...`). Report each one that is left (age, message, `git stash show --stat`); never drop a stash unless its changes are already in the current branch (`git diff stash@{n}^ stash@{n}` applies as a no-op), then drop it.
 
 7. **Push.** Only if the current branch tracks a remote and the owner asked for pushes before (`state.json` `push`, or the request). Otherwise say how many commits are ahead.
 

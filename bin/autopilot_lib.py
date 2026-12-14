@@ -2216,6 +2216,59 @@ def gc_worktrees(repo, dry=False, now=None):
             if not dry:
                 git(repo, 'branch', '-q', '-D', br)
             out.append(('branch', br, ('ticket done' if t in done else 'no commit of its own') + (' (dry run)' if dry else '')))
+    out += gc_stashes(repo, keep_ids, dry)
+    return out
+
+
+STASH_TAG = re.compile(r'rebase-wt-(.+)-\d+-\d+$')
+
+
+def gc_stashes(repo, keep_ids=(), dry=False):
+    """Drops the stash entries `bin/rebase-wt` left before 2026-12-14 (message `rebase-wt-<worktree>-<pid>-<time>`:
+    it stashed the uncommitted work and kept the entry on every conflict; nobody dropped them, and the stack is the
+    one the owner sees in every worktree of the repo). An entry goes only when no worktree of the repo has that name
+    any more and no ticket of that name is in flight or queued: the ticket was merged or its worktree collected (work
+    saved as a patch first). Every other stash entry is the owner's or a coordinator's backup and is never touched.
+    Holds the lock of `bin/rebase-wt`; when it is taken, the next gc does it. Returns [('stash', message, detail)]."""
+    def entries():
+        return [l.split(' ', 2) for l in git(repo, 'stash', 'list', '--format=%gd %H %gs').stdout.splitlines() if l.count(' ') > 1]
+
+    def stale():
+        names = {os.path.basename(l[9:].rstrip('/')) for l in git(repo, 'worktree', 'list', '--porcelain').stdout.splitlines()
+                 if l.startswith('worktree ')}
+        res = []
+        for ref, sha, msg in entries():
+            m = STASH_TAG.search(msg)
+            if m and m.group(1) not in names and m.group(1) not in keep_ids:
+                res.append((ref, sha, m.group(0)))
+        return res
+
+    if dry:
+        return [('stash', tag, 'left by an older rebase-wt, its worktree is gone (dry run)') for _, _, tag in stale()]
+    common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+    if not common or not stale():
+        return []
+    lock = os.path.join(common, 'autopilot-rebase.lock')
+    try:
+        os.mkdir(lock)
+    except OSError:
+        return []
+    out = []
+    try:
+        # a drop renumbers the stack: one entry per fresh listing, and only while its position still names its sha
+        while True:
+            todo = stale()
+            if not todo:
+                break
+            ref, sha, tag = todo[-1]
+            if git(repo, 'rev-parse', ref).stdout.strip() != sha or git(repo, 'stash', 'drop', '-q', ref).returncode != 0:
+                break
+            out.append(('stash', tag, 'left by an older rebase-wt, its worktree is gone (was %s)' % sha[:12]))
+    finally:
+        try:
+            os.rmdir(lock)
+        except OSError:
+            pass
     return out
 
 

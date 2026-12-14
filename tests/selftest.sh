@@ -1309,7 +1309,7 @@ $H/bin/alert ack all >/dev/null
 # P-2: the project branch moved on the same lines while round 1 ran: rebase conflict -> merge-only round
 echo a.txt > $PLD/impl.file; $PL start P-2 >/dev/null; rm $PLD/impl.file; echo main-change >> a.txt; git -c user.email=t@t -c user.name=t commit -qam "main moved"
 printf 'base\nmain-change\nimpl P-2-impl-1\n' > $PLD/resolve.txt; TICK
-check "rebase conflict -> merge round (same round, <ISSUE>-impl-1m1, --no-escalate), stash kept named in the brief" "$(ST P-2) $(tail -1 $PLD/rm.log | grep -c 'briefs/P-2-impl-1m1.md .*--role fix --no-escalate') $(grep -c 'MERGE-ONLY ROUND' $PR/.autopilot/briefs/P-2-impl-1m1.md) $(grep -c 'stash kept' $PR/.autopilot/briefs/P-2-impl-1m1.md)" "1 merge 1 1 1"
+check "rebase conflict -> merge round (same round, <ISSUE>-impl-1m1, --no-escalate), rebase left in progress named in the brief, no stash entry" "$(ST P-2) $(tail -1 $PLD/rm.log | grep -c 'briefs/P-2-impl-1m1.md .*--role fix --no-escalate') $(grep -c 'MERGE-ONLY ROUND' $PR/.autopilot/briefs/P-2-impl-1m1.md) $(grep -c 'left in progress' $PR/.autopilot/briefs/P-2-impl-1m1.md) $(git -C $PR stash list | wc -l | tr -d ' ')" "1 merge 1 1 1 0"
 TICK; TICK
 check "merge round done -> checks + review -> approved" "$(ST P-2) $(grep -c '^P-2 r1$' $PR/.autopilot/pipeline/approved.txt)" "1 approved 1"
 STATUS=$($PL status)
@@ -1492,6 +1492,21 @@ check "gc saves the work left in a done ticket's worktree as a patch" "$(grep -c
 check "gc reports a worktree with work that is not in flight, exit 1" "$(echo "$GO" | grep -c '^GC orphan .*G-3: not in flight, 0 commit(s) and 1 changed file(s)') $(echo "$GO" | tail -1)" "1 rc=1"
 check "gc deletes the branches of removed worktrees and stray branches without commits" "$(git -C $GR branch --format='%(refname:short)' | tr '\n' ' ')" "autopilot/G-2 autopilot/G-3 autopilot/G-5 main "
 check "gc dry run listed the same removals" "$(echo "$GD" | grep -c '^GC removed .*(dry run)')" "2"
+# stash entries: rebase-wt makes none; gc drops the ones an older rebase-wt left once their worktree is gone
+SW=$SCR/gc-repo-wt/G-2; echo base > $GR/s.txt; git -C $GR add s.txt; git -C $GR -c user.email=t@t -c user.name=t commit -qm "s"
+(cd $SW && echo mine > mine.txt && echo new > new.txt && git add mine.txt); OUT=$($H/bin/rebase-wt $SW main)
+check "rebase-wt, uncommitted work only: fast-forwarded, work back uncommitted, no wip commit, no stash entry" "$(echo "$OUT" | grep -c '^REBASED') $(git -C $SW rev-list --count main..HEAD) $(cat $SW/s.txt) $(git -C $SW status --porcelain | tr -d ' ?AM' | tr '\n' ' ')$(git -C $GR stash list | wc -l | tr -d ' ')" "1 0 base mine.txt new.txt 0"
+echo theirs > $GR/new.txt; git -C $GR add new.txt; git -C $GR -c user.email=t@t -c user.name=t commit -qm "same path"
+OUT=$($H/bin/rebase-wt $SW main); RC=$?
+check "rebase-wt, an untracked file whose path now exists on the branch: conflict (exit 3, rebase in progress), never skipped, no stash entry" "$RC $(test -d "$(git -C $SW rev-parse --git-path rebase-merge)" && echo in-progress) $(git -C $GR stash list | wc -l | tr -d ' ')" "3 in-progress 0"
+(cd $SW && echo both > new.txt && git add new.txt && GIT_EDITOR=true git -c user.email=t@t -c user.name=t rebase --continue >/dev/null 2>&1)
+for m in rebase-wt-G-1-111-1700000000 rebase-wt-G-2-222-1700000001 "mine by hand"; do (cd $SW && echo "$m" >> mine.txt && git stash push -q -m "$m"); done
+GS=$(cd $GR && $H/bin/gc --dry-run | grep -c '^GC stash rebase-wt-G-1-111-1700000000: .*(dry run)'); N0=$(git -C $GR stash list | wc -l | tr -d ' ')
+(cd $GR && $H/bin/gc >/dev/null)
+check "gc drops an old rebase-wt stash entry whose worktree is gone; keeps the one of a live worktree and every other entry" "$GS $N0 $(git -C $GR stash list --format=%gs | sed 's/^On [^:]*: //' | tr '\n' '|')" "1 3 mine by hand|rebase-wt-G-2-222-1700000001|"
+mkdir $GR/.git/autopilot-rebase.lock; (cd $SW && git stash push -q -m rebase-wt-G-1-333-1700000002 2>/dev/null; echo x >> mine.txt; git stash push -q -m rebase-wt-G-1-333-1700000002); (cd $GR && $H/bin/gc >/dev/null)
+check "gc leaves the stash stack alone while a rebase-wt holds the lock" "$(git -C $GR stash list | grep -c 'rebase-wt-G-1-333')" "1"
+rmdir $GR/.git/autopilot-rebase.lock
 GP=$SCR/gc-proj; mkdir -p $GP/.autopilot && (cd $GP && git init -q -b main && git commit -q --allow-empty -m init && git branch -q autopilot/proj)
 echo '{"branch": "autopilot/proj", "done": [], "inflight": {}}' > $GP/.autopilot/state.json
 (cd $GP && $H/bin/gc >/dev/null 2>&1)
