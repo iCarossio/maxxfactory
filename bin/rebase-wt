@@ -45,7 +45,7 @@ STACK=""
 if [ "${STACK_DROP:-}" = 1 ]; then
   STACK=$(git log --format='%H %s' "$BRANCH..HEAD" | awk '$2 == "maxxfactory-stack" {print $1; exit}')
 fi
-if ! { if [ -n "$STACK" ]; then git rebase --onto "$BRANCH" "$STACK"; else git rebase "$BRANCH"; fi; } >/dev/null 2>&1; then
+if ! { if [ -n "$STACK" ]; then git rebase --rebase-merges --onto "$BRANCH" "$STACK"; else git rebase --rebase-merges "$BRANCH"; fi; } >/dev/null 2>&1; then
   if in_rebase; then
     echo "CONFLICT (rebase of the ticket commits onto $BRANCH left in progress in $W: resolve, git add, GIT_EDITOR=true git rebase --continue; the uncommitted work is the commit \"$WIP\")"
     unmerged; exit 3
