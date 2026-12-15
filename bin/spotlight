@@ -17,6 +17,21 @@ A `.noindex` suffix on a folder name is not a substitute: a worktrees directory 
 (2026-11-22). macOS gives no CLI for Search Privacy without root (`mdutil` works per volume, not per folder), so the
 owner adds the folder once by hand, or runs the `sudo` command that `exclude` prints.
 
+  spotlight load             # exit 1 with one `SPOTLIGHT:` line per Spotlight server process above 50 % CPU or 4 GB
+  spotlight restart          # `sudo -n /usr/bin/killall mds`: exit 0 restarted, 1 not allowed (prints allow-restart)
+  spotlight allow-restart    # exit 0 when the runtime may restart `mds` without a password; else exit 1 and print
+                             # the command that allows it (run in a terminal app: `sudo` needs a terminal for the password)
+
+The load (2026-12-15): an excluded folder is not indexed, but every write in it still goes through `fseventsd` to the
+Spotlight server `mds`. Test builds that copied a site into a worktree again and again (tens of GB) kept `fseventsd`
+above 100 % CPU and grew `mds` to about 20 GB for most of a day; `killall mds` (launchd starts it again at once, the
+index is kept) brought both under 1 %. The pipeline checks the load every `spotlight_minutes` and runs `restart` at most
+every `spotlight_restart_minutes`. An agent never types a password: `restart` uses `sudo -n` and works only once the
+owner installed, in their own terminal, the one-command rule that `allow-restart` prints (`/usr/bin/killall mds`, as
+root, nothing else). Without it the pipeline raises a CRITICAL alert that names that command. Lowering the writes is
+the real fix: the project lists its build caches in state.json `pipeline.cache_paths`, which the pipeline removes from a
+worktree once nothing runs in it.
+
   spotlight caches           # check the caches every agent fills, under the home directory; same output and exit as check
   spotlight exclude [DIR...] # print the `sudo` command that adds DIR... to Search Privacy; exit 1 (nothing is changed)
   sudo spotlight exclude DIR...   # add them: exit 0 when every DIR is in the list after `mds` restarted
@@ -120,11 +135,78 @@ def exclude(dirs):
     return 0
 
 
+SUDOERS = '/etc/sudoers.d/maxxfactory-mds'
+KILLALL = '/usr/bin/killall'
+
+
+def restart_cmd():
+    c = os.environ.get('AUTOPILOT_SPOTLIGHT_RESTART_CMD')  # tests: a fake command
+    return shlex.split(c) if c else ['sudo', '-n', KILLALL, 'mds']
+
+
+def allow_line():
+    import getpass
+    rule = '%s ALL=(root) NOPASSWD: %s mds' % (getpass.getuser(), KILLALL)
+    return ("echo '%s' | sudo tee %s >/dev/null && sudo chmod 0440 %s && sudo visudo -cf %s"
+            % (rule, SUDOERS, SUDOERS, SUDOERS))
+
+
+def allowed():
+    """True when `sudo -n` may run `killall mds` (the owner installed the rule). Tests: AUTOPILOT_SPOTLIGHT_ALLOWED."""
+    v = os.environ.get('AUTOPILOT_SPOTLIGHT_ALLOWED')
+    if v is not None:
+        return v == '1'
+    try:
+        return subprocess.run(['sudo', '-n', '-l', KILLALL, 'mds'], capture_output=True, timeout=30,
+                              stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def restart():
+    """Restart the Spotlight server without a password, or say how the owner allows it. Never asks for one."""
+    try:
+        p = subprocess.run(restart_cmd(), capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        p = subprocess.CompletedProcess([], 1, '', str(e))
+    if p.returncode == 0:
+        print('spotlight: mds restarted')
+        return 0
+    print('spotlight: mds not restarted (%s). To let the runtime do it, run once in your own terminal:'
+          % ((p.stderr or p.stdout).strip().splitlines() or ['no permission'])[-1])
+    print('  ' + allow_line())
+    return 1
+
+
+def load():
+    hogs = lib.spotlight_hogs(lib.spotlight_load())
+    for r in hogs:
+        print(lib.spotlight_hog_line(r))
+    if not hogs:
+        print('spotlight: load normal')
+        return 0
+    print('Fix: `spotlight restart` (allowed once with `spotlight allow-restart`), and list the build caches of the '
+          'project in state.json pipeline.cache_paths')
+    return 1
+
+
 def main(a):
-    if not a or a[0] not in ('check', 'fix', 'caches', 'exclude'):
+    if not a or a[0] not in ('check', 'fix', 'caches', 'exclude', 'load', 'restart', 'allow-restart'):
         print(__doc__); sys.exit(2)
     if sys.platform != 'darwin' and not os.environ.get('AUTOPILOT_MDFIND') and not os.environ.get('AUTOPILOT_SPOTLIGHT_PLIST'):
         print('spotlight: not macOS, nothing to check'); return 0
+    if a[0] == 'allow-restart':
+        if allowed():
+            print('spotlight: restart allowed (sudo -n %s mds)' % KILLALL)
+            return 0
+        print('Run once in a terminal app, not through an agent (sudo needs a terminal to ask the password); it lets the '
+              'runtime run `%s mds` as root, nothing else:' % KILLALL)
+        print('  ' + allow_line())
+        return 1
+    if a[0] == 'load':
+        return load()
+    if a[0] == 'restart':
+        return restart()
     given = [os.path.realpath(os.path.expanduser(d)) for d in a[1:]]
     if a[0] == 'exclude':
         return exclude(given)

@@ -30,7 +30,7 @@ and `done` count as queued. Ideas (state.json `ideas`, see `bin/idea`) never cou
 
 Unacknowledged CRITICAL alerts (`bin/alert`, e.g. a vendor out of quota on every account) print first, one
 `CRITICAL:` line each, so no message that starts with the ETA can leave them out. Then one `SPOTLIGHT:` line per
-project tree Spotlight indexes (`bin/spotlight`).
+project tree Spotlight indexes, and per Spotlight server process the run overloads (`bin/spotlight`).
 
 The run verdict (`lib.run_state`) prints next, before the bars: `RUN: RUNNING | DONE | STUCK | WAITING ON OWNER |
 STOPPED`, with the reason. A date is shown only while the run moves (RUNNING) or for a plan not started (STOPPED);
@@ -727,6 +727,10 @@ overall_when = eta_text(end, total_end, len([t for t in list(inflight) + queue i
 alerts = [] if os.environ.get('ETA_STATE') else lib.alerts(M)
 spotlight = [] if os.environ.get('ETA_STATE') else ['SPOTLIGHT: %s indexed (%d items): exclude it, see bin/spotlight' % x
                                                      for x in lib.spotlight_indexed(lib.spotlight_dirs(M))]
+if not os.environ.get('ETA_STATE'):  # the Spotlight server overloaded by the run's file events (bin/spotlight load)
+    _pc = lib.load_state(M).get('pipeline') or {}
+    spotlight += [lib.spotlight_hog_line(r) + ', see bin/spotlight load' for r in lib.spotlight_hogs(
+        lib.spotlight_load(), float(_pc.get('spotlight_cpu') or 50), float(_pc.get('spotlight_mem_gb') or 4))]
 if '--json' in sys.argv:
     out = {'alerts': [lib.alert_line(a) for a in alerts] + spotlight, 'at': now.astimezone().isoformat(), 'end': end.isoformat(), 'minutes': round(total_end),
            'spread_min': spread(total_end), 'pct': round(pct, 4), 'done': len(done), 'inflight': len(inflight),

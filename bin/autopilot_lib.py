@@ -357,6 +357,79 @@ def spotlight_indexed(dirs):
     return [(d, n) for d in dirs for n in [spotlight_count(d)] if n]
 
 
+# Rule (2026-12-15): excluding a folder from Spotlight stops the indexing, not the traffic. Every file a run writes still
+# goes through `fseventsd` to the Spotlight server `mds`, which drops the event for an excluded folder only after it got
+# it. With millions of writes (test builds that copy a site into the worktree again and again, tens of GB) `mds` grew to
+# about 20 GB and 80 % CPU and `fseventsd` stayed above 100 % CPU for most of a day, while the indexer was idle; a
+# restart of `mds` brought both back to under 1 %. So the runtime watches both processes, restarts `mds` when the owner
+# allowed it (`bin/spotlight allow-restart`), and removes the build caches of a worktree once nothing runs in it.
+SPOTLIGHT_PROCS = ('mds', 'mds_stores', 'fseventsd')
+
+
+def spotlight_load():
+    """[(name, pid, cpu %, rss MB)] of the Spotlight server processes. [] when not macOS or ps fails.
+    Tests: AUTOPILOT_PS_SPOTLIGHT holds the `ps -axco pid,pcpu,rss,comm` output to read instead."""
+    out = os.environ.get('AUTOPILOT_PS_SPOTLIGHT')
+    if out is None:
+        if sys.platform != 'darwin':
+            return []
+        try:
+            out = subprocess.run(['ps', '-axco', 'pid=,pcpu=,rss=,comm='], capture_output=True, text=True,
+                                 timeout=30, stdin=subprocess.DEVNULL).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+    rows = []
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) == 4 and f[3].strip() in SPOTLIGHT_PROCS:
+            try:
+                rows.append((f[3].strip(), int(f[0]), float(f[1]), int(f[2]) / 1024.0))
+            except ValueError:
+                continue
+    return rows
+
+
+def spotlight_hogs(rows, cpu=50.0, mem_gb=4.0):
+    """The rows above `cpu` % or `mem_gb` GB of memory."""
+    return [r for r in rows if r[2] >= cpu or r[3] >= mem_gb * 1024]
+
+
+def spotlight_hog_line(r):
+    return 'SPOTLIGHT: %s (pid %d) at %.0f%% CPU and %.1f GB: the file events of the run overload it' % (
+        r[0], r[1], r[2], r[3] / 1024)
+
+
+def clean_worktree_caches(wt, patterns):
+    """Removes the paths of `wt` that match the glob `patterns` (relative to the worktree, e.g. `.tmp/build-cache*`),
+    only when no process runs in the worktree. A pattern that is absolute, climbs out with `..`, or matches the
+    worktree itself or a path outside it (through a link) removes nothing. Returns [(path, MB)] removed."""
+    import glob
+    root = os.path.realpath(wt)
+    if not patterns or not os.path.isdir(root) or worktree_processes(root):
+        return []
+    done = []
+    for pat in patterns:
+        if not isinstance(pat, str) or not pat or os.path.isabs(pat) or '..' in pat.split('/'):
+            continue
+        for p in glob.glob(os.path.join(root, pat)):
+            rp = os.path.realpath(p)
+            if os.path.islink(p) or rp == root or not rp.startswith(root + os.sep) or rp.startswith(os.path.join(root, '.git')):
+                continue
+            mb = 0.0
+            for d, _, fs in os.walk(rp):
+                for f in fs:
+                    try:
+                        mb += os.lstat(os.path.join(d, f)).st_size / 1048576.0
+                    except OSError:
+                        pass
+            try:
+                shutil.rmtree(rp) if os.path.isdir(rp) else os.remove(rp)
+                done.append((rp, mb))
+            except OSError:
+                continue
+    return done
+
+
 def update_state(repo, fn):
     """Locked read-modify-write of the project state. Coordinators use `bin/state` (same lock) for their own edits."""
     with locked(state_path(repo)):

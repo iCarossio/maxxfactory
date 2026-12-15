@@ -5,7 +5,7 @@ set -u
 H="$(cd "$(dirname "$0")/.." && pwd)"; export H
 SCR=$(mktemp -d -t autopilot-selftest); LPID=""; trap '[ -n "$LPID" ] && kill $LPID 2>/dev/null; rm -rf "$SCR"' EXIT
 export AUTOPILOT_CONFIG_DIR=$SCR/cfg3; mkdir -p "$SCR/fake"; export AUTOPILOT_LOGIN_CHECK=off AUTOPILOT_GH=off
-printf '#!/bin/sh\necho "${FAKE_MD_COUNT:-0}"\n' > $SCR/mdfind; chmod +x $SCR/mdfind; export AUTOPILOT_MDFIND=$SCR/mdfind  # never the real Spotlight index  # never probe the real CLIs here
+printf '#!/bin/sh\necho "${FAKE_MD_COUNT:-0}"\n' > $SCR/mdfind; chmod +x $SCR/mdfind; export AUTOPILOT_MDFIND=$SCR/mdfind AUTOPILOT_PS_SPOTLIGHT="" AUTOPILOT_SPOTLIGHT_ALLOWED=0 AUTOPILOT_SPOTLIGHT_RESTART_CMD=false  # never the real Spotlight index, server load or a real restart  # never probe the real CLIs here
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got '$2' want '$3'"; fi; }
 cat > "$SCR/fake/fakecli" <<'EOF'
@@ -182,6 +182,23 @@ check "spotlight exclude: a folder already in the list is not added twice" "$(AU
 check "spotlight exclude: a path that is not a directory is refused, nothing written" "$(AUTOPILOT_SPOTLIGHT_PLIST=$SCR/sp.plist $H/bin/spotlight exclude $SCR/sp $SCR/nope >/dev/null; echo $?) $(python3 -c "import plistlib; print(len(plistlib.load(open('$SCR/sp.plist', 'rb'))['Exclusions']))")" "2 3"
 check "spotlight exclude: an unreadable list -> exit 1 and the Full Disk Access message" "$(AUTOPILOT_SPOTLIGHT_PLIST=$SCR/absent.plist $H/bin/spotlight exclude $SCR/sp | grep -c 'Full Disk Access'; AUTOPILOT_SPOTLIGHT_PLIST=$SCR/absent.plist $H/bin/spotlight exclude $SCR/sp >/dev/null; echo $?)" "1
 1"
+PSS="  8321  83.2 20250000 mds
+  8328   1.4 28000000 mds_stores
+   107   2.0   121000 fseventsd
+   999  90.0   500000 node"
+check "spotlight load: mds over the limits -> one SPOTLIGHT line, exit 1; normal processes and others are not listed" "$(AUTOPILOT_PS_SPOTLIGHT="$PSS" $H/bin/spotlight load | grep -c '^SPOTLIGHT: ') $(AUTOPILOT_PS_SPOTLIGHT="$PSS" $H/bin/spotlight load | grep -c 'SPOTLIGHT: node\|SPOTLIGHT: fseventsd') $(AUTOPILOT_PS_SPOTLIGHT="$PSS" $H/bin/spotlight load >/dev/null; echo $?)" "2 0 1"
+check "spotlight load: under the limits -> exit 0" "$(AUTOPILOT_PS_SPOTLIGHT="  8321 3.0 60000 mds" $H/bin/spotlight load >/dev/null; echo $?)" "0"
+check "spotlight restart: allowed -> exit 0; refused -> exit 1 with the one-command sudoers rule, no password asked" "$(AUTOPILOT_SPOTLIGHT_RESTART_CMD=true $H/bin/spotlight restart >/dev/null; echo $?) $(AUTOPILOT_SPOTLIGHT_RESTART_CMD=false $H/bin/spotlight restart | grep -c 'NOPASSWD: /usr/bin/killall mds') $(AUTOPILOT_SPOTLIGHT_RESTART_CMD=false $H/bin/spotlight restart >/dev/null; echo $?)" "0 1 1"
+check "spotlight allow-restart: allowed -> exit 0; not allowed -> exit 1 and the one-command rule to run in a terminal app" "$(AUTOPILOT_SPOTLIGHT_ALLOWED=1 $H/bin/spotlight allow-restart >/dev/null; echo $?) $(AUTOPILOT_SPOTLIGHT_ALLOWED=0 $H/bin/spotlight allow-restart | grep -c 'NOPASSWD: /usr/bin/killall mds') $(AUTOPILOT_SPOTLIGHT_ALLOWED=0 $H/bin/spotlight allow-restart >/dev/null; echo $?)" "0 1 1"
+mkdir -p "$SCR/cwt/.tmp/build-cache-a/x" "$SCR/cwt/.tmp/keep" "$SCR/cwt/src"; echo 1 > "$SCR/cwt/.tmp/build-cache-a/x/f"; echo 1 > "$SCR/cwt/src/a"
+check "cache cleanup: removes the listed build caches of a worktree, keeps the rest, refuses a pattern that climbs out" "$(python3 -c "
+import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
+print(len(l.clean_worktree_caches('$SCR/cwt', ['.tmp/build-cache*', '../*', '/tmp/*', '.'])))") $([ -d "$SCR/cwt/.tmp/build-cache-a" ] && echo kept || echo gone) $([ -d "$SCR/cwt/.tmp/keep" ] && [ -f "$SCR/cwt/src/a" ] && echo rest)" "1 gone rest"
+mkdir -p "$SCR/cwt/.tmp/build-cache-b"; (cd "$SCR/cwt" && exec sleep 30) & SLP=$!; sleep 1
+check "cache cleanup: nothing is removed while a process runs in the worktree" "$(python3 -c "
+import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
+print(len(l.clean_worktree_caches('$SCR/cwt', ['.tmp/build-cache*'])))") $([ -d "$SCR/cwt/.tmp/build-cache-b" ] && echo kept)" "0 kept"
+kill $SLP 2>/dev/null; wait $SLP 2>/dev/null
 check "credit: a usage reading scoped by window_groups does not weight other models of the account" "$(python3 -c "
 import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
 a={'usage':{'window_groups':{'.':'^opencode-go/'}}}
@@ -1713,9 +1730,9 @@ check "ACCELERATE: automation left off, approved not merged, past round 5, held 
 check "ASK OWNER: the decisions that are the owner's; an old estimate on a held ticket makes the date a guess" "$(echo "$OUT" | grep -c '^ASK OWNER: L is past round 5: keep going, cut') $(echo "$OUT" | grep -c '^ASK OWNER: Q3 waits on you: sign the copy') $(echo "$OUT" | grep -c 'REPLAN: HD (hold) is outside the clock and its estimate is')" "1 1 1"
 G() { printf '%s' "$1" | $H/bin/eta-guard 2>$SCR/guard.err; echo $?; }
 check "eta-guard: a run is active and the message has no ETA -> sent back with the bars" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Four tickets are running.\"}") $(grep -c 'shows no ETA' $SCR/guard.err) $(grep -c '^RUN: \|[█░]' $SCR/guard.err | awk '{print ($1 >= 2)}') $(grep -c '^ACCELERATE: ' $SCR/guard.err | awk '{print ($1 >= 1)}')" "2 1 1 1"
-check "eta-guard: a message with the bar and its ETA passes; a continuation asked by a stop hook is never blocked again" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Status\\n[███░░] 60%  3 done  |  ETA Mon 10:00 EST (±20 min)\"}") $(G "{\"cwd\": \"$E2\", \"stop_hook_active\": true, \"last_assistant_message\": \"x\"}") $(G "not json")" "0 0 0"
+check "eta-guard: a message with the bar and its ETA passes; a continuation asked by a stop hook is never blocked again" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Status\\n[███░░] 60%  3 done  |  ETA Mon 10:00 EST (±20 min)\\nOptimizations: none found\"}") $(G "{\"cwd\": \"$E2\", \"stop_hook_active\": true, \"last_assistant_message\": \"x\"}") $(G "not json")" "0 0 0"
 E2S '"queue": ["Q1", "Q2"], "inflight": {"L": {"stage": "implement", "round": 1, "wt": "/nonexistent"}}, "milestones": [{"id": "m0", "name": "Zero done", "issues": ["d1"]}, {"id": "m1", "name": "First open", "issues": ["L", "Q1"]}, {"id": "m2", "name": "Second open", "issues": ["Q2"]}]'
-check "eta-guard: every milestone that is not finished must have its bar; the nearest one and the total are not enough; done ones may be left out" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\"}") $(grep -c 'leaves out the bar of 1 milestone(s) that are not finished (Second open)' $SCR/guard.err) $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nSecond open [░░░░] 0%  |  ETA Tue 09:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\"}")" "2 1 0"
+check "eta-guard: every milestone that is not finished must have its bar; the nearest one and the total are not enough; done ones may be left out" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\\nOptimizations: none found\"}") $(grep -c 'leaves out the bar of 1 milestone(s) that are not finished (Second open)' $SCR/guard.err) $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nSecond open [░░░░] 0%  |  ETA Tue 09:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\\nOptimizations: none found\"}")" "2 1 0"
 E2S '"queue": [], "inflight": {}'
 check "eta-guard: no run, no project, nothing asked" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"x\"}") $(G "{\"cwd\": \"/\", \"last_assistant_message\": \"x\"}")" "0 0"
 CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard install >/dev/null; CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard install >/dev/null

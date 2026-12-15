@@ -115,6 +115,11 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             'max_rounds_hard': 8,     # past max_rounds a review that keeps converging (fewer findings) goes on, up to here
             'merge_prefix': 'feat',   # subject of an automatic merge: `<prefix>: <ticket title> [<ISSUE>]`
             'gc_minutes': 60,         # worktree garbage collection (bin/gc) every N minutes; 0: never
+            'spotlight_minutes': 10,  # Spotlight server load and worktree build caches checked every N minutes; 0: never
+            'spotlight_cpu': 50,      # mds, mds_stores or fseventsd at or above this CPU % ...
+            'spotlight_mem_gb': 4,    # ... or this much memory: restart mds (bin/spotlight restart) or raise an alert
+            'spotlight_restart_minutes': 60,  # at most one restart of mds per N minutes
+            'cache_paths': [],        # globs relative to a worktree (build caches) removed once nothing runs in it
             # A run never parks on a coordinator that is silent (out of quota, compacting, turn ended):
             'max_grants': 3,          # file requests of one ticket the loop grants by itself (0: all go to triage)
             'grant_claim': 'touches',  # 'changed': a file is claimed only when another ticket in flight really changed it
@@ -1090,7 +1095,7 @@ def tick():
     c = cfg(st)
     if space_guard(c):
         # Hold: watch only (logins, the coordinator, garbage collection, which frees space); start nothing.
-        sync_attention(lib.load_state(M)); collect(c); watch_logins(c); watch_coordinator(lib.load_state(M), c)
+        sync_attention(lib.load_state(M)); collect(c); watch_spotlight(c); watch_logins(c); watch_coordinator(lib.load_state(M), c)
         return len(lib.load_state(M).get('inflight', {}))
     for t, v in list(st.get('inflight', {}).items()):
         if not isinstance(v, dict) or v.get('stage') not in DRIVEN or not os.path.isdir(wt_of(st, t, v)):
@@ -1122,6 +1127,7 @@ def tick():
         auto_start(lib.load_state(M), c)
     sync_attention(lib.load_state(M))
     collect(c)
+    watch_spotlight(c)
     watch_logins(c)
     watch_coordinator(lib.load_state(M), c)
     return len(lib.load_state(M).get('inflight', {}))
@@ -1176,6 +1182,54 @@ def collect(c):
             lib.resolve_alert(M, 'ci', 'draft')
     except Exception as e:
         log('ci check error %r' % (e,))
+
+
+def watch_spotlight(c):
+    """Every `spotlight_minutes` (macOS): the build caches listed in `cache_paths` are removed from each in-flight
+    worktree in which nothing runs, and a Spotlight server process above `spotlight_cpu` % or `spotlight_mem_gb` GB is
+    handled: `mds` restarted when the owner allowed it (bin/spotlight allow-restart; at most once per
+    `spotlight_restart_minutes`), else a CRITICAL alert that names the command. Rule and incident: bin/spotlight."""
+    every = float(c.get('spotlight_minutes') or 0) * 60
+    stamp = os.path.join(PD, 'spotlight.stamp')
+    if not every or (os.path.exists(stamp) and time.time() - os.path.getmtime(stamp) < every):
+        return
+    open(stamp, 'w').close()
+    try:
+        pats = c.get('cache_paths') or []
+        if pats:
+            st = lib.load_state(M)
+            for t, v in list(st.get('inflight', {}).items()):
+                if not isinstance(v, dict):
+                    continue
+                wt = wt_of(st, t, v)
+                gone = lib.clean_worktree_caches(wt, pats)
+                if gone:
+                    log('%s: build caches removed, nothing ran in the worktree (%d path(s), %.1f GB)'
+                        % (t, len(gone), sum(mb for _, mb in gone) / 1024))
+        hogs = lib.spotlight_hogs(lib.spotlight_load(), float(c.get('spotlight_cpu') or 50),
+                                  float(c.get('spotlight_mem_gb') or 4))
+        if not hogs:
+            lib.resolve_alert(M, 'spotlight', 'load')
+            return
+        for r in hogs:
+            log(lib.spotlight_hog_line(r))
+        rs = os.path.join(PD, 'spotlight-restart.stamp')
+        wait = float(c.get('spotlight_restart_minutes') or 60) * 60
+        if os.path.exists(rs) and time.time() - os.path.getmtime(rs) < wait:
+            return
+        open(rs, 'w').close()
+        sp = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'spotlight')
+        p = subprocess.run([sys.executable, sp, 'restart'], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+        if p.returncode == 0:
+            log('spotlight: mds restarted (%s)' % '; '.join('%s %.0f%% %.1f GB' % (r[0], r[2], r[3] / 1024) for r in hogs))
+            return
+        allow = next((l.strip() for l in p.stdout.splitlines() if 'sudoers' in l), 'bin/spotlight allow-restart')
+        lib.raise_alert(M, 'spotlight', 'load', 'CRITICAL: Spotlight server overloaded by the run',
+                        '%s. The runtime may not restart mds; to allow it, run once in your own terminal: %s'
+                        % ('; '.join(lib.spotlight_hog_line(r)[11:] for r in hogs), allow))
+    except Exception as e:
+        log('spotlight check error %r' % (e,))
 
 
 def watch_coordinator(st, c):
