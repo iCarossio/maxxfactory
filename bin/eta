@@ -731,6 +731,8 @@ if not os.environ.get('ETA_STATE'):  # the Spotlight server overloaded by the ru
     _pc = lib.load_state(M).get('pipeline') or {}
     spotlight += [lib.spotlight_hog_line(r) + ', see bin/spotlight load' for r in lib.spotlight_hogs(
         lib.spotlight_load(), float(_pc.get('spotlight_cpu') or 50), float(_pc.get('spotlight_mem_gb') or 4))]
+if not os.environ.get('ETA_STATE'):  # a run that writes too many files (lib.worktree_generated_gb)
+    replan += lib.churn_lines(M, float((lib.load_state(M).get('pipeline') or {}).get('churn_gb') or 10))
 if '--json' in sys.argv:
     out = {'alerts': [lib.alert_line(a) for a in alerts] + spotlight, 'at': now.astimezone().isoformat(), 'end': end.isoformat(), 'minutes': round(total_end),
            'spread_min': spread(total_end), 'pct': round(pct, 4), 'done': len(done), 'inflight': len(inflight),

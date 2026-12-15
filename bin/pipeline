@@ -120,6 +120,8 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             'spotlight_mem_gb': 4,    # ... or this much memory: restart mds (bin/spotlight restart) or raise an alert
             'spotlight_restart_minutes': 60,  # at most one restart of mds per N minutes
             'cache_paths': [],        # globs relative to a worktree (build caches) removed once nothing runs in it
+            'churn_gb': 10,           # a worktree holding more generated files than this -> REPLAN line (bin/eta)
+            'churn_minutes': 30,      # how often the generated files of the worktrees are measured; 0: never
             # A run never parks on a coordinator that is silent (out of quota, compacting, turn ended):
             'max_grants': 3,          # file requests of one ticket the loop grants by itself (0: all go to triage)
             'grant_claim': 'touches',  # 'changed': a file is claimed only when another ticket in flight really changed it
@@ -1184,6 +1186,28 @@ def collect(c):
         log('ci check error %r' % (e,))
 
 
+def measure_churn(c):
+    """Every `churn_minutes`: the generated files of each in-flight worktree, recorded in churn.json for bin/eta, which
+    prints a REPLAN line above `churn_gb` (rule in lib.worktree_generated_gb)."""
+    every = float(c.get('churn_minutes') or 0) * 60
+    path = os.path.join(PD, 'churn.json')
+    if not every or (os.path.exists(path) and time.time() - os.path.getmtime(path) < every):
+        return
+    st, gb = lib.load_state(M), {}
+    for t, v in list(st.get('inflight', {}).items()):
+        if isinstance(v, dict) and os.path.isdir(wt_of(st, t, v)):
+            n = lib.worktree_generated_gb(wt_of(st, t, v))
+            if n is not None:
+                gb[t] = round(n, 1)
+    with open(path + '.tmp', 'w') as f:
+        json.dump({'at': dt.datetime.now().astimezone().isoformat(), 'gb': gb}, f)
+    os.replace(path + '.tmp', path)
+    lim = float(c.get('churn_gb') or 10)
+    for t, n in gb.items():
+        if n > lim:
+            log('%s: worktree holds %.0f GB of generated files (limit %g GB)' % (t, n, lim))
+
+
 def watch_spotlight(c):
     """Every `spotlight_minutes` (macOS): the build caches listed in `cache_paths` are removed from each in-flight
     worktree in which nothing runs, and a Spotlight server process above `spotlight_cpu` % or `spotlight_mem_gb` GB is
@@ -1206,6 +1230,7 @@ def watch_spotlight(c):
                 if gone:
                     log('%s: build caches removed, nothing ran in the worktree (%d path(s), %.1f GB)'
                         % (t, len(gone), sum(mb for _, mb in gone) / 1024))
+        measure_churn(c)
         hogs = lib.spotlight_hogs(lib.spotlight_load(), float(c.get('spotlight_cpu') or 50),
                                   float(c.get('spotlight_mem_gb') or 4))
         if not hogs:

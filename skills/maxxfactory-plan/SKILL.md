@@ -80,7 +80,7 @@ Then write `PLAN.md` with:
 
 ## 2. Pre-mortem (one Tier 0 model of another vendor)
 
-**Rehearse first.** In a repo that has code and checks, before the pre-mortem: apply the cheapest destructive version of the riskiest change in a scratch worktree (`bin/pipeline wt <name> --detach`), run the full checks, and write what you ran and what happened in a `Rehearsal` paragraph of `PLAN.md`. The reviewer treats it as settled and spends its time on what a run cannot find (detail: `/maxxfactory-plan-more`, step 1b).
+**Checks that write little (2026-12-15).** During the rehearsal, measure what one run of the full checks leaves in the scratch worktree (`du -sh` of its git-ignored folders, dependencies left out; `lib.worktree_generated_gb`). Above `pipeline.churn_gb` (10 GB), or when the checks copy a whole build for each test, the first ticket of the plan makes them write less: build output keyed by its input and reused, written once per run, removed after each test, never one full copy per test. Each run writes those files again and again in every worktree at once, and every write goes through the file event service and Spotlight, excluded folder or not. **Rehearse first.** In a repo that has code and checks, before the pre-mortem: apply the cheapest destructive version of the riskiest change in a scratch worktree (`bin/pipeline wt <name> --detach`), run the full checks, and write what you ran and what happened in a `Rehearsal` paragraph of `PLAN.md`. The reviewer treats it as settled and spends its time on what a run cannot find (detail: `/maxxfactory-plan-more`, step 1b).
 
 ```
 bin/run-model usage --apply            # know which Tier 0 and Tier 1 models are available now

@@ -399,6 +399,49 @@ def spotlight_hog_line(r):
         r[0], r[1], r[2], r[3] / 1024)
 
 
+# Rule (2026-12-15): a run never writes that many files. Whatever a check generates in a worktree (build output,
+# caches, test artifacts) is counted; above `pipeline.churn_gb` the run must plan a ticket that makes the checks write
+# less (build output keyed by its input and reused, removed after each test, never one full copy per test). Dependency
+# folders are not counted: they are written once per worktree, often as a copy-on-write clone.
+DEPENDENCY_DIRS = {'node_modules', '.venv', 'venv', 'vendor', '.git', '.pnpm-store', '.yarn'}
+
+
+def worktree_generated_gb(wt, timeout=300):
+    """GB of the git-ignored files of a worktree, dependency folders left out. None when it cannot tell."""
+    try:
+        out = subprocess.run(['git', '-C', wt, 'status', '--porcelain', '--ignored=matching', '--untracked-files=normal'],
+                             capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode:
+        return None
+    paths = [l[3:].rstrip('/') for l in out.stdout.splitlines() if l.startswith('!! ')]
+    paths = [os.path.join(wt, x) for x in paths if not (set(x.split('/')) & DEPENDENCY_DIRS)]
+    if not paths:
+        return 0.0
+    kb = 0
+    for i in range(0, len(paths), 200):
+        try:
+            du = subprocess.run(['du', '-sk'] + paths[i:i + 200], capture_output=True, text=True, timeout=timeout,
+                                stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        kb += sum(int(l.split()[0]) for l in du.stdout.splitlines() if l.split() and l.split()[0].isdigit())
+    return kb / 1048576.0
+
+
+def churn_lines(repo, limit_gb):
+    """REPLAN text for every in-flight worktree above the limit, from the last measurement the pipeline recorded."""
+    try:
+        m = json.load(open(pdir(repo, 'pipeline', 'churn.json')))
+    except (OSError, ValueError):
+        return []
+    return ['%s holds %.0f GB of generated files (limit %g GB, measured %s): the checks write too much and keep fseventsd '
+            'and Spotlight busy. Plan a ticket that makes them write less (build output keyed by its input and reused, '
+            'removed after each test, never one full copy per test); meanwhile list those paths in pipeline.cache_paths'
+            % (t, gb, limit_gb, m.get('at', '?')[11:16]) for t, gb in sorted((m.get('gb') or {}).items()) if gb > limit_gb]
+
+
 def clean_worktree_caches(wt, patterns):
     """Removes the paths of `wt` that match the glob `patterns` (relative to the worktree, e.g. `.tmp/build-cache*`),
     only when no process runs in the worktree. A pattern that is absolute, climbs out with `..`, or matches the

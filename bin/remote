@@ -44,7 +44,8 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
                                          # repository it belongs to. Refused when the target copy holds
                                          # the run, or exists and was not left by a previous move (--force)
   remote start <repo> [-H ALIAS|--local] # start the run on the machine that holds it: on a remote, a tmux session
-                                         # `mf-<repo>` with Claude Code running /maxxfactory-continue
+                                         # `mf-<repo>` with Claude Code running /maxxfactory-continue; it answers
+                                         # Claude Code's folder-trust and bypass-permissions questions there itself
 
 `move` to a remote and `start` on a remote first copy this maxxfactory checkout there, so the run never starts on
 older scripts than the ones here.
@@ -58,7 +59,7 @@ prints nothing for more than a few seconds says so first. The maxxfactory copy t
 Nothing here assumes one owner's setup: the home of the run account is read from the server (never `/home/<name>`), its
 shell is its own login shell (never zsh by name), and a session started there gets its flags from the adapter.
 """
-import functools, json, os, re, shlex, shutil, subprocess, sys
+import functools, json, os, re, shlex, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
@@ -894,12 +895,58 @@ def cmd_start(a):
         % (s, s, w['rel'], shlex.quote('"${SHELL:-bash}" -lic ' + shlex.quote(coordinator_cmd(lib.adapters()['claude']) + '; exec "${SHELL:-bash}"'))),
         user=hc['user'])
     print('started on %s in tmux session %s. Watch it: remote attach --session %s' % (h, s, s), flush=True)
-    # A first start in a folder stops on Claude Code's question about trusting it: nobody is there to answer, and the
-    # answer is the owner's (2026-12-04). Look for it for a few seconds and say so instead of leaving a run that waits.
-    seen = ssh(h, 'for i in 1 2 3 4 5 6; do sleep 2; tmux capture-pane -p -t %s 2>/dev/null | grep -qi "trust this folder" && echo ASKS && break; done; true'
-               % s, user=hc['user'], check=False, capture=True).stdout
-    if 'ASKS' in seen:
-        print('WAITING: Claude Code there asks whether you trust the folder. Answer it: remote attach --session %s' % s)
+    # Rule (2026-12-15, replaces 2026-12-04): a session `remote start` opens answers Claude Code's startup
+    # confirmations itself (the folder-trust question, the bypass-permissions warning), in that session only, for the
+    # run's own folder. Nobody sits at the server to answer, and an owner's `!` shell has no terminal to attach with.
+    # A question it cannot answer (no yes option on screen) or that stays after the answer still prints WAITING.
+    answered, quiet, stuck = [], 0, None
+    for _ in range(20):
+        time.sleep(2)
+        pane = ssh(h, 'tmux capture-pane -p -t %s 2>/dev/null; true' % s, user=hc['user'], check=False, capture=True).stdout
+        found = startup_prompt(pane)
+        if not found:
+            quiet += 1
+            if quiet >= (3 if answered else 6):
+                break
+            continue
+        label, key = found
+        quiet = 0
+        if key is None or answered.count(label) >= 3:
+            stuck = label
+            break
+        ssh(h, 'tmux send-keys -t %s %s' % (s, key), user=hc['user'], check=False)
+        if key == 'Enter':
+            answered.append(label)
+    for label in sorted(set(answered)):
+        print('answered %s there: yes' % label)
+    if stuck:
+        print('WAITING: Claude Code there asks %s and it could not be answered. Answer it: remote attach --session %s'
+              % (stuck, s))
+
+
+# Claude Code's startup confirmations a session `remote start` opens may answer (rule of 2026-12-15): the text that
+# identifies the question (lower case) and what it is called in the report. Nothing else on the screen is answered.
+STARTUP_PROMPTS = (
+    ('trust this folder', 'the folder-trust question'),
+    ('bypass permissions mode', 'the bypass-permissions warning'),
+)
+
+
+def startup_prompt(pane):
+    """(label, key) for a startup confirmation on screen, or None. `key` is 'Enter' when the selected option (the
+    line with the cursor mark) is a yes, 'Down' when another option is selected and a yes is listed, None when the
+    screen lists no yes option (then nobody but the owner can answer)."""
+    low = (pane or '').lower()
+    for marker, label in STARTUP_PROMPTS:
+        if marker not in low:
+            continue
+        lines = [ln.strip() for ln in (pane or '').splitlines()]
+        options = [ln for ln in lines if re.search(r'\b(yes|no)\b,?', ln, re.I) and len(ln) < 80]
+        if not any(re.search(r'\byes\b', ln, re.I) for ln in options):
+            return label, None
+        selected = next((ln for ln in options if ln.startswith(('\u276f', '>'))), '')
+        return label, ('Enter' if re.search(r'\byes\b', selected, re.I) else 'Down')
+    return None
 
 
 def main(a):

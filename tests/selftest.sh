@@ -199,6 +199,14 @@ check "cache cleanup: nothing is removed while a process runs in the worktree" "
 import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
 print(len(l.clean_worktree_caches('$SCR/cwt', ['.tmp/build-cache*'])))") $([ -d "$SCR/cwt/.tmp/build-cache-b" ] && echo kept)" "0 kept"
 kill $SLP 2>/dev/null; wait $SLP 2>/dev/null
+mkdir -p "$SCR/chw" && (cd "$SCR/chw" && git init -q && printf '.tmp/\nnode_modules/\n' > .gitignore && mkdir -p .tmp node_modules && head -c 2097152 /dev/zero > .tmp/big && head -c 4194304 /dev/zero > node_modules/dep)
+check "churn: generated files counted, dependency folders left out" "$(python3 -c "
+import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
+g = l.worktree_generated_gb('$SCR/chw'); print(1.9 < g * 1024 < 2.2)")" "True"
+mkdir -p "$SCR/chr/.maxxfactory/pipeline"; echo '{"at": "2026-12-15T10:00:00+00:00", "gb": {"ENG-1": 24.6, "ENG-2": 0.1}}' > "$SCR/chr/.maxxfactory/pipeline/churn.json"
+check "churn: a REPLAN text for each worktree above the limit only" "$(python3 -c "
+import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
+r = l.churn_lines('$SCR/chr', 10); print(len(r), r[0].startswith('ENG-1 holds 25 GB of generated files (limit 10 GB'))")" "1 True"
 check "credit: a usage reading scoped by window_groups does not weight other models of the account" "$(python3 -c "
 import sys; sys.path.insert(0,'$H/bin'); import autopilot_lib as l
 a={'usage':{'window_groups':{'.':'^opencode-go/'}}}
@@ -1954,6 +1962,18 @@ print(' '.join(m.check_tools({'checks': ['just check', 'cd web && npm test'], 'p
 EOF2
 )" "just npm uv"
 check "remote: login, doctor and move announce their silent steps; move and start sync the runtime" "$(grep -c 'no output meanwhile' $H/bin/remote) $(grep -c 'rsync prints nothing until' $H/bin/remote) $(grep -c 'sync_runtime(h, ' $H/bin/remote) $(grep -c "print('WAITING: " $H/bin/remote)" "2 1 3 1"
+check "remote start answers the folder-trust and bypass-permissions questions itself, only with a yes on screen" "$(python3 - $H/bin <<'EOF2'
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader('remote_mod', sys.argv[1] + '/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+trust = ' Is this a project you created or one you trust?\n \u276f No, exit\n   Yes, I trust this folder\n enter to confirm'
+on_yes = trust.replace(' \u276f No, exit', '   No, exit').replace('   Yes, I trust', ' \u276f Yes, I trust')
+bypass = 'WARNING: Claude Code running in Bypass Permissions mode\n\u276f 1. No, exit\n  2. Yes, I accept'
+print(m.startup_prompt(trust)[1], m.startup_prompt(on_yes)[1], m.startup_prompt(bypass)[1],
+      m.startup_prompt('Do you trust this folder?\n\u276f Exit')[1], m.startup_prompt('\u276f ') is None,
+      m.startup_prompt('Do you want to make this edit?\n\u276f 1. Yes\n  2. No') is None)
+EOF2
+)" "Down Enter Down None True True"
 check "every adapter names its full-access flags once and its run uses all of them; the coordinator a remote starts gets them without a shell function" "$(python3 - $H <<'EOF2'
 import sys, json, glob, importlib.machinery, importlib.util
 H = sys.argv[1]; bad = []
