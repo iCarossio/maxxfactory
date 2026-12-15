@@ -43,9 +43,12 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
                                          # takes along the objects, its branches and its worktree records of the
                                          # repository it belongs to. Refused when the target copy holds
                                          # the run, or exists and was not left by a previous move (--force)
-  remote start <repo> [-H ALIAS|--local] # start the run on the machine that holds it: on a remote, a tmux session
+  remote start <repo> [-H ALIAS|--local] [--account DIR]
+                                         # start the run on the machine that holds it: on a remote, a tmux session
                                          # `mf-<repo>` with Claude Code running /maxxfactory-continue; it answers
-                                         # Claude Code's folder-trust and bypass-permissions questions there itself
+                                         # Claude Code's folder-trust and bypass-permissions questions there itself.
+                                         # --account: the coordinator's login there (its config directory, e.g.
+                                         # ~/.claude-b, set in CLAUDE_CONFIG_DIR); default: the default login
 
 `move` to a remote and `start` on a remote first copy this maxxfactory checkout there, so the run never starts on
 older scripts than the ones here.
@@ -390,7 +393,7 @@ def project_check_line(name, ok_there, repo, has_copy):
             'or remote env LINEAR_API_KEY --repo %s' % repo), True
 
 
-def coordinator_cmd(ad, prompt='/maxxfactory-continue'):
+def coordinator_cmd(ad, prompt='/maxxfactory-continue', account=None):
     """The shell command that starts a coordinator session with full access. Rule (2026-12-04): the flags come from the
     adapter (`full_access`), and `command` skips any function or alias of the same name: a session maxxfactory starts
     never depends on the owner's shell setup, without which it asked for permission on every command with nobody
@@ -398,7 +401,17 @@ def coordinator_cmd(ad, prompt='/maxxfactory-continue'):
     shell files export is set; no shell is assumed by name."""
     fa = ad.get('full_access') or {}
     env = ['%s=%s' % (k, shlex.quote(v)) for k, v in sorted((fa.get('env') or {}).items())]
+    if account:  # rule (2026-12-15): the coordinator's own login, set in the adapter's `account_env`
+        env.insert(0, '%s=%s' % (ad['account_env'], account_value(account)))
     return ' '.join(env + ['command', shlex.quote(ad.get('binary', ad['name']))] + [shlex.quote(x) for x in fa.get('argv') or []] + [shlex.quote(prompt)])
+
+
+def account_value(acc):
+    """A login directory given on the command line, as shell text for the remote: `~` and `~/x` expand to the run
+    account's home there, an absolute path is kept. A relative path or any other character is refused."""
+    if not re.match(r'^(~(/[A-Za-z0-9._/-]*)?|/[A-Za-z0-9._/-]+)$', acc or ''):
+        die('--account takes a login directory there: ~/.claude-b or an absolute path, not %r' % acc)
+    return '"$HOME"' + shlex.quote(acc[1:]) if acc.startswith('~') and acc != '~' else ('"$HOME"' if acc == '~' else shlex.quote(acc))
 
 
 def check_tools(st):
@@ -880,21 +893,37 @@ def cmd_arrive(a):
 
 
 def cmd_start(a):
-    repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local]')
+    repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local] [--account DIR]')
+    # Rule (2026-12-15): --account names the coordinator's login (its config directory), so a run can be coordinated
+    # by another account than the default one without starting the session by hand. Without it: the default login.
+    ad = lib.adapters()['claude']
+    acc = opt(a, '--account') if '--account' in a else None
+    if '--account' in a and not acc:
+        die('--account takes a login directory: --account ~/.claude-b')
+    if acc:
+        account_value(acc)
     if '--local' in a:
         why = lib.run_host_problem(repo)
         if why:
             die(why)
-        print('open Claude Code in %s and run /maxxfactory-continue' % repo); return
+        print('open Claude Code in %s%s and run /maxxfactory-continue'
+              % (repo, ' with %s=%s' % (ad['account_env'], acc) if acc else '')); return
     h, hc = host_of(a[1:]); w = where(repo, h, hc)
     if w['owner'] and w['owner'] != w['there']:
         die('the run belongs to %s, not %s: remote move %s --to %s' % (w['owner'], w['there'], repo, h))
+    if acc and ssh(h, 'test -d %s' % account_value(acc), user=hc['user'], check=False, capture=True).returncode:
+        die('no login directory %s on %s: log that account in there first (remote login -H %s)' % (acc, h, h))
     sync_runtime(h, hc['user'])
     s = session_name(w['rel'])
-    ssh(h, 'tmux has-session -t %s 2>/dev/null || tmux new -d -s %s -c ~/%s %s'
-        % (s, s, w['rel'], shlex.quote('"${SHELL:-bash}" -lic ' + shlex.quote(coordinator_cmd(lib.adapters()['claude']) + '; exec "${SHELL:-bash}"'))),
+    if ssh(h, 'tmux has-session -t %s 2>/dev/null' % s, user=hc['user'], check=False, capture=True).returncode == 0:
+        print('already running on %s in tmux session %s (left as it is%s). Watch it: remote attach --session %s'
+              % (h, s, ', --account not applied: remote stop first' if acc else '', s))
+        return
+    ssh(h, 'tmux new -d -s %s -c ~/%s %s'
+        % (s, w['rel'], shlex.quote('"${SHELL:-bash}" -lic ' + shlex.quote(coordinator_cmd(ad, account=acc) + '; exec "${SHELL:-bash}"'))),
         user=hc['user'])
-    print('started on %s in tmux session %s. Watch it: remote attach --session %s' % (h, s, s), flush=True)
+    print('started on %s in tmux session %s%s. Watch it: remote attach --session %s'
+          % (h, s, ' as the login %s' % acc if acc else '', s), flush=True)
     # Rule (2026-12-15, replaces 2026-12-04): a session `remote start` opens answers Claude Code's startup
     # confirmations itself (the folder-trust question, the bypass-permissions warning), in that session only, for the
     # run's own folder. Nobody sits at the server to answer, and an owner's `!` shell has no terminal to attach with.

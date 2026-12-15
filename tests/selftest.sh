@@ -1987,4 +1987,16 @@ c = m.coordinator_cmd(json.load(open(H + '/harnesses/claude.json')))
 print(bad, c.startswith('command claude --dangerously-skip-permissions --settings '), c.endswith(' /maxxfactory-continue'))
 EOF2
 )" "[] True True"
+check "remote start --account runs the coordinator under that login (the adapter account_env), refuses a relative path" "$(python3 - $H <<'EOF2'
+import sys, json, subprocess, importlib.machinery, importlib.util
+H = sys.argv[1]
+ld = importlib.machinery.SourceFileLoader('remote_mod', H + '/bin/remote')
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod', ld)); ld.exec_module(m)
+ad = json.load(open(H + '/harnesses/claude.json'))
+c = m.coordinator_cmd(ad, account='~/.claude-b')
+out = subprocess.run(['bash', '-c', c.split(' command ')[0] + ' printenv CLAUDE_CONFIG_DIR'], capture_output=True, text=True, env={'HOME': '/h', 'PATH': '/usr/bin:/bin'}).stdout.strip()
+bad = subprocess.run(['python3', H + '/bin/remote', 'start', '/x', '--local', '--account', 'claude-b'], capture_output=True, text=True)
+print(c.startswith('CLAUDE_CONFIG_DIR="$HOME"/.claude-b '), out, m.coordinator_cmd(ad) == m.coordinator_cmd(ad, account=None), bad.returncode != 0, '--account takes' in bad.stderr + bad.stdout)
+EOF2
+)" "True /h/.claude-b True True True"
 echo "=== $PASS passed, $FAIL failed"

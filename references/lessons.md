@@ -393,3 +393,13 @@ Symptom: after `remote move`, `remote start` printed `WAITING` because Claude Co
 Cause: the 2026-12-04 rule left the answer to the owner. On a server nobody sits at the screen, and the folder is the run's own copy of the repo that the owner just moved there.
 What the runtime does now: `remote start` answers Claude Code's startup confirmations in the tmux session it opened: the folder-trust question and the bypass-permissions warning (`STARTUP_PROMPTS`). It selects the yes option and confirms, prints `answered <question> there: yes`, and stops looking once the screen is quiet. Only a question with no yes option on screen, or one still there after three answers, prints `WAITING`, with the attach command to run from a real terminal. No other question is answered.
 Running projects: nothing to do. The next `remote start` uses it.
+
+## A coordinator on a server had to be started by hand to run under another login (2026-12-15)
+
+Symptom: the owner wanted the coordinator on a server to run under a second Claude Code login, whose weekly quota had more room. `remote start` always started Claude Code with the default login, so the session was started by hand in tmux with `CLAUDE_CONFIG_DIR` set, outside the command that answers the startup questions.
+
+Cause: `remote start` built the coordinator's command from the adapter's full-access flags only; it had no way to name a login.
+
+What the runtime does now: `remote start <repo> --account <login dir>` (`~/.claude-b`, `~` or an absolute path) sets the adapter's `account_env` (`CLAUDE_CONFIG_DIR`) for the coordinator, after checking that the directory exists there; a relative path is refused. A session that already runs is left as it is, and the command says that `--account` was not applied (`remote stop` first). Without `--account`, nothing changes.
+
+Running projects: nothing to do. A coordinator started by hand keeps running; the next `remote start` can name the login.
