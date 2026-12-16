@@ -1606,7 +1606,9 @@ def restore_foreign_notes(t, wt):
     ticket's tree held 166 such files, and the squash would have committed them as this ticket's change."""
     out = lib.git(wt, 'diff', '--name-only', 'HEAD', '--', 'docs/notes').stdout.split()
     own = ('docs/notes/%s/' % t, 'docs/notes/%s.' % t, 'docs/notes/%s-' % t)
-    foreign = [f for f in out if not f.startswith(own)]
+    # A docs/notes path the ticket's own Touches line names is its work (a generated sheet), not another ticket's evidence.
+    named = tuple(p.rstrip('/') for p in touches_named(t) if p.startswith('docs/notes/') and p.rstrip('/') != 'docs/notes')
+    foreign = [f for f in out if not f.startswith(own) and not any(f == p or f.startswith(p + '/') for p in named)]
     if foreign:
         lib.git(wt, 'checkout', 'HEAD', '--', *foreign)
         log('%s: restored %d tracked notes of other tickets before the merge' % (t, len(foreign)))
