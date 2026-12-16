@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""gate: the project's tests on an execution-time budget (rule 2026-12-17: a run optimizes for wall time).
+
+A ticket never runs the full suite: it runs the tests of what it touched plus a small smoke set, in about 10 minutes.
+A release runs the full suite ONCE, sharded at high concurrency: longest shards first, as many workers as the machine
+has cores, no new shard while the load is above the cap, one shared setup (build, fixtures) and one shared cache
+directory for every shard. Every run records its wall time and the duration of each test file, and warns when a ticket
+check goes over its budget (10 min) or the release gate over its own (20 min), naming the files to split or condense.
+
+  gate ticket  [--base REF] [--dry-run]   # affected test files + smoke (base: --base, $MF_BASE, else state.json branch)
+  gate release [--jobs N] [--dry-run]     # the full suite, once, sharded; without `gate.list` the state.json `checks`
+  gate times   [--top N]                  # the last runs and the slowest test files
+
+Settings, state.json `gate` (all optional but `list` and `run` for sharding):
+  list      shell command printing the project's test files, one per line (e.g. `git ls-files 'tests/test_*.py'`)
+  run       command for one shard; `{files}` becomes the shard's files, shell-quoted (e.g. `pytest -q {files}`)
+  setup     command run once before the shards (shared build, fixtures, browsers); its output is in the log
+  smoke     test files or globs every ticket check runs (keep it to a few minutes)
+  jobs      workers, "auto" (default: the number of cores) or a number
+  load_cap  no new shard starts while the 1-minute load is at or above this (default: the number of cores)
+  min_shard_seconds  short files are packed together until a shard lasts this long (default 30)
+  ticket_budget_minutes 10, release_budget_minutes 20: over budget -> a `WARN gate:` line with the slowest files
+Every shard gets MF_SHARD, MF_SHARDS, MF_JOBS (cores per worker, for the test runner's own workers) and
+MF_GATE_CACHE (one directory shared by every shard and every run: point the runner's cache there).
+Records: <repo>/.maxxfactory/gate/runs.jsonl (one line per run), durations.json (seconds per test file),
+logs/<mode>-<time>/ (one log per shard). Exit 0 pass, 1 a test failed, 2 not configured or bad usage.
+"""
+import concurrent.futures as cf, fnmatch, json, os, re, shlex, subprocess, sys, threading, time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import autopilot_lib as lib
+
+DEFAULTS = {'list': '', 'run': '', 'setup': '', 'smoke': [], 'jobs': 'auto', 'load_cap': 0, 'min_shard_seconds': 30,
+            'ticket_budget_minutes': 10, 'release_budget_minutes': 20}
+GENERIC_STEMS = {'index', 'main', '__init__', 'init', 'mod', 'lib', 'utils', 'util', 'types', 'test', 'tests',
+                 'conftest', 'setup', 'config', 'readme', 'package', 'app'}
+TEST_PATH = re.compile(r'(^|/)(tests?|__tests__|spec)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*$|_test\.[^/]+$')
+
+
+def cores():
+    return os.cpu_count() or 2
+
+
+def conf(st):
+    c = dict(DEFAULTS, **(st.get('gate') or {}))
+    c['jobs'] = cores() if str(c['jobs']) in ('', 'auto', '0') else max(1, int(c['jobs']))
+    c['load_cap'] = float(c['load_cap'] or cores())
+    return c
+
+
+def gdir(repo, *parts):
+    d = lib.pdir(repo, 'gate')
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, *parts)
+
+
+def read(path):
+    try:
+        return lib.read_json(path) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_durations(repo):
+    return read(gdir(repo, 'durations.json'))
+
+
+def save_durations(repo, observed):
+    """Exponential mean per test file: one slow run does not reorder the schedule for good."""
+    p = gdir(repo, 'durations.json')
+    with lib.locked(p):
+        d = read(p)
+        for f, s in observed.items():
+            d[f] = round(s if f not in d else 0.5 * d[f] + 0.5 * s, 1)
+        lib.write_json_atomic(p, d)
+
+
+def fmt(s):
+    s = int(round(s))
+    return '%dm%02ds' % (s // 60, s % 60) if s >= 60 else '%ds' % s
+
+
+def sh(cmd, cwd):
+    return subprocess.run(['bash', '-c', cmd], cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+
+def test_files(c, cwd):
+    p = sh(c['list'], cwd)
+    if p.returncode:
+        sys.exit('gate: `%s` failed (rc=%s): %s' % (c['list'], p.returncode, (p.stderr or p.stdout)[-300:]))
+    return list(dict.fromkeys(x.strip() for x in p.stdout.splitlines() if x.strip()))
+
+
+def changed_files(cwd, base):
+    names = []
+    mb = lib.git(cwd, 'merge-base', base, 'HEAD').stdout.strip() if base else ''
+    if mb:
+        names += lib.git(cwd, 'diff', '--name-only', mb).stdout.splitlines()
+    names += lib.git(cwd, 'diff', '--name-only', 'HEAD').stdout.splitlines()
+    names += lib.git(cwd, 'ls-files', '-o', '--exclude-standard').stdout.splitlines()
+    return sorted({n.strip() for n in names if n.strip() and not n.startswith(lib.IGNORE_PREFIXES)})
+
+
+def stem(path):
+    b = os.path.basename(path).lower()
+    b = re.sub(r'^test_|(_test|\.test|\.spec)?\.[^.]+$', '', b)
+    return re.sub(r'\.[^.]+$', '', b)
+
+
+def affected(files, changed, smoke):
+    """Test files that a change reaches: the changed test files themselves, the test files named after a changed
+    source file (its stem, 3 characters or more, not a generic name such as index or utils), and the smoke set."""
+    fs = set(files)
+    picked = [f for f in changed if f in fs]
+    stems = {stem(f) for f in changed if not TEST_PATH.search(f)}
+    stems = {s for s in stems if len(s) >= 3 and s not in GENERIC_STEMS}
+    for f in files:
+        low = f.lower()
+        if any(re.search(r'(^|[/_.-])%s([/_.-]|$)' % re.escape(s), low) for s in stems):
+            picked.append(f)
+    for g in smoke or []:
+        picked += [f for f in files if f == g or fnmatch.fnmatch(f, g)]
+    return list(dict.fromkeys(picked))
+
+
+def shards_of(files, durations, min_s):
+    """Longest-first: a file at or above `min_s` seconds is a shard of its own, shorter ones are packed together
+    until a shard reaches `min_s`. A file never timed counts as the slowest known one (at least `min_s`): it starts
+    early and alone, so its first run times it exactly."""
+    known = [durations[f] for f in files if f in durations]
+    default = max(known + [float(min_s)])
+    est = {f: float(durations.get(f, default)) for f in files}
+    shards, cur, cur_s = [], [], 0.0
+    for f in sorted(files, key=lambda x: -est[x]):
+        if est[f] >= min_s:
+            shards.append(([f], est[f]))
+            continue
+        cur.append(f); cur_s += est[f]
+        if cur_s >= min_s:
+            shards.append((cur, cur_s)); cur, cur_s = [], 0.0
+    if cur:
+        shards.append((cur, cur_s))
+    return sorted(shards, key=lambda s: -s[1]), est
+
+
+def run_shards(repo, cwd, c, files, mode, durations, fail_fast, logdir):
+    shards, est = shards_of(files, durations, float(c['min_shard_seconds']))
+    workers = max(1, min(c['jobs'], len(shards)))
+    inner = max(1, cores() // workers)
+    cache = gdir(repo, 'cache')
+    os.makedirs(cache, exist_ok=True)
+    print('gate: %s %d test file(s) in %d shard(s), %d worker(s), load cap %.0f (%d cores)'
+          % (mode, len(files), len(shards), workers, c['load_cap'], cores()), flush=True)
+    lock, stop, running = threading.Lock(), threading.Event(), [0]
+
+    def one(i, fs):
+        while True:  # the load cap: one shard always runs, the others wait while the machine is saturated
+            with lock:
+                if stop.is_set():
+                    return i, fs, None, 0.0
+                if running[0] == 0 or os.getloadavg()[0] < c['load_cap']:
+                    running[0] += 1
+                    break
+            time.sleep(2)
+        lp = os.path.join(logdir, 'shard-%03d.log' % i)
+        t0 = time.time()
+        try:
+            with open(lp, 'w') as lf:
+                rc = subprocess.run(['bash', '-c', c['run'].replace('{files}', ' '.join(shlex.quote(f) for f in fs))],
+                                    cwd=cwd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    env=dict(os.environ, MF_SHARD=str(i), MF_SHARDS=str(len(shards)), MF_JOBS=str(inner),
+                                             MF_GATE_CACHE=cache)).returncode
+        finally:
+            with lock:
+                running[0] -= 1
+        if rc and fail_fast:
+            stop.set()
+        return i, fs, rc, time.time() - t0
+
+    results = []
+    with cf.ThreadPoolExecutor(workers) as ex:
+        for fut in cf.as_completed([ex.submit(one, i, fs) for i, (fs, _) in enumerate(shards)]):
+            results.append(fut.result())
+    observed = {}
+    for i, fs, rc, secs in results:
+        if rc is None:
+            continue
+        tot = sum(est[f] for f in fs) or 1.0
+        for f in fs:
+            observed[f] = secs * est[f] / tot
+    save_durations(repo, observed)
+    failed = [(i, fs, rc) for i, fs, rc, _ in sorted(results) if rc]
+    skipped = sum(1 for r in results if r[2] is None)
+    for i, fs, rc in failed:
+        lp = os.path.join(logdir, 'shard-%03d.log' % i)
+        tail = open(lp, errors='ignore').read().splitlines()[-60:]
+        print('\n--- FAILED shard %d (rc=%s): %s\n%s' % (i, rc, ' '.join(fs[:10]) + (' ...' if len(fs) > 10 else ''), '\n'.join(tail)))
+    if skipped:
+        print('gate: %d shard(s) not started after the first failure' % skipped)
+    return not failed, observed, len(shards), workers
+
+
+def run_commands(cwd, cmds, logdir):
+    """No `gate.list`: the project's checks, once, in order, with MF_JOBS set to every core."""
+    ok, timing = True, []
+    for k, cmd in enumerate(cmds):
+        lp = os.path.join(logdir, 'check-%d.log' % k)
+        t0 = time.time()
+        with open(lp, 'w') as lf:
+            rc = subprocess.run(['bash', '-c', cmd], cwd=cwd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                env=dict(os.environ, MF_JOBS=str(cores()))).returncode
+        timing.append((cmd, time.time() - t0))
+        print('gate: `%s` %s in %s' % (cmd, 'ok' if rc == 0 else 'FAILED rc=%s' % rc, fmt(timing[-1][1])), flush=True)
+        if rc:
+            print('\n'.join(open(lp, errors='ignore').read().splitlines()[-60:]))
+            ok = False
+            break
+    return ok, timing
+
+
+def warn_budget(mode, wall, budget_min, slow):
+    if wall <= budget_min * 60:
+        return
+    names = ', '.join('%s %s' % (f, fmt(s)) for f, s in slow[:5]) or 'see .maxxfactory/gate/logs'
+    if mode == 'ticket':
+        print('WARN gate: ticket check took %s, over its %d min budget: run only the tests of what the ticket touched '
+              '(state.json gate.smoke smaller, slow files split or condensed); slowest: %s' % (fmt(wall), budget_min, names))
+    else:
+        print('WARN gate: release gate took %s, over its %d min budget: split the slowest files so shards balance, '
+              'condense near-duplicate tests (parametrize), share fixtures through gate.setup; slowest: %s'
+              % (fmt(wall), budget_min, names))
+
+
+def record(repo, entry):
+    with open(gdir(repo, 'runs.jsonl'), 'a') as f:
+        f.write(json.dumps(entry) + '\n')
+
+
+def cmd_gate(mode, a):
+    repo = lib.find_repo()
+    cwd = os.getcwd()
+    st = lib.load_state(repo)
+    c = conf(st)
+    if '--jobs' in a:
+        c['jobs'] = max(1, int(a[a.index('--jobs') + 1]))
+    dry = '--dry-run' in a
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    logdir = gdir(repo, 'logs', '%s-%s' % (mode, stamp))
+    t0 = time.time()
+    budget = int(c['%s_budget_minutes' % mode])
+    if not (c['list'] and c['run']):
+        if mode == 'ticket':
+            print('gate: state.json `gate.list` and `gate.run` are not set: a ticket check cannot pick its tests. Set them '
+                  '(see `gate -h`), or give the project a `checks_fast` of the tests of what each ticket touches.')
+            sys.exit(2)
+        cmds = list(st.get('checks') or [])
+        if not cmds:
+            print('gate: no `gate` settings and no state.json `checks`: nothing to run'); sys.exit(2)
+        print('gate: no `gate.list`/`gate.run`: the full checks run once, unsharded (MF_JOBS=%d); set them to shard' % cores())
+        if dry:
+            print('\n'.join(cmds)); return 0
+        os.makedirs(logdir, exist_ok=True)
+        ok, timing = run_commands(cwd, cmds, logdir)
+        wall = time.time() - t0
+        record(repo, {'at': lib.now().isoformat(), 'mode': mode, 'wall': round(wall, 1), 'ok': ok, 'sharded': False,
+                      'checks': [[cmd, round(s, 1)] for cmd, s in timing]})
+        print('gate: %s %s in %s' % (mode, 'PASS' if ok else 'FAIL', fmt(wall)))
+        warn_budget(mode, wall, budget, sorted(timing, key=lambda x: -x[1]))
+        return 0 if ok else 1
+    files = test_files(c, cwd)
+    if mode == 'ticket':
+        base = a[a.index('--base') + 1] if '--base' in a else (os.environ.get('MF_BASE') or st.get('branch') or '')
+        changed = changed_files(cwd, base)
+        files = affected(files, changed, c['smoke'])
+        print('gate: ticket: %d changed file(s) against %s -> %d test file(s)' % (len(changed), base or 'HEAD', len(files)))
+    durations = load_durations(repo)
+    if dry:
+        shards, est = shards_of(files, durations, float(c['min_shard_seconds']))
+        for fs, s in shards:
+            print('%6.0fs  %s' % (s, ' '.join(fs)))
+        return 0
+    if not files:
+        print('gate: %s: no test file to run' % mode); return 0
+    os.makedirs(logdir, exist_ok=True)
+    if c['setup']:
+        s0 = time.time()
+        with open(os.path.join(logdir, 'setup.log'), 'w') as lf:
+            rc = subprocess.run(['bash', '-c', c['setup']], cwd=cwd, stdout=lf, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=dict(os.environ, MF_GATE_CACHE=gdir(repo, 'cache'), MF_JOBS=str(cores()))).returncode
+        print('gate: setup %s in %s' % ('ok' if rc == 0 else 'FAILED rc=%s' % rc, fmt(time.time() - s0)), flush=True)
+        if rc:
+            print('\n'.join(open(os.path.join(logdir, 'setup.log'), errors='ignore').read().splitlines()[-60:]))
+            return 1
+    ok, observed, nshards, workers = run_shards(repo, cwd, c, files, mode, durations, mode == 'ticket', logdir)
+    wall = time.time() - t0
+    slow = sorted(observed.items(), key=lambda x: -x[1])
+    record(repo, {'at': lib.now().isoformat(), 'mode': mode, 'wall': round(wall, 1), 'ok': ok, 'sharded': True,
+                  'files': len(files), 'shards': nshards, 'workers': workers,
+                  'slowest': [[f, round(s, 1)] for f, s in slow[:10]]})
+    print('gate: %s %s in %s (%d file(s), %d shard(s), %d worker(s)); slowest: %s'
+          % (mode, 'PASS' if ok else 'FAIL', fmt(wall), len(files), nshards, workers,
+             ', '.join('%s %s' % (f, fmt(s)) for f, s in slow[:3]) or '-'))
+    warn_budget(mode, wall, budget, slow)
+    return 0 if ok else 1
+
+
+def cmd_times(a):
+    repo = lib.find_repo()
+    top = int(a[a.index('--top') + 1]) if '--top' in a else 10
+    runs = []
+    p = gdir(repo, 'runs.jsonl')
+    if os.path.exists(p):
+        runs = [json.loads(x) for x in open(p) if x.strip()]
+    for r in runs[-top:]:
+        print('%s %-7s %-4s %s%s' % (r['at'][:16], r['mode'], 'ok' if r.get('ok') else 'FAIL', fmt(r['wall']),
+                                     (' %s files, %s shards, %s workers' % (r.get('files'), r.get('shards'), r.get('workers'))) if r.get('sharded') else ''))
+    d = sorted(load_durations(repo).items(), key=lambda x: -x[1])[:top]
+    if d:
+        print('slowest test files:')
+        for f, s in d:
+            print('  %8s  %s' % (fmt(s), f))
+    return 0
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help') or a[0] not in ('ticket', 'release', 'times'):
+        print(__doc__); return 0 if a and a[0] in ('-h', '--help') else 2
+    if a[0] == 'times':
+        return cmd_times(a[1:])
+    return cmd_gate(a[0], a[1:])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

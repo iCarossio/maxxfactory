@@ -6,6 +6,7 @@
   "push": false,
   "trailer": "",
   "checks": [],
+  "checks_fast": [],
   "context_files": [
     "AGENTS.md",
     "PLAN.md"

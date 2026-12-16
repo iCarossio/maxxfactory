@@ -51,6 +51,8 @@
       "Bash(~/.claude/skills/maxxfactory-run/bin/permit *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/permit *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/pipeline *)",
+      "Bash(~/.claude/skills/maxxfactory-run/bin/gate *)",
+      "Bash({HOME}/.claude/skills/maxxfactory-run/bin/gate *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/pipeline *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/premortem *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/premortem *)",

@@ -39,11 +39,14 @@ title = T.splitlines()[0].lstrip('# ').strip()
 body = '\n'.join(T.splitlines()[1:])
 m = re.search(r'^CHECKS:(.*)$', T, re.M)
 checks = (m.group(1).strip() if m else '') or ' && '.join(S.get('checks', [])) or 'the verification steps in the acceptance criteria'
-# Two-level checks: implementers run the fast checks; the pipeline runs the full ones once the review approves.
+# Two-level checks: implementers run the fast checks; the full suite runs once per release (rule 2026-12-17), or once
+# per approved ticket with the opt-in state.json pipeline.final_per_ticket.
 mf = re.search(r'^CHECKS_FAST:(.*)$', T, re.M)
 fast = (mf.group(1).strip() if mf else '') or ' && '.join(S.get('checks_fast') or [])
 if fast:
-    checks = '%s (fast checks; the pipeline runs the full suite `%s` after the review approves)' % (fast, checks)
+    per_ticket = bool((S.get('pipeline') or {}).get('final_per_ticket')) and not (S.get('pipeline') or {}).get('skip_final')
+    checks = '%s (fast checks; the pipeline runs the full suite `%s` %s)' % (
+        fast, checks, 'after the review approves' if per_ticket else 'once per release, never per ticket')
 acc = re.search(r'\*\*Acceptance\*\*(.*)', body, re.S)
 acc = acc.group(1).strip() if acc else 'see ticket'
 tpl = template({'impl': 'implement.md', 'review': 'review.md', 'plan': 'plan-review.md', 'diag': 'diagnose.md'}[kind])

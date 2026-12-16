@@ -187,7 +187,7 @@ What the runtime does now: `pipeline run` runs the worktree garbage collection e
 - A worktree created by `auto_start` has no `.env` (it is gitignored). Until the pipeline copies it by itself, the project `setup` step must copy it (`cp -n <repo>/.env .env`). An implementer without it writes its own from `.env.example`.
 - `pipeline fix` on a ticket that was on hold does not rebase first: the implementer then works on a stale tree and reports itself blocked on files another ticket already changed. Run `rebase-wt` before dispatching such a round.
 - An empty round after an environment failure is correct, not a stall: reset `round`, clear `tree`/`empty_retry`, and send the ticket back to checks.
-- Two full suites at once on 16 cores (load 37-41) fail browser and container tests that pass alone. Keep `max_full_jobs` at 1 on one machine, and rerun the failing tests alone before sending an approved ticket back.
+- Two full suites at once on 16 cores (load 37-41) fail browser and container tests that pass alone. Keep `max_full_jobs` at 1 on one machine, and rerun the failing tests alone before sending an approved ticket back. Since 2026-12-17 no full suite runs per ticket at all (see "Runs take hours per ticket"); the release gate shards one suite under a load cap.
 - Test runs rewrite tracked screenshots of other tickets and add `.next-dev-smoke` entries to `web/tsconfig.json`: restore them before a merge.
 
 ## QA run killed by the coordinator's own PLAN.md edits (2026-11-21)
@@ -403,3 +403,13 @@ Cause: `remote start` built the coordinator's command from the adapter's full-ac
 What the runtime does now: `remote start <repo> --account <login dir>` (`~/.claude-b`, `~` or an absolute path) sets the adapter's `account_env` (`CLAUDE_CONFIG_DIR`) for the coordinator, after checking that the directory exists there; a relative path is refused. A session that already runs is left as it is, and the command says that `--account` was not applied (`remote stop` first). Without `--account`, nothing changes.
 
 Running projects: nothing to do. A coordinator started by hand keeps running; the next `remote start` can name the login.
+
+## Runs take hours per ticket; a release slips a day on test time
+
+**The full suite ran per ticket and the suites grew without a budget (2026-12-17).** On a content site with about 3,000 tests the full gate took close to 3 hours; single check commands took 35 to 48 minutes; the test runner was capped at 4 workers on a 32-core server. On another project every ticket paid a full ~3 h check after its review approved, and a release moved by a day. Causes: the two-level checks still ran the full suite once per approved ticket (stage `final`), a project without `checks_fast` ran it every round, nothing measured how long checks took, and planners, pre-mortems and reviewers kept adding tests and guardrails with no cost attached.
+
+What the runtime does now:
+- A ticket runs its own checks only (`checks_fast`: the tests of what it touched plus a smoke set, about 10 minutes; `bin/gate ticket` picks them). The pipeline approves on them; stage `final` runs the full suite only with the opt-in `pipeline.final_per_ticket`.
+- The full suite runs once per release: `bin/gate release` shards it longest-first over every core, holds new shards while the load is above the cap, runs one shared setup and gives every shard one shared cache directory (`MF_GATE_CACHE`) and its share of cores (`MF_JOBS`).
+- Durations are recorded (`pipeline/timings.jsonl`, `CHECK_TIME` marks, `gate/runs.jsonl`, `gate/durations.json`). Over budget (10 min a ticket check, 20 min a release gate): a `SLOW:` line in `pipeline status` or a `WARN gate:` line naming the slowest files to split or condense.
+- Prompts: implementers add the fewest tests that pin the change, parametrized; reviewers report test bloat as `major`; plan reviews and pre-mortems treat a guardrail that only adds tests or checks as `hardening` unless it names the production harm it prevents. Plans carry an execution-time budget and take the fastest safe lane by default. Production protections (publish safety, secrets, no force push, no skipped hooks) are unchanged.

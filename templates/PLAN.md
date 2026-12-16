@@ -40,6 +40,20 @@ Confirmed by the owner at intake (verbatim), from `bin/run-model pool <role>`:
 
 Draws inside a tier are weighted by the remaining total usage of each subscription (credit left x plan capacity).
 
+## Execution-time budget
+
+A run optimizes for wall time: the fastest lane that is safe is the default (Express or Direct for a small change with
+no risk flag, Full only for a declared risk), and every check has a budget. `bin/gate times` shows the real figures.
+
+| Check | Command | Budget | Measured |
+|---|---|---|---|
+| Per ticket, every round: the tests of what it touches + smoke (`checks_fast`) | `<bin>/gate ticket` | <= 10 min | <m min> |
+| Per release, once: the full suite, sharded at high concurrency | `<bin>/gate release` | <= 20 min | <m min> |
+
+Test budget: new tests proportional to the change (a few per behaviour changed), parametrized rather than copied; no bulk
+or near-duplicate tests. A precaution that slows the run (an extra suite, a sign-off, a wait) names the production harm
+it prevents, or it is dropped.
+
 ## Non-goals
 - <what is explicitly out of scope, so reviewers do not ask for it>
 

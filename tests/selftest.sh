@@ -1441,6 +1441,7 @@ TICK; rm $PLD/impl.mode $PLD/impl.status
 check "fix round empty twice -> triage" "$(ST Q-5)" "2 triage"
 $H/bin/state del inflight.Q-5 >/dev/null; rm -f $W5Q/q5.txt
 $H/bin/state set checks_fast '["test ! -e FASTFAIL"]' >/dev/null; $H/bin/state set checks '["test ! -e FULLFAIL"]' >/dev/null
+$H/bin/state set pipeline.final_per_ticket true >/dev/null  # opt-in: the full suite once per approved ticket (default since 2026-12-17: once per release)
 W3Q=$SCR/prepo-wt/Q-3; $PL start Q-3 >/dev/null 2>&1
 check "two-level checks: the implementer brief names the fast checks and leaves the full suite to the pipeline" "$(grep -c 'test ! -e FASTFAIL (fast checks; the pipeline runs the full suite `test ! -e FULLFAIL`' $PR/.autopilot/briefs/Q-3-impl-1.md)" "1"
 touch $W3Q/FULLFAIL; echo 0 > $PLD/review.rcs; TICK; TICK
@@ -1449,6 +1450,15 @@ TICK; TICK
 check "full checks fail -> fix round 2 with their output" "$(ST Q-3) $(grep -c 'checks failed (rc=1 .test ! -e FULLFAIL.)' $O/Q-3-fix-2.md) $(grep -c 'run the failing' $O/Q-3-fix-2.md)" "2 implement 1 1"
 rm $W3Q/FULLFAIL; echo 0 > $PLD/review.rcs; TICK; TICK; TICK; TICK
 check "full checks pass -> approved" "$(ST Q-3) $(grep -c '^Q-3 r2$' $PR/.autopilot/pipeline/approved.txt) $(grep -c '^@@pipeline CHECK test ! -e FULLFAIL' $PR/.autopilot/pipeline/Q-3-2.final)" "2 approved 1 1"
+# Rule (2026-12-17): by default a ticket never runs the full suite: approved on its fast checks; check times recorded
+$H/bin/state set pipeline.final_per_ticket false >/dev/null; QT Q-13 src/Q-13.ts; printf 'CHECKS_FAST: sleep 1 && test ! -e FASTFAIL\n' >> .autopilot/tickets/Q-13.md
+W13=$SCR/prepo-wt/Q-13; git worktree add -q -b autopilot/Q-13 $W13 HEAD; $PL start Q-13 >/dev/null 2>&1; touch $W13/FULLFAIL; echo 0 > $PLD/review.rcs; TICK; TICK; TICK
+check "default: fast checks + review -> approved, no full-suite run per ticket; brief says once per release" "$(ST Q-13) $(grep -c '^Q-13 r1$' $PR/.autopilot/pipeline/approved.txt) $(test -e $PR/.autopilot/pipeline/Q-13-1.final && echo final || echo nofinal) $(grep -c 'once per release, never per ticket' $PR/.autopilot/briefs/Q-13-impl-1.md)" "1 approved 1 nofinal 1"
+check "check durations recorded: CHECK_TIME mark and pipeline/timings.jsonl" "$(grep -c '^@@pipeline CHECK_TIME [0-9]* sleep 1' $PR/.autopilot/pipeline/Q-13-1.check) $(grep -c '\"ticket\": \"Q-13\"' $PR/.autopilot/pipeline/timings.jsonl)" "1 1"
+$H/bin/state set pipeline.ticket_check_budget_minutes 0 >/dev/null
+check "a ticket over its check budget gets a SLOW line in pipeline status" "$($PL status | grep -c '^SLOW: Q-13 r1 checks took')" "1"
+$H/bin/state set pipeline.ticket_check_budget_minutes 10 >/dev/null; $H/bin/state del inflight.Q-13 >/dev/null; rm -f $W13/FULLFAIL
+grep -v '^Q-13 ' $PR/.autopilot/pipeline/approved.txt > $SCR/appr.tmp; cat $SCR/appr.tmp > $PR/.autopilot/pipeline/approved.txt
 $H/bin/state del checks_fast >/dev/null
 W4Q=$SCR/prepo-wt/Q-4; echo q4 > $W4Q/q4.txt
 $H/bin/state set inflight.Q-4 "{\"wt\": \"$W4Q\", \"round\": 4, \"stage\": \"review\", \"stage_at\": \"2020-01-01T00:00:00+00:00\", \"nfind\": 3}" >/dev/null
@@ -1633,6 +1643,19 @@ FX=$SCR/code/fresh; mkdir -p $FX
 check "a new project lives in .maxxfactory/" "$(python3 -c "import sys;sys.path.insert(0,'$H/bin');import autopilot_lib as l;print(l.pdir('$FX','state.json'))")" "$FX/.maxxfactory/state.json"
 check "the project directory is reserved for implementers, old and new name" "$(grep -c "maxxfactory|autopilot|git" $H/bin/pipeline)" "1"
 cd $SCR
+# ---------- gate (2026-12-17): ticket = affected tests + smoke; release = full suite once, sharded longest-first ----------
+GT=$SCR/gate/repo; mkdir -p $GT/tests $GT/src $GT/.maxxfactory && cd $GT && git init -q -b main
+for n in alpha beta gamma delta; do printf 'echo %s\n' $n > tests/test_$n.sh; done; echo 'sleep 1' >> tests/test_delta.sh; echo x > src/beta.py
+printf '{"branch": "main", "checks": ["true"], "gate": {"list": "ls tests/*.sh", "run": "for f in {files}; do bash $f || exit 1; done; echo \\"S=$MF_SHARD/$MF_SHARDS C=${MF_GATE_CACHE:+set}\\"", "smoke": ["tests/test_alpha.sh"], "jobs": 2, "load_cap": 100000, "min_shard_seconds": 1, "release_budget_minutes": 0}}' > .maxxfactory/state.json
+git add -A && git -c user.email=t@t -c user.name=t commit -qm init && git checkout -qb t1 && echo y >> src/beta.py
+OUT=$($H/bin/gate ticket 2>&1); check "gate ticket: the test of the changed source file plus the smoke set, never the full suite" "$? $(echo "$OUT" | grep -c '1 changed file(s) against main -> 2 test file(s)') $(echo "$OUT" | grep -c 'ticket PASS')" "0 1 1"
+OUT=$($H/bin/gate release 2>&1); check "gate release: every file once, sharded, times recorded, WARN over budget" "$? $(echo "$OUT" | grep -c 'release PASS .*4 file(s)') $(echo "$OUT" | grep -c '^WARN gate: release gate took') $(python3 -c "import json;print(len(json.load(open('.maxxfactory/gate/durations.json'))))") $(grep -c '"mode": "release"' .maxxfactory/gate/runs.jsonl) $(cat .maxxfactory/gate/logs/release-*/shard-*.log | grep -c 'C=set')" "0 1 1 4 1 $(ls .maxxfactory/gate/logs/release-*/shard-*.log | wc -l | tr -d ' ')"
+check "gate: longest-first, the slow file starts first in its own shard" "$($H/bin/gate release --dry-run | head -1 | grep -c 'tests/test_delta.sh$')" "1"
+echo 'exit 3' >> tests/test_gamma.sh; OUT=$($H/bin/gate release 2>&1); check "gate release: a failing shard fails the gate with its log tail" "$? $(echo "$OUT" | grep -c 'FAILED shard .*test_gamma')" "1 1"
+git checkout -q tests; python3 -c "import json;p='.maxxfactory/state.json';d=json.load(open(p));d.pop('gate');json.dump(d,open(p,'w'))"
+OUT=$($H/bin/gate release 2>&1); check "gate release without gate settings: the full checks once, unsharded, timed" "$? $(echo "$OUT" | grep -c 'unsharded') $(echo "$OUT" | grep -c 'release PASS')" "0 1 1"
+OUT=$($H/bin/gate ticket 2>&1); check "gate ticket without gate settings: refused (exit 2), never the full suite" "$? $(echo "$OUT" | grep -c 'cannot pick its tests')" "2 1"
+cd $H
 # ---------- leak: nothing private in a change to the runtime ----------
 LR=$SCR/leakrepo; mkdir -p $LR && cd $LR && git init -q && echo ok > a.md && git add -A && git -c user.email=t@t -c user.name=t commit -qm init
 mkdir -p $SCR/leakcfg; LK() { AUTOPILOT_CONFIG_DIR=$SCR/leakcfg LEAK_REPO=$LR LEAK_USER=zzuser LEAK_USER_NAME="Zed Zedson" LEAK_USER_EMAIL=zed@example.com $H/bin/leak "$@"; }
@@ -1695,7 +1718,7 @@ printf '1\n1\n1\n' > $PLD/review.rcs; for i in 1 2 3; do TICK; done
 check "Express ticket: two reviewers at once from the Tier 1 express pool; a fix round stays Tier 1" "$(grep -c '^S-3 r1 k=2 POOL=express_review$' $PLD/review2.log) $(grep 'S-3-impl-2.md' $PLD/rm.log | tail -1 | grep -c -- '--role express_implement$')" "1 1"
 $H/bin/state set lanes '{"S-3": "express", "S-6": "direct"}' >/dev/null; $H/bin/state set inflight '{}' >/dev/null; QT S-6 src/z.ts
 : > $PLD/review2.log; $PL wt S-6 >/dev/null 2>&1; OUT=$($PL start S-6 2>&1); printf '1\n' > $PLD/review.rcs; for i in 1 2 3 4 5; do TICK; done
-check "Direct lane: a Tier 1 implementer, ONE review by one reviewer, the fix is not reviewed again: the checks decide" "$(echo "$OUT" | grep -c '(Direct lane)') $(grep -c 'S-6-impl-[12].md .*--role express_implement' $PLD/rm.log) $(grep -c '^S-6 r1 k=1 POOL=express_review$' $PLD/review2.log) $(grep -c '^S-6 ' $PLD/review2.log) $(ST S-6) $(grep -c 'S-6 r2: direct lane, review already given -> full checks decide' $SK/.autopilot/pipeline/pipeline.log)" "1 2 1 1 2 approved 1"
+check "Direct lane: a Tier 1 implementer, ONE review by one reviewer, the fix is not reviewed again: the checks decide" "$(echo "$OUT" | grep -c '(Direct lane)') $(grep -c 'S-6-impl-[12].md .*--role express_implement' $PLD/rm.log) $(grep -c '^S-6 r1 k=1 POOL=express_review$' $PLD/review2.log) $(grep -c '^S-6 ' $PLD/review2.log) $(ST S-6) $(grep -c 'S-6 r2: direct lane, review already given -> the checks decide' $SK/.autopilot/pipeline/pipeline.log)" "1 2 1 1 2 approved 1"
 RW=$SCR/rbrepo; mkdir -p $RW && cd $RW && git init -q && echo base > a.txt && git add -A && git -c user.email=t@t -c user.name=t commit -qm init && RWB=$(git branch --show-current)
 git worktree add -q -b t1 $SCR/rbrepo-t1 HEAD; (cd $SCR/rbrepo-t1 && echo blocker-v1 > p.txt && git add -A && git -c user.email=t@t -c user.name=t commit -qm "maxxfactory-stack P-1 r1" && echo mine > own.txt)
 echo blocker-final > p.txt && git add -A && git -c user.email=t@t -c user.name=t commit -qm "feat: p [P-1]"

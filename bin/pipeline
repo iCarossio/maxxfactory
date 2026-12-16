@@ -39,9 +39,10 @@ bin/review), and the pipeline's own bookkeeping (`tries`, `merges`, `why`, `stuc
   review     the checks (ticket `CHECKS:` line, else state.json `checks`), then one bin/review run, in the background;
              progress in .maxxfactory/pipeline/<ISSUE>-<n>.check. Check failed or changes -> fix round <n+1>;
              approve -> approved; no verdict -> the review again (`review_retries`), then stuck.
-  final      two-level checks only (state.json `checks_fast` or a ticket `CHECKS_FAST:` line): each round runs the fast
-             checks before its review; once the review approves, the full checks run here, once, `max_full_jobs` at a
-             time (progress in .maxxfactory/pipeline/<ISSUE>-<n>.final). Pass -> approved; fail -> fix round.
+  final      the checks of a stacked ticket once its stack commit is dropped (the ticket checks), or, with the opt-in
+             `final_per_ticket`, the full checks once per approved ticket, `max_full_jobs` at a time (progress in
+             .maxxfactory/pipeline/<ISSUE>-<n>.final). Pass -> approved; fail -> fix round. Rule (2026-12-17): a ticket
+             never runs the full suite by default; the release runs it once (`bin/gate release`, sharded).
   approved   listed in .maxxfactory/pipeline/approved.txt (`<ISSUE> r<n>`) until `pipeline merge` takes it; with
              `auto_merge` the loop merges it itself (subject `<merge_prefix>: <ticket title> [<ISSUE>]`), logged in
              .maxxfactory/pipeline/merged.txt.
@@ -93,7 +94,7 @@ Express review fallback (2026-12-05): when no Tier 1 reviewer is eligible for an
 gives the round to the Standard review at once (one Tier 2 code reviewer, never an implementer's model), see bin/review.
 Settings: state.json `pipeline` {interval 60, max_jobs 3, max_rounds 5, max_rounds_hard 8, max_merges 3,
 review_retries 3, impl_retries 3, retry_minutes 10, check_timeout_minutes 60, check_silence_minutes 25, max_full_jobs 2,
-auto_merge false, auto_start false, target_inflight 0, setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20}. With the worktree garbage
+final_per_ticket false, ticket_check_budget_minutes 10, auto_merge false, auto_start false, target_inflight 0, setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20}. With the worktree garbage
 collection (`gc_minutes`) the loop also runs the `bin/ci` check: a CI run on a push of the draft project branch is a CRITICAL alert. Log: .maxxfactory/pipeline/pipeline.log.
 Tests: PIPELINE_SYNC=1 runs every dispatch in the foreground; PIPELINE_RUN_MODEL, PIPELINE_REVIEW, PIPELINE_FINISH
 (any bin script name) replace that script.
@@ -112,6 +113,12 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             'target_inflight': 0,     # 0: 2 x max_jobs
             'setup': '',              # command run in a new worktree before round 1 (e.g. `npm ci --prefer-offline`)
             'max_full_jobs': 2,       # full check suites at once (two-level checks), on top of max_jobs
+            # Rule (2026-12-17): runs optimize for wall time. A ticket runs its own checks (the fast ones: the tests of
+            # what it touched and a smoke set); the full suite runs once per release (`bin/gate release`), never per
+            # ticket, unless the owner opts in here. Every check's duration is recorded (pipeline/timings.jsonl) and a
+            # ticket whose checks take longer than the budget gets a `SLOW:` line in `pipeline status`.
+            'final_per_ticket': False,
+            'ticket_check_budget_minutes': 10,
             'max_rounds_hard': 8,     # past max_rounds a review that keeps converging (fewer findings) goes on, up to here
             'merge_prefix': 'feat',   # subject of an automatic merge: `<prefix>: <ticket title> [<ISSUE>]`
             'gc_minutes': 60,         # worktree garbage collection (bin/gc) every N minutes; 0: never
@@ -314,9 +321,9 @@ def checks_of(st, t):
 
 def fast_checks_of(st, t):
     """Two-level checks: the per-round checks (ticket `CHECKS_FAST:`, else state.json `checks_fast`), or None when the
-    project has none (then every round runs the full checks, as before). With fast checks, each round runs them before
-    its review, and the full checks run once, after the review approves (stage `final`), `max_full_jobs` at a time:
-    on 2026-11-20 ten full suites (unit + build + e2e, 25 min each) ran at once on one machine and unrelated tests
+    project has none (then every round runs the full checks, and `pipeline status` says so). With fast checks, each
+    round runs them before its review; the full checks run once per release (`bin/gate release`), or once per approved
+    ticket with the opt-in `final_per_ticket` (stage `final`, `max_full_jobs` at a time): on 2026-11-20 ten full suites (unit + build + e2e, 25 min each) ran at once on one machine and unrelated tests
     timed out, sending tickets to triage for failures that were not theirs."""
     line = shell_line(t, 'CHECKS_FAST')
     if line:
@@ -329,12 +336,20 @@ def round_checks(st, t):
     return fast if fast is not None else checks_of(st, t)
 
 
+def final_per_ticket(st):
+    """The opt-in of the old behaviour: the full checks once per approved ticket (stage `final`). `skip_final` (an
+    older opt-out) still turns it off."""
+    p = st.get('pipeline') or {}
+    return bool(p.get('final_per_ticket')) and not p.get('skip_final')
+
+
 def final_rule(st, t):
     fast = fast_checks_of(st, t)
     if fast is not None:
         return ('Before finishing: run the fast checks (`%s`) and the tests that cover what you changed, and make them '
-                'pass; a round with failing checks is rejected. The pipeline runs the full suite (`%s`) once the review '
-                'approves: do not run the whole end-to-end suite yourself.' % (' && '.join(fast), ' && '.join(checks_of(st, t))))
+                'pass; a round with failing checks is rejected. The full suite (`%s`) runs %s: do not run the whole '
+                'suite yourself.' % (' && '.join(fast), ' && '.join(checks_of(st, t)),
+                                     'once the review approves' if final_per_ticket(st) else 'once per release, never per ticket'))
     cs = ' && '.join(checks_of(st, t)) or 'the project checks'
     return ('Before finishing: run the full checks (`%s`) and make them pass; a round with failing checks is '
             'rejected.' % cs)
@@ -721,12 +736,12 @@ def start_job(t, r, wt, expect, review_only=False):
 def rebase(t, v, st, c):
     r, wt = rnd(v), wt_of(st, t, v)
     if v.get('lane') == 'direct' and v.get('reviewed'):
-        # Direct lane: the one review is spent. The fix is not reviewed again: the full checks decide (stage final
-        # rebases, runs them, then approves; a failure is a fix round that comes back here).
+        # Direct lane: the one review is spent. The fix is not reviewed again: the checks decide (stage final rebases,
+        # runs the ticket checks, or the full ones with `final_per_ticket`, then approves; a failure is a fix round).
         if os.path.exists(final_path(t, r)):
             os.remove(final_path(t, r))
         if transition(t, 'rebase', r, stage='final', tries=0):
-            log('%s r%s: direct lane, review already given -> full checks decide' % (t, r))
+            log('%s r%s: direct lane, review already given -> the checks decide' % (t, r))
         return
     if jobs_running() >= c['max_jobs']:
         return  # stays in `rebase` until a check slot frees up (status: waiting for a check slot)
@@ -816,9 +831,9 @@ def final_path(t, r):
 def approve(t, r, st=None, expect='review'):
     """Review approved. Two-level checks: the full suite first (stage `final`), then approved."""
     st = st or lib.load_state(M)
-    # `pipeline.skip_final` (owner opt-in): merge on the reviewed fast checks; the coordinator runs the full suite
-    # once on the project branch per batch of merges instead of once per ticket.
-    skip_final = bool((st.get('pipeline') or {}).get('skip_final'))
+    # Rule (2026-12-17): merge on the reviewed ticket checks; the full suite runs once per release (`bin/gate release`).
+    # `pipeline.final_per_ticket` (opt-in) brings back one full run per approved ticket.
+    skip_final = not final_per_ticket(st)
     v = (st.get('inflight') or {}).get(t) or {}
     waits = stack_waits(st, v)
     if waits:
@@ -912,7 +927,14 @@ def on_stacked(t, v, st, c):
     if os.path.exists(final_path(t, r)):
         os.remove(final_path(t, r))
     if transition(t, 'stacked', r, stage='final', tries=0):
-        log('%s r%s: %s merged -> stack dropped, full checks' % (t, r, stack_of(v)['on']))
+        log('%s r%s: %s merged -> stack dropped, %s' % (t, r, stack_of(v)['on'], 'full checks' if final_full(st, t) else 'ticket checks'))
+
+
+def final_full(st, t):
+    """What the stage `final` runs: the full checks with `final_per_ticket` (or a project without fast checks, where
+    both are the same), else the ticket checks. A ticket already in `final` when this rule shipped (2026-12-17) runs the
+    ticket checks too."""
+    return final_per_ticket(st) or fast_checks_of(st, t) is None
 
 
 def on_final(t, v, st, c):
@@ -961,8 +983,8 @@ def on_final(t, v, st, c):
             log('%s r%s: full-check job died, starting it again (its log: %s)' % (t, r, os.path.relpath(dead, M)))
         return
     if 'CHECK_FAIL' in mk:
-        body = check_findings(fp) + ('\nThis is the full suite, run once the review had approved. This round, run the failing '
-                                     'part of it yourself (the failing tests, not the whole suite) until it passes.\n')
+        body = check_findings(fp) + ('\nThese checks ran once the review had approved. This round, run the failing '
+                                     'part of them yourself (the failing tests, not the whole suite) until it passes.\n')
         fix_round(t, v, st, c, body, 'full checks failed', expect='final'); return
     approve(t, r, st, expect='final')
 
@@ -1355,6 +1377,47 @@ def auto_start(st, c):
 
 # ---------- the background job: checks, then one review ----------
 
+def record_timing(t, r, kind, cmd, secs, rc):
+    """One line per check command in pipeline/timings.jsonl: how long each ticket's checks really take."""
+    try:
+        with open(os.path.join(PD, 'timings.jsonl'), 'a') as tf:
+            tf.write(json.dumps({'at': lib.now().isoformat(), 'ticket': t, 'round': r, 'kind': kind, 'cmd': cmd,
+                                 'seconds': round(secs, 1), 'rc': rc}) + '\n')
+    except OSError:
+        pass
+
+
+def check_seconds(path):
+    """(total seconds, slowest command) of the CHECK_TIME marks of a .check or .final file."""
+    tot, slow = 0, (0, '')
+    if os.path.exists(path):
+        for m in re.finditer('^' + re.escape(MARK) + r'CHECK_TIME (\d+) (.*)$', open(path, errors='ignore').read(), re.M):
+            s = int(m.group(1)); tot += s
+            slow = max(slow, (s, m.group(2)))
+    return tot, slow[1]
+
+
+def slow_lines(st, c):
+    """`SLOW:` lines of `pipeline status`: tickets in flight whose last checks went over the ticket budget, and a
+    project whose rounds run the full checks because it has no fast ones."""
+    b = c.get('ticket_check_budget_minutes')
+    out, budget = [], float(10 if b in (None, '') else b)
+    for t, v in sorted((st.get('inflight') or {}).items()):
+        if not isinstance(v, dict) or rnd(v) is None:
+            continue
+        for p in (final_path(t, rnd(v)), check_path(t, rnd(v))):
+            tot, cmd = check_seconds(p)
+            if tot > budget * 60:
+                out.append('SLOW: %s r%s checks took %d min, over the %g min ticket budget (slowest: `%s`): run only the '
+                           'tests of what the ticket touched (`bin/gate ticket`, CHECKS_FAST) and leave the full suite to '
+                           'the release gate' % (t, rnd(v), tot // 60, budget, cmd[:80]))
+                break
+    if st.get('checks') and not st.get('checks_fast'):
+        out.append('SLOW: no state.json `checks_fast`: every round of a ticket without a CHECKS_FAST line runs the full '
+                   'checks; set `checks_fast` (e.g. `bin/gate ticket`) and keep the full suite for `bin/gate release`')
+    return out
+
+
 def cmd_job(t, r, review_only, final=False):
     st = lib.load_state(M)
     v = st.get('inflight', {}).get(t) or {}
@@ -1365,15 +1428,19 @@ def cmd_job(t, r, review_only, final=False):
         f.write(MARK + s + '\n'); f.flush()
     mark('PID %d' % os.getpid())
     if not review_only:
-        for cmd in (checks_of(st, t) if final else round_checks(st, t)):
+        for cmd in (checks_of(st, t) if final and final_full(st, t) else round_checks(st, t)):
             mark('CHECK ' + cmd)
-            p = subprocess.Popen(['bash', '-c', cmd], cwd=wt, env=env(), stdin=subprocess.DEVNULL, stdout=f,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+            t0 = time.time()
+            # MF_BASE: the project branch, so a ticket check can pick the tests of what the ticket changed (`bin/gate ticket`).
+            p = subprocess.Popen(['bash', '-c', cmd], cwd=wt, env=env(MF_BASE=st.get('branch') or None), stdin=subprocess.DEVNULL,
+                                 stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 rc = p.wait(timeout=c['check_timeout_minutes'] * 60)
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, signal.SIGKILL); p.wait(); rc = 124
                 f.write('\n(timeout: killed after %s min)\n' % c['check_timeout_minutes'])
+            record_timing(t, r, 'final' if final else 'round', cmd, time.time() - t0, rc)
+            mark('CHECK_TIME %d %s' % (time.time() - t0, cmd))
             if rc:
                 mark('CHECK_FAIL rc=%s `%s`' % (rc, cmd)); mark('DONE'); return
         mark('CHECK_OK')
@@ -1675,6 +1742,8 @@ def cmd_status():
     h = space_hold()
     if h:
         print(h['line'])
+    for x in slow_lines(st, cfg(st)):
+        print(x)
     print()
     if not inf:
         print('no ticket in flight')
