@@ -254,7 +254,7 @@ def supervise(cmd, cwd, timeout, idle, logpath, env, qrx=None, a=None):
     log = open(logpath, 'w')
     try:
         p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                             env={**env, 'CI': '1', 'NO_COLOR': '1', 'TERM': 'dumb', 'PYTHONDONTWRITEBYTECODE': '1'})
+                             env={**env, 'CI': '1', 'NO_COLOR': '1', 'TERM': 'dumb', 'PYTHONDONTWRITEBYTECODE': '1', 'AUTOPILOT_MODEL_RUN': '1'})
     except FileNotFoundError:
         log.close()
         return f'{cmd[0]} not installed', 'missing'
