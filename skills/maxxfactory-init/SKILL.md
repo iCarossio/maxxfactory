@@ -23,6 +23,7 @@ Goal: a roster at `~/.config/maxxfactory/models.json` (`$AUTOPILOT_CONFIG_DIR` o
 
 ## Steps
 
+0. Run `bin/tool-updates apply` on the execution machine and report unresolved settings (see /maxxfactory-init, Coding tool updates).
 1. **Create or import the roster.**
    - New machine: `bin/harness init` (copies `templates/models.json`: example models of November 2026 with their tier and vendor, no subscription).
    - Existing roster in the format before the tier policy (it has `pools`): `bin/harness migrate --dry-run`, show the user what changes, then `bin/harness migrate`.
@@ -48,3 +49,9 @@ Goal: a roster at `~/.config/maxxfactory/models.json` (`$AUTOPILOT_CONFIG_DIR` o
 ## Adapter format (for reference)
 
 `harnesses/<cli>.json`: `name`, `binary`, `vendor` (or `by_model` to derive it from the model id), `run.argv` with `{prompt}`, `{model}`, `{out}`, `{cwd}` placeholders, `run.env`, `run.output` (`stdout` or `file`), `account_env` / `account_default` / `account_detect`, `account_login` (the file that proves a login, and optional JWT claims naming the account), `coordinator_env` (variables the CLI sets in the processes it starts, so a coordinator session running in it is detected; only Claude Code's `CLAUDECODE` is declared today), `list_models` (`command` + `regex`, `json_file`, `probe` for a CLI without a listing: next version ids are smoke-tested, or `none`), `usage` (`command` + `regex` + `groups`, `codex_sessions`, or `none`), `quota_patterns`, `waiting_patterns` (optional: the CLI's own input prompts; by default only a non-code last line after 30 s of silence counts), `tokens` (`kind` + `path`: the local log `bin/tokens` counts consumption from). The repo's `harnesses/` has one per known CLI; copy the closest one as a starting point.
+
+## Coding tool updates
+
+Run `bin/tool-updates status` for a read-only audit. `bin/tool-updates apply` repairs supported user settings for installed Claude Code, Grok and OpenCode and checks the Antigravity updater environment. Keep Google updates on agy. For global npm Codex and pi and uv-installed Vibe, use a daily user timer on Linux or a LaunchAgent on macOS at 03:30 local time. An active coding-tools-update timer covering Codex or Vibe can supply those jobs. Installation is separate from model discovery. Never change project dependencies, request elevated privileges or force a restart.
+
+Report nonzero exits with the affected tool and reason. Leave unreadable files, unsupported installations and managed overrides to the owner. A successful check describes the user configuration only. A policy outside those files can still prevent installation. Retry on the next heartbeat.

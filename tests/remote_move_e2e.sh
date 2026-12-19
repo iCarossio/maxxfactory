@@ -2,7 +2,7 @@
 # usage: remote_move_e2e.sh <maxxfactory checkout>   (called by selftest.sh)
 # Moves a project whose repo is a linked worktree to a "server" and back: two temporary homes on this machine, a fake
 # ssh that runs the command in the second home and a fake rsync that maps user@host:path to it. Prints two lines.
-H=$1; SCR=$(mktemp -d -t mf-e2e); trap 'rm -rf "$SCR"' EXIT
+H=$1; SCR=$(mktemp -d "${TMPDIR:-/tmp}/mf-e2e.XXXXXXXX") || exit 1; trap 'rm -rf "$SCR"' EXIT
 MV=$SCR/mv; mkdir -p $MV/a $MV/b $MV/fbin; HA=$(cd $MV/a && pwd -P); HB=$(cd $MV/b && pwd -P); RR=$(command -v rsync)
 cat > $MV/fbin/ssh <<EOS
 #!/bin/bash

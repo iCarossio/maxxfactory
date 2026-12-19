@@ -413,3 +413,7 @@ What the runtime does now:
 - The full suite runs once per release: `bin/gate release` shards it longest-first over every core, holds new shards while the load is above the cap, runs one shared setup and gives every shard one shared cache directory (`MF_GATE_CACHE`) and its share of cores (`MF_JOBS`).
 - Durations are recorded (`pipeline/timings.jsonl`, `CHECK_TIME` marks, `gate/runs.jsonl`, `gate/durations.json`). Over budget (10 min a ticket check, 20 min a release gate): a `SLOW:` line in `pipeline status` or a `WARN gate:` line naming the slowest files to split or condense.
 - Prompts: implementers add the fewest tests that pin the change, parametrized; reviewers report test bloat as `major`; plan reviews and pre-mortems treat a guardrail that only adds tests or checks as `hardening` unless it names the production harm it prevents. Plans carry an execution-time budget and take the fastest safe lane by default. Production protections (publish safety, secrets, no force push, no skipped hooks) are unchanged.
+
+## Current model IDs can hide outdated coding tools (2026-12-19)
+
+Model discovery kept the roster current while CLI update settings could drift. The runtime now checks user settings on entry and during runs, prefers native automatic installation, and schedules recognized package installations separately. It reports settings it cannot safely repair.

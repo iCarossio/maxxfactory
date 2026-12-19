@@ -76,6 +76,7 @@ Rules enforced in code:
 - **Vendor's own CLI.** Anthropic through Claude Code, OpenAI through Codex, Google through Antigravity or the Gemini CLI, Mistral through Vibe, xAI through Grok; other vendors through pi (OpenCode Go) or opencode (free models).
 - **No speed variants.** `-fast` variants cost more for the same quality and are refused (Flash and Flash-Lite are families, not speed variants).
 - **The coordinator's account is protected.** Detected at run time; models on it run last, for cheap roles only, while it keeps a reserve (30% of the 5-hour window, 20% of the weekly one). `coordinator_as_peer: true` in `models.json` draws it like any other account; the reserve still applies, except for a run on extra credits the owner declared on that account.
+- **Coding tools.** Setup, planning, resume and run reconcile automatic updates for installed assistants. The pipeline repeats the check every ten minutes. See /maxxfactory-init for supported installations, user timers and exceptions. Project pins are independent.
 - **Latest versions.** `run-model discover --apply` (daily) finds newer model ids, smoke-tests them and switches the roster.
 
 `bin/harness check` shows, per role, the candidates and what is missing.
@@ -123,6 +124,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | Command | What it does |
 |---|---|
 | `install.sh [--agents] [--import <models.json>]` | links the skills and creates the user config |
+| `bin/tool-updates` | `status` audits coding CLI updates, `apply` repairs settings and user jobs. |
 | `bin/harness` | registry of CLIs, accounts and the model roster: `init`, `discover`, `list`, `check`, `logins`, `pools`, `adapters`, `whoami`, `add-model`, `add-account`, `subscription`, `credits` (extra credits the owner declares on an account), `set`, `set-home`, `remove`, `new`, `migrate` |
 | `bin/run-model` | `run` runs one model for one role and prints one JSON line; also `pool`, `whoami`, `smoke`, `discover`, `health`, `reset`, `wait`, `usage`, `status`, `alerts`, `vendor` |
 | `bin/pipeline` | the ticket clock (implement, rebase, checks, review, fix rounds): `run`, `wt` (a ticket's worktree, `--on <ISSUE>` to start on an unmerged blocker), `start`, `fix`, `retry`, `merge`, `status` (first line: the run verdict, `RUN: RUNNING`, `DONE`, `STUCK`, `WAITING ON OWNER` or `STOPPED`), `wait-approval` (the coordinator's wake-up job: approvals, a change of verdict, a tick every 10 minutes) |
