@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Commit and push one verified runtime update (2026-12-19).
+
+  update-push --check
+  update-push 'feat(scope): describe the update' path [path ...]
+
+Paths are individual files relative to the runtime root. Check the upstream
+before committing so an update never publishes earlier local work.
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+
+
+def git(*args):
+    return subprocess.check_output(['git', '--literal-pathspecs', *args], text=True).strip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--check', action='store_true', help='verify the upstream without writing')
+    parser.add_argument('message', nargs='?')
+    parser.add_argument('files', nargs='*')
+    args = parser.parse_args()
+    if args.check and (args.message or args.files) or not args.check and not (args.message and args.files):
+        parser.error('use --check alone or give a message and the exact update files')
+    os.chdir(root)
+    if not (root / '.git').exists():
+        parser.error('run from a runtime git checkout')
+    branch = git('symbolic-ref', 'HEAD')
+    remote = git('for-each-ref', '--format=%(upstream:remotename)', branch)
+    ref = git('for-each-ref', '--format=%(upstream:remoteref)', branch)
+    if not remote or remote == '.' or not ref.startswith('refs/heads/'):
+        parser.error('the current runtime branch needs a configured upstream')
+
+    def tip():
+        return git('ls-remote', '--exit-code', '--refs', remote, ref).split()[0]
+
+    base = git('rev-parse', 'HEAD')
+    if tip() != base:
+        parser.error('local and upstream commits differ. Reconcile them before publishing this update')
+    print(f'{remote} {ref} at {base}', flush=True)
+    if args.check:
+        return
+    for name in args.files:
+        path = Path(name)
+        if path.is_absolute() or '..' in path.parts or (path.is_dir() and not path.is_symlink()):
+            parser.error('name each update file relative to the runtime root')
+    with tempfile.NamedTemporaryFile(mode='w') as message:
+        message.write(args.message)
+        message.flush()
+        subprocess.run(['bin/leak', 'check', '--msg', message.name], check=True, env=dict(os.environ, LEAK_REPO=str(root)))
+    git('add', '--', *args.files)
+    git('diff', '--cached', '--check', '--', *args.files)
+    if git('rev-parse', 'HEAD') != base or git('symbolic-ref', 'HEAD') != branch:
+        parser.error('branch changed during verification')
+    print(git('commit', '--only', '-m', args.message, '--', *args.files), flush=True)
+    commit = git('rev-parse', 'HEAD')
+    if git('show', '-s', '--format=%P', commit) != base:
+        parser.error('unexpected commit ancestry, leaving the commit local')
+    git('push', '--no-follow-tags', remote, commit + ':' + ref)
+    if tip() != commit:
+        parser.error('could not verify the new upstream commit')
+    print(f'Verified {remote} {ref} at {commit}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except subprocess.CalledProcessError as err:
+        if err.output:
+            print(err.output)
+        raise SystemExit(err.returncode)

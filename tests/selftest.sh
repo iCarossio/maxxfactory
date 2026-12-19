@@ -2174,6 +2174,40 @@ if command -v zsh >/dev/null 2>&1; then
       "$(cat "$PB/c/.env" 2>/dev/null) $(grep -c typed-value-1 "$PB/c.out")" "TOK_C=typed-value-1 0"
   fi
 fi
+# Automatic runtime delivery uses a private local remote and a different upstream branch.
+UP="$SCR/update-push"
+mkdir -p "$UP/work/bin"
+cp "$H"/bin/{update-push,leak,autopilot_lib.py} "$UP/work/bin/"
+deliver_fixture() (
+  cd "$UP/work" || exit 1
+  export HOME="$UP" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 AUTOPILOT_CONFIG_DIR="$UP/config"
+  export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.com
+  "$@"
+)
+(
+  set -e
+  deliver_fixture git init -q -b local
+  deliver_fixture git init -q --bare "$UP/target"
+  deliver_fixture git remote add fixture "$UP/target"
+  deliver_fixture git add bin
+  deliver_fixture git commit -qm base
+  deliver_fixture git push -qu fixture HEAD:published
+  deliver_fixture bin/update-push --check
+) > "$UP/setup.log" 2>&1
+check "runtime delivery checks the configured upstream without committing" "$? $(deliver_fixture git rev-list --count HEAD)" "0 1"
+echo unrelated > "$UP/work/other"
+deliver_fixture git add other
+echo change > "$UP/work/update file"
+deliver_fixture bin/update-push 'feat(test): publish the selected update' 'update file' > "$UP/delivery.log" 2>&1
+check "runtime delivery commits only named files and verifies the upstream commit"   "$? $(deliver_fixture git diff --cached --name-only) $(deliver_fixture git rev-list --count HEAD) $(deliver_fixture git rev-parse HEAD)"   "0 other 2 $(deliver_fixture git --git-dir="$UP/target" rev-parse published)"
+echo followup >> "$UP/work/update file"
+mkdir -p "$UP/config"
+echo confidential-fixture > "$UP/config/private-terms.txt"
+deliver_fixture bin/update-push 'feat(test): confidential-fixture' 'update file' > "$UP/privacy.log" 2>&1
+check "runtime delivery rejects private commit messages before staging"   "$? $(deliver_fixture git diff --cached --name-only) $(deliver_fixture git rev-list --count HEAD)" "1 other 2"
+deliver_fixture git commit -qm unrelated
+deliver_fixture bin/update-push 'feat(test): follow up' 'update file' > "$UP/ahead.log" 2>&1
+check "runtime delivery refuses to push earlier unrelated local commits"   "$? $(deliver_fixture git rev-list --count HEAD) $(deliver_fixture git --git-dir="$UP/target" rev-list --count published)" "2 3 2"
 python3 "$H/tests/runtime_reconcile.py" > "$SCR/reconcile.log" 2>&1
 check "runtime reconciliation: worker launch markers and ticket-owned note paths" "$?" "0"
 echo "=== $PASS passed, $FAIL failed"

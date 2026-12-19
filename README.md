@@ -26,7 +26,7 @@ Skills for Claude Code (or any harness that reads `~/.claude/skills`):
 | `/maxxfactory-status` | any time | every configured model, its subscription, the share of its 5-hour, weekly and monthly quota used, and when each resets |
 | `/maxxfactory-usage` | any time | tokens consumed, in total and per harness, today, over the last 7 days and the last 30 days |
 | `/maxxfactory-clean` | any time | commits what is worth keeping, deletes junk, removes orphan and finished worktrees and merged branches, reports the work in progress to resume with `/maxxfactory-continue` |
-| `/maxxfactory-update` | when the runtime itself must change | changes maxxfactory under fixed rules: the request restated as general rules, checked against the rules in place (a contradiction is your decision), enforced in code, tested, and recorded with nothing private in it |
+| `/maxxfactory-update` | when the runtime itself must change | checks for rule conflicts, implements and tests the requested runtime changes, screens for private details, then automatically commits and pushes the update to the configured upstream unless you specify otherwise |
 
 ## Methodology
 
@@ -154,6 +154,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `bin/codex-reset`, `bin/claude-reset` | claim a free weekly usage reset on one account (never a paid option) |
 | `bin/ci` | checks that the project's PR is a draft and that no CI run starts on its pushes before it is ready to merge |
 | `bin/spotlight` | checks that Spotlight does not index the folder that holds the repo and its worktrees, nor the caches the agents fill (macOS); `exclude` prints the `sudo` command that adds folders to Search Privacy; `load` reports a Spotlight server process the run overloads, `restart` restarts `mds` without a password once the owner allowed it with `allow-restart` |
+| `bin/update-push` | commits only the verified runtime update files, pushes to the current branch’s upstream and verifies its commit ID. Use `--check` to inspect the upstream without writing |
 | `bin/leak` | checks that a change to maxxfactory itself carries nothing private (`/maxxfactory-update`) |
 | `bin/docker-up`, `bin/docker-reap` | start the Docker daemon when it is stopped; remove dead containers |
 | `bin/bgrun` | runs a long command under a stall watchdog; `ls`, `stop <name|all>` |

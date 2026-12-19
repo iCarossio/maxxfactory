@@ -1,6 +1,6 @@
 ---
 name: maxxfactory-update
-description: Change maxxfactory itself (its skills, bin scripts, prompts, templates, tests, lessons) under fixed rules. Restates the request as general rules, finds the root cause when it comes from an incident, checks every rule against the rules already in place and stops for the owner's decision on any contradiction or break, enforces the rule in code where a script can, updates every skill and doc that touches the subject, records the lesson anonymized (no owner, company, project, path or ticket name; `bin/leak check`), and runs the self-test. Use when the user says "/maxxfactory-update ...", "update maxxfactory", "maxxfactory must / should / must never ...", "add a rule to the autopilot", "change the run / plan / init skill", "record this lesson in maxxfactory", or reports a behaviour of the runtime to fix for good.
+description: Change maxxfactory itself (its skills, bin scripts, prompts, templates, tests, lessons) under fixed rules. Restates the request as general rules, finds the root cause when it comes from an incident, checks every rule against the rules already in place and stops for the owner's decision on any contradiction or break, enforces the rule in code where a script can, updates every skill and doc that touches the subject, records the lesson anonymized (no owner, company, project, path or ticket name; `bin/leak check`), runs the self-test, then automatically commits and pushes the verified runtime update. Use when the user says "/maxxfactory-update ...", "update maxxfactory", "maxxfactory must / should / must never ...", "add a rule to the autopilot", "change the run / plan / init skill", "record this lesson in maxxfactory", or reports a behaviour of the runtime to fix for good.
 ---
 
 # Autopilot: update the runtime
@@ -14,11 +14,14 @@ maxxfactory is shared: many people run it on projects you will never see. An upd
 | Script | Role |
 |---|---|
 | `bin/leak` | `check [--all] [--msg FILE]`: nothing private in the pending change (identity, home paths, e-mails, tracker identifiers, the owner's private terms). `terms`: what it looks for. |
+| `bin/update-push` | Check the upstream, commit only the named runtime files, push that commit and verify the remote tip. |
 | `tests/selftest.sh` | the behavioural self-test of the runtime (no model run, no quota spent). Every enforced rule has a `check` line there. |
 
 ## 0. Where you are
 
-1. `git -C <repo> status --short`. Changes that are already pending are not yours: list them to the owner, never revert them, never fold them into this update.
+An explicit request to update MaxxFactory authorizes committing and pushing that update to the runtime branch’s configured upstream. Do this automatically without a separate confirmation. Honor explicit limits such as a review only, a local change or a commit without a push. This authorization applies only to the requested runtime work. Project branches and deployments keep their own rules.
+
+1. Inspect `git -C <repo> status --short --branch` and the existing diff. List pending work separately and preserve it. Exclude unrelated files and edits, including staged changes. If a file mixes work, isolate this update in a clean worktree before editing. For automatic delivery run `bin/update-push --check` to identify the upstream and catch divergence early.
 2. Never touch a project from here: no edit of a project's `.maxxfactory/state.json`, pipeline, worktrees or `PLAN.md`. You may read a project (state, logs, briefs) to understand an incident.
 
 ## 1. Restate the request as rules
@@ -80,14 +83,20 @@ Everything persisted in the repo (skills, code, comments, tests, lessons, README
 
 ## 6. Verify
 
-1. `tests/selftest.sh`: every line `ok`. A test of an old behaviour that now fails is a conflict: back to step 3.
+1. Run `bash tests/selftest.sh` with Bash 5 or newer. Check the final count and every failure. A test of an old behaviour that now fails is a conflict: back to step 3.
 2. `bin/leak check` (and `--msg <file>` for a commit message draft): `leak: clean`.
 3. A skill was added or renamed: `./install.sh`, then check the link in `~/.claude/skills`.
 4. A new or changed script: run it once for real (`-h`, then its read-only command).
 
-## 7. Report
+## 7. Commit and push automatically
 
-Short: the rules added or changed (`file:line`), the conflicts found and who settled each, what running projects must do, the self-test and leak results, the pending changes you left alone. Commit only when the owner asks; one commit per update, `feat(<scope>): <the rule>`, its message generalized like the rest.
+1. After verification, inspect the final diff and run `git diff --check`. Name the exact runtime files belonging to this update. Do not stage the whole checkout. Skip empty updates.
+2. Run `bin/update-push 'feat(<scope>): <the rule>' <file> ...` from the runtime root. Use one generalized commit per update. The helper checks the change and message for private details, commits only those files and verifies that the remote branch points to the new commit.
+3. If delivery fails, preserve the work and diagnose the failure. Retry transient errors. If the commit exists, verify its parent is still the upstream tip before retrying the push of that same commit. Never force-push, publish unrelated commits or create a duplicate commit. Report any unresolved blocker and the local commit ID when available.
+
+## 8. Report
+
+Give the changed rules (`file:line`), conflicts and resolutions, any action for running projects, the test and leak results, and unrelated work left alone. Include the commit ID and verified remote branch, or explain why delivery remains local.
 
 ## Rules
 
