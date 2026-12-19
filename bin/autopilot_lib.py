@@ -999,10 +999,11 @@ VENDOR_CLIS = {'anthropic': ('claude',), 'openai': ('codex',), 'google': ('agy',
 OTHER_VENDOR_CLIS = ('opencode', 'pi')
 LEVELS = (0, 1, 2, 3, 4)
 ROLES_DEFAULT = {'implement': [2], 'fix': [2], 'review': [2], 'plan_review': [0, 1], 'premortem': [0, 1],
-                 'milestone_review': [0, 1], 'coordinate': [1], 'trivial': [4], 'express_implement': [1], 'express_review': [1]}
+                 'milestone_review': [0, 1], 'coordinate': [1], 'plan': [0, 1], 'trivial': [4], 'express_implement': [1], 'express_review': [1]}
 ROLES_ALLOWED = {'implement': {2, 3}, 'fix': {2, 3}, 'review': {2}, 'plan_review': {0, 1}, 'premortem': {0, 1},
-                 'milestone_review': {0, 1}, 'coordinate': {1}, 'trivial': {3, 4}, 'express_implement': {1}, 'express_review': {1}}
+                 'milestone_review': {0, 1}, 'coordinate': {1}, 'plan': {0, 1}, 'trivial': {3, 4}, 'express_implement': {1}, 'express_review': {1}}
 PLAN_ROLES = ('plan_review', 'premortem', 'milestone_review')  # review the planner's work: the planner's vendor is excluded
+PLANNING_ROLES = ('plan',) + PLAN_ROLES  # drafting and adversarial planning share Tier 0 preference
 EXPRESS_ROLES = ('express_implement', 'express_review')         # the Express lane: Tier 1 writes, two Tier 1 vendors review
 REVIEW_ROLES = ('review', 'express_review') + PLAN_ROLES        # roles a `run-model run review` may take
 CHEAP_ROLES = ('implement', 'fix', 'trivial')                    # the coordinator's own account may take these, last
@@ -1015,7 +1016,7 @@ REVIEW_FALLBACK = {'review': 'express_review'}  # a Tier 1 role (the plan roles 
 POOL_ROLE = {'implement': 'implement', 'implement_critical': 'implement', 'fix': 'fix', 'fix_mid': 'fix',
              'implement_escalation': 'escalate', 'escalate': 'escalate', 'review': 'review', 'review_mid': 'review',
              'review_high': 'review', 'plan_review': 'plan_review', 'premortem': 'premortem',
-             'milestone_review': 'milestone_review', 'coordinate': 'coordinate', 'trivial': 'trivial',
+             'milestone_review': 'milestone_review', 'plan': 'plan', 'coordinate': 'coordinate', 'trivial': 'trivial',
              'express_implement': 'express_implement', 'express_review': 'express_review'}
 # subscription (gathered by /maxxfactory-init, never a default): paid (a plan the owner pays for), paid? (paid, plan not
 # confirmed), free (free plan, low limits), reserved (the owner keeps it for other uses: never selected). `excluded:
@@ -1166,7 +1167,7 @@ def roles(r):
         out[role] = list(lv)
     # Planning is Tier 0 first (2026-11-25). A models.json written before that date lists the plan roles as [1] (the
     # old template default, not an owner's choice): Tier 0 is put in front of it. `"plan_tier0": false` keeps Tier 1.
-    for role in PLAN_ROLES:
+    for role in PLANNING_ROLES:
         if (r or {}).get('plan_tier0', True) is False:
             out[role] = [x for x in out[role] if x != 0] or [1]
         elif 0 not in out[role]:
@@ -1425,7 +1426,7 @@ def pool(r, name, ad=None, rand=None):
             x -= w
             if x <= 0 or i == len(live) - 1:
                 order.append(k); live.pop(i); break
-    if role in PLAN_ROLES:  # stable: the weighted draw order is kept inside each tier
+    if role in PLANNING_ROLES:  # stable: the weighted draw order is kept inside each tier
         order.sort(key=lambda k: level_of(r, r['models'][k], ad[r['models'][k]['cli']]))
     order += credit + [k for _, k in sorted(cooling)]
     if coord and (role in CHEAP_ROLES or not order):

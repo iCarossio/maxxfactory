@@ -18,6 +18,18 @@ ID=$1; SUBJ=$2; BODY=$3
 sf() { if [ -f "$1/.maxxfactory/state.json" ]; then echo "$1/.maxxfactory/state.json"; elif [ -f "$1/.autopilot/state.json" ]; then echo "$1/.autopilot/state.json"; fi; }
 M=${AUTOPILOT_REPO:-$(d=$PWD; while [ "$d" != / ] && [ -z "$(sf "$d")" ]; do d=$(dirname "$d"); done; echo "$d")}
 SF=$(sf "$M"); [ -n "$SF" ] || { echo "finish: no .maxxfactory/state.json"; exit 1; }
+# 2026-12-19: direct finish calls obey the same coordinator cost gate as pipeline merge.
+MF_RUNTIME_BIN="$(cd "$(dirname "$0")" && pwd)"
+python3 - "$MF_RUNTIME_BIN" "$M" <<'PY_POLICY'
+import sys
+sys.path.insert(0,sys.argv[1])
+import model_policy
+why=model_policy.guard_coordinate(sys.argv[2])
+if why:
+    print('finish: '+why,file=sys.stderr)
+    sys.exit(2)
+PY_POLICY
+
 IFS=$'\t' read -r BRANCH PUSH WTDEF TRAILER < <(python3 - "$M" "$ID" "$SF" <<'PY'
 import json, os, sys
 m = sys.argv[1]; s = json.load(open(sys.argv[3]))

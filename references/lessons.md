@@ -449,3 +449,7 @@ The update workflow required a second request to commit. A working fix could the
 ### The ticket queue ended with unpublished commits (2026-12-19)
 
 A release shipped before follow-up work finished. The clock then stopped with every ticket done and a green suite on the project branch. The next coordinator assumed the follow-ups had shipped. Check `bin/gate delivery` against the intended branch before project closure. Record the exact commits and decisions for work left behind.
+
+## Planning sessions become expensive run coordinators (2026-12-19)
+
+The roster preferred Tier 0 plan reviews and Tier 1 coordination, but account detection could not identify the active model. A session that planned with a frontier model could keep it for hours of implementation coordination, and launchers could inherit an expensive CLI default. Drafting now has its own Tier 0 role; the planner identity survives coordinator handoff. Phase checks and a transcript-aware hook stop unapproved transitions, launchers select Tier 1 explicitly, and lower-tier planning needs explicit scoped approval before a worker starts. Generic technical approvals and requests to implement cannot approve a tier-cost exception. Legacy settings remain readable and old unattended jobs without session metadata continue until interactive resume.

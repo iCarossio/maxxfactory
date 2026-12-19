@@ -103,6 +103,7 @@ import datetime as dt, fcntl, glob, json, os, re, signal, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
+import model_policy as policy
 
 SELF = os.path.realpath(__file__)
 DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 'review_retries': 3, 'impl_retries': 3,
@@ -1825,17 +1826,21 @@ def main(a):
         print(__doc__); sys.exit(0 if a else 1)
     M = lib.find_repo()
     PD, OUT = lib.pdir(M, 'pipeline'), lib.pdir(M, 'out')
-    os.makedirs(PD, exist_ok=True); os.makedirs(OUT, exist_ok=True)
     cmd = a[0]
     # One machine drives a project's run (state.json `run_host`, lib.run_host_problem). `run` takes the lock when
     # nobody holds it; every command that moves a ticket is refused on another machine. `status`, `wt` and
     # `wait-approval` only read and stay allowed everywhere.
     if cmd in ('run', 'start', 'fix', 'retry', 'merge', '_job'):
+        # 2026-12-19: a planning session cannot silently become the run coordinator.
+        why = policy.guard_coordinate(M)
+        if why:
+            print('pipeline: ' + why, file=sys.stderr); sys.exit(2)
         why = lib.run_host_problem(M)
         if why:
             print('pipeline %s: refused: %s' % (cmd, why), file=sys.stderr); sys.exit(2)
         if cmd == 'run' and not lib.run_host(lib.load_state(M)):
             lib.claim_run_host(M)
+    os.makedirs(PD, exist_ok=True); os.makedirs(OUT, exist_ok=True)
     if cmd == 'run':
         cmd_run(a[1:])
     elif cmd == '_job' and len(a) >= 3:

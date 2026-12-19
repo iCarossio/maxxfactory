@@ -62,7 +62,7 @@ The default tier table (`DEFAULT_TIER_TABLE` in `bin/autopilot_lib.py`, overrida
 
 | Tier | Examples | Role |
 |---|---|---|
-| 0 frontier | Claude Fable and Mythos, GPT-6.3 Astra (`gpt-6.3-astra`, Codex CLI 0.177.1+), Gemini 4 Carbon | planning: the planner session, pre-mortems, plan reviews, milestone reviews; any other role only with `--allow-tier0` |
+| 0 frontier | Claude Fable and Mythos, GPT-6.3 Astra (`gpt-6.3-astra`, Codex CLI 0.177.1+), Gemini 4 Carbon | planning: the planner session, pre-mortems, plan reviews, milestone reviews; any other role needs explicit scoped owner approval (`--allow-tier0` also required for implementation) |
 | 1 flagship | Claude Opus, GPT-6.1 Sol, Gemini 4 Argon, GLM-5.3, Kimi K3, Qwen 3.8 Max, DeepSeek V4 Pro, Muse Spark | coordination; the Express lane (implements a small change, two vendors review its final diff) and the Direct lane (one implements, one other reviews once); implementation, fixes and code reviews of a project on the `max` profile; backup for the plan roles when no Tier 0 is eligible, and backup code reviewer |
 | 2 balanced | Claude Sonnet, GPT-6.1 Terra, Gemini 4 Hydrogen, Gemini 3.8 Flash, Grok 4.7 and 4.3, Mistral Large 4 ("Le Chonk", through Vibe), DeepSeek V4.1 Flash, Qwen 3.8 Flash and Plus, GLM-5.3 Flash (paid ids, e.g. OpenCode Go), GLM-5.4 on a Z.ai coding plan (through opencode; about 50% more usage than 5.3 there) | implement and review tickets on the `standard` profile (never the same model on one ticket) |
 | 3 fast | Claude Haiku, GPT-6 Luna, Gemini Flash-Lite | implementation, only in a project pinned to it |
@@ -72,7 +72,9 @@ A model's tier comes from the first matching row of `DEFAULT_TIER_TABLE`; any mo
 
 Rules enforced in code:
 
-- **Roles keep their tier.** A tier out of quota waits for its reset; it never silently falls to another. Two exceptions, both logged: when no Tier 2 reviewer is eligible, the code review falls back to Tier 1; when no Tier 0 model of another vendor than the planner is eligible, a plan role takes Tier 1 (`"plan_tier0": false` in `models.json` keeps planning on Tier 1 altogether).
+- **Models by phase.** Tier 0 drafts plans and performs adversarial planning reviews; Tier 1 coordinates execution, including a run started from the same planning conversation. Drafting can be delegated while the coordinator stays on Tier 1. A phase-tier departure needs explicit owner approval for this project, model, phase and session. `bin/phase-policy` blocks unapproved transitions; launchers select Tier 1 explicitly. Plan approval and standing technical auto-approval are not tier exceptions. Existing jobs without session metadata are checked at their next interactive resume. See [Models by phase](references/model-phases.md).
+
+- **Roles keep their tier.** A tier out of quota waits for its reset; it never silently falls to another. Two exceptions, both logged: when no Tier 2 reviewer is eligible, the code review falls back to Tier 1; when no Tier 0 model of another vendor than the planner is eligible, a plan role may take Tier 1 only with scoped owner approval (`"plan_tier0": false` restricts candidates but does not approve their use).
 - **Weighted draw.** A role's model is drawn at random among its tier, weighted by credit left, subscription (paid, unconfirmed, free) and an optional per-model `capacity` (overridable per project in `state.json`).
 - **Vendor's own CLI.** Anthropic through Claude Code, OpenAI through Codex, Google through Antigravity or the Gemini CLI, Mistral through Vibe, xAI through Grok; other vendors through pi (OpenCode Go) or opencode (free models).
 - **No speed variants.** `-fast` variants cost more for the same quality and are refused (Flash and Flash-Lite are families, not speed variants).
@@ -128,6 +130,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | `install.sh [--agents] [--import <models.json>]` | links the skills and creates the user config |
 | `bin/tool-updates` | `status` audits coding CLI updates, `apply` repairs settings and user jobs. |
 | `bin/harness` | registry of CLIs, accounts and the model roster: `init`, `discover`, `list`, `check`, `logins`, `pools`, `adapters`, `whoami`, `add-model`, `add-account`, `subscription`, `credits` (extra credits the owner declares on an account), `set`, `set-home`, `remove`, `new`, `migrate` |
+| `bin/phase-policy` | checks the active model for each phase, records scoped owner tier exceptions and installs the Claude model-switch guard; see [Models by phase](references/model-phases.md) |
 | `bin/run-model` | `run` runs one model for one role and prints one JSON line; also `pool`, `whoami`, `smoke`, `discover`, `health`, `reset`, `wait`, `usage`, `status`, `alerts`, `vendor` |
 | `bin/pipeline` | the ticket clock (implement, rebase, checks, review, fix rounds): `run`, `wt` (a ticket's worktree, `--on <ISSUE>` to start on an unmerged blocker), `start`, `fix`, `retry`, `merge`, `status` (first line: the run verdict, `RUN: RUNNING`, `DONE`, `STUCK`, `WAITING ON OWNER` or `STOPPED`), `wait-approval` (the coordinator's wake-up job: approvals, a change of verdict, a tick every 10 minutes) |
 | `bin/mkbrief` | fills the brief of an implementer, reviewer, plan reviewer or diagnosis from `prompts/` |

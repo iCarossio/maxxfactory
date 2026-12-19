@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Enforce phase model costs (2026-12-19).
+
+  phase-policy check --phase planning|coordinate [--model KEY|ID] [--session ID] [--record] [--repo DIR]
+  phase-policy approve --phase planning|coordinate --model KEY|ID --session ID --owner-approval QUOTE [--repo DIR]
+  phase-policy install
+  phase-policy hook
+
+Only quote a fresh explicit owner approval for the named tier exception. Never
+infer approval from a request to implement, plan approval or standing technical approval.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import autopilot_lib as lib
+import model_policy as policy
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('action', choices=['check', 'approve', 'install', 'hook', 'session'])
+    parser.add_argument('--phase', choices=['planning', 'coordinate', 'implementation'])
+    parser.add_argument('--model')
+    parser.add_argument('--session')
+    parser.add_argument('--repo')
+    parser.add_argument('--owner-approval')
+    parser.add_argument('--record', action='store_true')
+    args = parser.parse_args()
+    if args.action == 'session':
+        sid = policy.session_id()
+        if not sid:
+            parser.error('session unknown; pass the actual harness session ID with --session and in AUTOPILOT_SESSION_ID')
+        print(sid)
+        return 0
+    if args.action == 'hook':
+        try:
+            why = policy.hook(json.load(sys.stdin))
+        except (Exception, SystemExit) as error:
+            why = 'phase-policy could not verify the active session: ' + str(error)
+        if why:
+            print(why, file=sys.stderr)
+            return 2
+        return 0
+    if args.action == 'install':
+        print('phase-policy registered in ' + policy.install_hook())
+        return 0
+    if not args.phase:
+        parser.error('--phase is required')
+    repo = args.repo or lib.find_repo(required=False)
+    if not repo:
+        result = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+        repo = result.stdout.strip()
+    if not repo or not os.path.isdir(repo):
+        parser.error('run inside a repository or pass --repo')
+    repo = os.path.realpath(repo)
+    model, sid = policy.context(repo, args.model, args.session)
+    if args.action == 'approve':
+        if not (args.model and args.session and args.owner_approval):
+            parser.error('approval needs --model, --session and the explicit --owner-approval quote')
+        policy.record(repo, args.phase, model, sid, args.owner_approval)
+        print('Recorded owner tier exception for this project, model, phase and session')
+        return 0
+    why = policy.problem(repo, args.phase, model, sid)
+    if why:
+        print(why, file=sys.stderr)
+        return 2
+    if args.record:
+        policy.record(repo, args.phase, model, sid)
+        reg = lib.load_reg()
+        keys = [k for k, m in reg.get('models', {}).items() if m['model'] == policy.identity(reg, model)[0]]
+        if keys and os.path.exists(lib.state_path(repo)):
+            def update(st):
+                # Older projects used coordinator for the planner. Preserve that
+                # author before a cheaper execution coordinator replaces it.
+                if args.phase == 'coordinate' and not st.get('planner') and st.get('coordinator') in reg['models']:
+                    st['planner'] = st['coordinator']
+                st['planner' if args.phase == 'planning' else 'coordinator'] = keys[0]
+            lib.update_state(repo, update)
+    print(json.dumps({'phase': args.phase, 'model': model, 'session': sid, 'status': 'allowed'}))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as exc:
+        sys.exit(str(exc))

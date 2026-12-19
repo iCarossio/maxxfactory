@@ -38,3 +38,5 @@ Caveman: terse findings, no ceremony. File paths, lines, code verbatim.
  "summary": "one sentence"}
 ```
 `changes_required` only if there is at least one blocker or major finding.
+
+Model phases: substantial drafting and adversarial planning use Tier 0, directly or delegated; global execution coordination uses Tier 1. Tier 1/2 implementation follows the approved lane/profile. A planning session does not automatically retain Tier 0 for coordination. Any phase-tier exception requires explicit project/session/model owner approval (`references/model-phases.md`); a general plan or technical approval does not grant it. Keep the actual draft author separate from the coordinator for independent reviews.

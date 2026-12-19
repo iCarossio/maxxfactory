@@ -32,7 +32,7 @@ Who reviews (fail closed, whatever the caller says):
 - a reviewer that gives no usable verdict (quota, timeout, bad output, invalid verdict, modified tree) is replaced by
   the next eligible healthy reviewer within the same call, up to every eligible candidate, before INCOMPLETE;
 - k > 1 reviewers come from k different vendors; a plan review excludes the planner's vendor (EXCLUDE_VENDOR=<vendor>,
-  or state.json `coordinator`);
+  or state.json `planner` (legacy `coordinator`));
 - drawn at random weighted by the credit left on each account (lib.pool), the coordinator's own account never for a
   Tier 1/2 review unless nothing else exists (never for the Tier 1 backup);
 - a verdict counts only if it parses, uses an allowed verdict, and the reviewer did not modify the tree; "approve"
@@ -51,6 +51,7 @@ import concurrent.futures as cf, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
+import model_policy as policy
 
 RM = os.path.join(lib.HERE, 'run-model')
 iss, n, brief = sys.argv[1:4]
@@ -84,11 +85,11 @@ impl_keys, impl_ids = lib.implementers_of(M, iss) if (PLAN or lib.review_exclude
 ex_keys = [e for e in os.environ.get('EXCLUDE', '').split(',') if e] + impl_keys
 ex_vendors = [v for v in os.environ.get('EXCLUDE_VENDOR', '').split(',') if v]
 if PLAN:
-    coord = state.get('coordinator')
+    coord = os.getenv('PLANNER') or state.get('planner') or state.get('coordinator')
     if coord in reg['models']:
         ex_vendors.append(lib.vendor_of(reg['models'][coord], ad.get(reg['models'][coord]['cli'])))
     if not ex_vendors:
-        sys.exit('review: a plan review needs the planner identity: set `coordinator` (roster key) in .maxxfactory/state.json or EXCLUDE_VENDOR=<vendor>')
+        sys.exit('review: a plan review needs the planner identity: set `planner` (roster key; legacy `coordinator`) in .maxxfactory/state.json or PLANNER / EXCLUDE_VENDOR=<vendor>')
 if ROLE == 'express_review' and not (state.get('pipeline') or {}).get('express_review_same_vendor'):
     # two reviewers of two vendors, neither the vendor of a model that wrote the change; a project whose owner allowed
     # same-vendor review (`pipeline.express_review_same_vendor`) still never takes an implementer's model id (EX below)
@@ -111,7 +112,7 @@ def chain(reg):
     no credit left count as unhealthy: they come last, after both tiers. The preference never picks a cooling reviewer."""
     head, spent = [], []
     for role in SCOPE:
-        order = [x for x in lib.pool(reg, role, ad) if x not in EX and x not in head + spent and lib.healthy(reg, x)
+        order = [x for x in lib.pool(reg, role, ad) if x not in EX and x not in head + spent and lib.healthy(reg, x) and (not PLAN or policy.planning_allowed(M, x, reg))
                  and not (role == FALLBACK and lib.on_coordinator_account(reg, reg['models'][x], ad.get(reg['models'][x]['cli'])))]
         if role == FALLBACK:
             TIER1.update(order)
@@ -168,6 +169,11 @@ if ROLE == 'express_review' and len(pick) < MIN:
     os.execve(sys.executable, [sys.executable, os.path.realpath(__file__), iss, n, brief, '1'], e)
 tiers = '/'.join(str(lv) for r in SCOPE for lv in lib.roles(reg)[r])
 while len(pick) < MIN:
+    pending = [x for x in lib.candidates(reg, ROLE, ad) if PLAN and x not in EX
+               and lib.healthy(reg, x) and not policy.planning_allowed(M, x, reg)]
+    if pending:
+        print('WAITING ON OWNER: Tier 0 planning reviewers are unavailable; explicit scoped Tier 1 planning approval is required for ' + ', '.join(pending))
+        sys.exit(2)
     ready = lib.vendor_ready_at(reg, SCOPE, max(MIN, 1), EX, ad)
     wait = (ready - lib.now()).total_seconds() if ready else None
     if wait is not None and wait <= window and os.environ.get('WAIT') != '0':
@@ -189,6 +195,8 @@ def run(x):
     cmd = [RM, 'run', 'review', brief, out, '--cwd', CWD, '--issue', iss, '--model', x, '--role', ROLE]
     if ex_vendors: cmd += ['--exclude-vendor', ','.join(ex_vendors)]
     if x in TIER1: cmd += ['--fallback-tier1']
+    if PLAN and coord:
+        cmd += ['--planner', coord]
     p = subprocess.run(cmd, capture_output=True, text=True)
     try:
         res = json.loads(p.stdout.strip().splitlines()[-1])

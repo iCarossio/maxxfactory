@@ -73,6 +73,7 @@ import functools, json, os, re, shlex, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
+import model_policy as policy
 
 print = functools.partial(print, flush=True)  # ordered with the output of ssh and rsync
 CONF = os.path.join(lib.CONFIG_DIR, 'remote.json')
@@ -981,26 +982,36 @@ def cmd_arrive(a):
     print('arrived: %s (dependencies, caches and build output were not copied%s)' % (repo, '; `setup` ran' if setup else ': install the dependencies before the checks run'))
 
 
-def coordinator_options(a):
+def coordinator_options(a, repo=None):
     cli = opt(a, '--cli', 'claude')
     if cli not in ('claude', 'codex'):
         die('--cli takes claude or codex')
     ad = lib.adapters()[cli]
     model = opt(a, '--model', '') if '--model' in a else None
+    if '--model' in a and not model:
+        die('--model takes one model ID')
     acc = opt(a, '--account')
     if '--account' in a and not acc:
         die('--account takes a login directory: --account ~/.claude-b')
     if acc:
         account_value(acc)
+    # 2026-12-19: never inherit a CLI's expensive default model for coordination.
+    try:
+        model = model or policy.default_coordinator(cli, account=acc)
+        why = policy.problem(repo or os.getcwd(), 'coordinate', model)
+    except ValueError as exc:
+        die(str(exc))
+    if why:
+        die(why)
     interactive_args(ad, model)
     return ad, model, acc
 
 
 def cmd_coordinate(a):
     """Replace this process with a foreground CLI. An unattended tmux pane still has a terminal."""
-    ad, model, acc = coordinator_options(a)
     if not all(os.isatty(fd) for fd in (0, 1, 2)):
         die('interactive coordinator needs a terminal on stdin, stdout and stderr. Use remote start or a real terminal')
+    ad, model, acc = coordinator_options(a)
     why = lib.run_host_problem(os.getcwd())
     if why:
         die(why)
@@ -1011,6 +1022,11 @@ def cmd_coordinate(a):
             die('coordinator login directory is missing')
         env[ad['account_env']] = directory
     env['AUTOPILOT_COORDINATOR'] = ad['name']
+    env.pop('CLAUDE_MODEL', None); env.pop('CODEX_MODEL', None)
+    env['AUTOPILOT_SESSION_MODEL'] = model
+    # The foreground CLI adds its own session ID where supported; this remains a
+    # unique launch identity for harnesses that do not export one.
+    env['AUTOPILOT_SESSION_ID'] = 'launch-' + str(os.getpid()) + '-' + str(time.time_ns())
     prompt = '/maxxfactory-continue'
     if ad['name'] == 'codex':
         skill = os.path.join(lib.HOME, 'skills', 'maxxfactory-continue', 'SKILL.md')
@@ -1023,7 +1039,7 @@ def cmd_coordinate(a):
 
 def cmd_start(a):
     repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local] [--account DIR] [--cli claude|codex] [--model ID]')
-    ad, model, acc = coordinator_options(a[1:])
+    ad, model, acc = coordinator_options(a[1:], repo)
     args = ['coordinate', '--cli', ad['name']]
     if model:
         args += ['--model', model]

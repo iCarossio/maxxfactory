@@ -367,7 +367,7 @@ def summary(r, ad):
         ks = [k for k, m in r['models'].items() if m['cli'] == name and not lib.excluded_reason(r, k, m, a)]
         if ks and not lib.installed(a):
             probs.append('CLI %s (%s) is not installed as an executable (an alias or shell function does not count): %s unusable -> install it or `harness set <key> excluded "not installed"`' % (name, a.get('binary', name), ', '.join(ks)))
-    for role in ('implement', 'review', 'plan_review', 'premortem', 'milestone_review', 'trivial'):
+    for role in ('implement', 'review', 'plan', 'plan_review', 'premortem', 'milestone_review', 'trivial'):
         ks = [k for k in lib.candidates(r, role, ad) if not lib.on_coordinator_account(r, r['models'][k], ad[r['models'][k]['cli']]) or role in lib.CHEAP_ROLES]
         if not ks:
             probs.append('role %s has no candidate of Tier %s -> add a model of that tier (harness add-model) or an account' % (role, '/'.join(map(str, rl[role]))))
@@ -387,7 +387,7 @@ def summary(r, ad):
             probs.append('no Tier 0 or Tier 1 model of another vendor than the coordinator (%s): plan reviews and pre-mortems cannot run' % ', '.join(sorted(cv)))
     # Planning is Tier 0 first, and the Express lane is Tier 1 work (2026-11-25): say what each can run on.
     if 0 in lib.roles(r)['plan_review'] and not any(lib.level_of(r, r['models'][k], ad[r['models'][k]['cli']]) == 0 for k in lib.candidates(r, 'plan_review', ad)):
-        probs.append('no Tier 0 model in the roster: planning reviews run on Tier 1 (logged as a tier fallback); add a Tier 0 subscription, or set "plan_tier0": false to make Tier 1 the rule')
+        probs.append('no Tier 0 model in the roster: planning or review on Tier 1 requires explicit scoped owner approval; plan_tier0=false alone does not grant consent')
     xi = [k for k in lib.candidates(r, 'express_implement', ad) if not r['models'][k].get('no_implement')]
     if not xi:
         probs.append('no Tier 1 model may implement (every one is flagged no_implement): an Express change cannot be written; remove `no_implement` from the entries that may, in models.json')

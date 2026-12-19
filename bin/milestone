@@ -607,11 +607,13 @@ def make_review_worktree(repo, mid):
         drop_review_worktree(repo, wt)
         die('review worktree: %s' % ((p.stderr or p.stdout or 'git worktree add failed').strip()))
     try:
-        src = lib.pdir(repo, 'state.json')
-        if os.path.exists(src):
-            os.makedirs(lib.pdir(wt), exist_ok=True)
-            with open(src) as f, open(lib.pdir(wt, 'state.json'), 'w') as g:
-                g.write(f.read())
+        # 2026-12-19: an isolated review is the same project and session. Carry
+        # explicit model-cost approvals with its state; do not broaden their scope.
+        for name in ('state.json', 'model-policy.json'):
+            src = lib.pdir(repo, name)
+            if os.path.exists(src):
+                os.makedirs(lib.pdir(wt), exist_ok=True)
+                lib.write_json_atomic(lib.pdir(wt, name), lib.read_json(src))
     except BaseException:
         drop_review_worktree(repo, wt)
         raise
@@ -826,7 +828,7 @@ def cmd_add(a):
     write_text(os.path.join(d, 'section.md'), section)
     plan_path = os.environ.get('AUTOPILOT_PLAN') or os.path.join(repo, 'PLAN.md')
     if not os.path.exists(plan_path): die(f'{plan_path} not found: the milestone section and its decision go there')
-    planner = a.planner or st.get('coordinator')
+    planner = a.planner or st.get('planner') or st.get('coordinator')
     ran_review_now = False
     # A spec edited before approval (findings folded in) is the expected flow; a spec edited and run again WITHOUT
     # --approved asks for a new review round of the new delta.
@@ -869,7 +871,7 @@ def cmd_add(a):
             if a.skip_premortem:
                 status['premortem'] = {'skipped': a.skip_premortem}
             else:
-                if not planner: die('no planner: pass --planner <roster key> or set `coordinator` in state.json')
+                if not planner: die('no planner: pass --planner <roster key> or set `planner` in state.json (legacy `coordinator`)')
                 ctx = open(plan_path).read()
                 write_text(os.path.join(d, 'premortem-input.md'),
                            f'# Pre-mortem scope: milestone "{spec["name"]}", added to a running project\n\n'
@@ -918,9 +920,11 @@ def cmd_add(a):
                                      {'WT': review_wt})  # the brief names the worktree the reviewer reads
                 if rc != 0: die(f'mkbrief failed: {err.strip()}')
                 extra = {'POOL': 'plan_review', 'WT': review_wt}
-                if a.planner and a.planner != st.get('coordinator'):
-                    reg = lib.load_reg(); ad = lib.adapters(); m = reg['models'].get(a.planner) or die(f'unknown planner {a.planner}')
-                    extra['EXCLUDE'] = a.planner; extra['EXCLUDE_VENDOR'] = lib.vendor_of(m, ad.get(m['cli']))
+                if planner:
+                    extra['PLANNER'] = planner
+                if planner and planner != (st.get('planner') or st.get('coordinator')):
+                    reg = lib.load_reg(); ad = lib.adapters(); m = reg['models'].get(planner) or die(f'unknown planner {planner}')
+                    extra['EXCLUDE'] = planner; extra['EXCLUDE_VENDOR'] = lib.vendor_of(m, ad.get(m['cli']))
                 print(f'plan review of milestone {mid} ...', flush=True)
                 rc, out, err = run(repo, [os.path.join(BIN, 'review'), f'milestone-{mid}', f'm{n}', brief.strip(), str(a.review_k)], extra)
                 status['review_round'] = n

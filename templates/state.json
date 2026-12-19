@@ -12,7 +12,7 @@
     "AGENTS.md",
     "PLAN.md"
   ],
-  "coordinator": "<roster key of the model this session runs: the planner (Tier 0) while planning, the coordinator (Tier 1) during a run>",
+  "coordinator": "<current Tier 1 execution coordinator roster key; keep the draft author separately in planner>",
   "coordinator_account": null,
   "tier_profile": "standard",
   "pipeline": {
@@ -34,5 +34,6 @@
   "blocked": [],
   "attempts": {},
   "notes": [],
-  "tickets_since_discovery": 0
+  "tickets_since_discovery": 0,
+  "planner": null
 }

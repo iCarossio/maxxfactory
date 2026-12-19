@@ -8,7 +8,8 @@ export AUTOPILOT_CONFIG_DIR=$SCR/cfg3; mkdir -p "$SCR/fake"; export AUTOPILOT_LO
 printf '#!/bin/sh\necho "${FAKE_MD_COUNT:-0}"\n' > $SCR/mdfind; chmod +x $SCR/mdfind; export AUTOPILOT_MDFIND=$SCR/mdfind AUTOPILOT_PS_SPOTLIGHT="" AUTOPILOT_SPOTLIGHT_ALLOWED=0 AUTOPILOT_SPOTLIGHT_RESTART_CMD=false  # never the real Spotlight index, server load or a real restart  # never probe the real CLIs here
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got '$2' want '$3'"; fi; }
-export AUTOPILOT_TOOL_UPDATES=off
+export AUTOPILOT_TOOL_UPDATES=off AUTOPILOT_SESSION_MODEL=claude-opus-5-5 AUTOPILOT_SESSION_ID="test-$SCR"
+unset CLAUDE_MODEL CODEX_MODEL
 (
   export HOME="$SCR/update-home" XDG_CONFIG_HOME="$SCR/update-home/.config"
   unset CLAUDE_CONFIG_DIR GROK_HOME DISABLE_AUTOUPDATER GROK_DISABLE_AUTOUPDATER OPENCODE_DISABLE_AUTOUPDATE
@@ -148,6 +149,20 @@ mkdir -p "$SCR/repo3" && cd "$SCR/repo3" && git init -q && echo base > tracked.t
 echo ".autopilot/" >> .git/info/exclude; mkdir -p .autopilot/tickets && python3 -c "
 import json;s=json.load(open('$H/templates/state.json'));s['branch']=__import__('subprocess').run(['git','branch','--show-current'],capture_output=True,text=True).stdout.strip();s['coordinator']='fk-a';s['worktrees_dir']='$SCR/repo3-wt';json.dump(s,open('.autopilot/state.json','w'))"
 cp $H/templates/ticket.md .autopilot/tickets/T-1.md
+# Old review/fallback fixtures explicitly consent to their fake Tier 1 planning calls.
+# The phase-policy regressions separately exercise absence and scope of consent.
+APPROVE_PLAN_FALLBACK() { python3 - "$1" <<'PY_APPROVE'
+import os,sys
+sys.path.insert(0,os.environ['H']+'/bin')
+import autopilot_lib as lib, model_policy as policy
+reg=lib.load_reg(); ad=lib.adapters()
+for key, model in reg['models'].items():
+    if lib.level_of(reg,model,ad.get(model['cli']))==1:
+        policy.record(sys.argv[1], 'planning', key, os.environ['AUTOPILOT_SESSION_ID'],
+                      'Test owner approves Tier 1 planning for this fixture and session.')
+PY_APPROVE
+}
+APPROVE_PLAN_FALLBACK "$SCR/repo3"
 LV() { python3 -c "
 import json,os,sys;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as lib
 r=lib.load_reg(warn=False);ad=lib.adapters();ks=json.loads(sys.argv[1]);print(sorted({lib.level_of(r,r['models'][k],ad[r['models'][k]['cli']]) for k in ks}))" "$1"; }
@@ -270,6 +285,7 @@ OUT=$(FAKE_BEHAVIOUR=premortem MODEL_TAG=x $H/bin/premortem PLAN.md --planner fk
 echo "$OUT" | grep -q "1 dropped" && echo "ok   malformed reason dropped" || { echo "FAIL malformed reason not reported: $OUT"; FAIL=$((FAIL+1)); }
 $H/bin/premortem PLAN.md --planner fk-a --allow-mid >/dev/null 2>&1; check "premortem --allow-mid refused" "$?" "1"
 $H/bin/harness add-model fk-g --cli opencode --model deepseek-x-pro --level 1 --subscription paid >/dev/null
+APPROVE_PLAN_FALLBACK "$SCR/repo3"
 OUT=$(FAKE_BEHAVIOUR=premortem MODEL_TAG=x $H/bin/premortem PLAN.md --planner fk-a --k 2); check "premortem --k 2 with a second Tier 1 vendor: fk-b + fk-g both passes -> 0" "$?" "0"
 check "merged reasons (same tag from both reviewers merges to 2)" "$(python3 -c "import json;print(len(json.load(open('.autopilot/plan/premortem.json'))['reasons']))")" "2"
 OUT=$(FAKE_BEHAVIOUR=premortem MODEL_TAG=x $H/bin/premortem PLAN.md --planner fk-a --k 2 --only-pass 2); check "only-pass 2 reuses validated pass 1 -> 0" "$?" "0"
@@ -295,6 +311,11 @@ $H/bin/harness add-model fk-z --cli claude --model claude-mythos-x --level 0 >/d
 FIRSTOF() { POOL $1 | python3 -c "import json,sys;print(json.load(sys.stdin)[0])"; }
 check "Tier 0 only in the plan roles (planning is Tier 0), never in another pool" "$(for p in implement fix review escalate trivial coordinate express_implement express_review; do POOL $p; done | grep -c fk-z) $(for p in plan_review premortem milestone_review; do POOL $p; done | grep -c fk-z)" "0 3"
 check "a plan role draws every Tier 0 before the first Tier 1 (10 seeds)" "$(for i in 1 2 3 4 5 6 7 8 9 10; do AUTOPILOT_SEED=$i FIRSTOF plan_review; AUTOPILOT_SEED=$i FIRSTOF premortem; done | sort -u | tr '\n' ' ')" "fk-z "
+R=$(FAKE_BEHAVIOUR=approve $H/bin/run-model run plan "$RB" .autopilot/out/draft.md --cwd "$PWD" --model fk-z | python3 -c "import json,sys;r=json.load(sys.stdin);print(r['status'],r['run_role'],r['level'])")
+check "Tier 0 drafting works without an implementation STATUS or review verdict contract" "$R $($H/bin/state get planner)" 'ok plan 0 "fk-z"'
+# Restore the fixture's planner identity after proving the draft records its author.
+$H/bin/state del planner >/dev/null
+
 python3 -c "import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r['plan_tier0']=False;json.dump(r,open(p,'w'))"
 check "plan_tier0 false keeps the plan roles on Tier 1" "$(POOL plan_review | grep -c fk-z) $(LV "$(POOL plan_review)")" "0 [1]"
 python3 -c "import json,os;p=os.environ['AUTOPILOT_CONFIG_DIR']+'/models.json';r=json.load(open(p));r.pop('plan_tier0');json.dump(r,open(p,'w'))"
@@ -843,6 +864,7 @@ check "decision: log sits before Approval" "$(awk '/^## Decision log/{d=NR} /^##
 # milestones: per-milestone ETA bars, stages recomputed from blockers, a milestone added a posteriori with its
 # pre-mortem, plan review, approval stop, decision, Linear creation (a local fake GraphQL server: no network) and sync.
 MR=$SCR/ms-repo; mkdir -p $MR/.autopilot && (cd $MR && git init -q && cp $H/templates/PLAN.md PLAN.md && git add -A && git -c user.email=t@t -c user.name=t commit -qm init) && echo ".autopilot/" >> $MR/.git/info/exclude
+APPROVE_PLAN_FALLBACK "$MR"
 MB=$(git -C $MR branch --show-current)
 MS() { AUTOPILOT_REPO=$MR ETA_LOAD=0 $H/bin/milestone "$@"; }
 ETA() { AUTOPILOT_REPO=$MR ETA_LOAD=0 $H/bin/eta "$@"; }
@@ -1198,6 +1220,7 @@ HEALTH() { python3 -c "import json,os;print(sorted(json.load(open(os.environ['AU
 AR=$SCR/ar-repo; mkdir -p $AR/.autopilot && (cd $AR && git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init)
 echo "{\"branch\": \"$(git -C $AR branch --show-current)\", \"project_id\": \"proj-1\", \"coordinator\": \"fx\", \"queue\": [\"T-1\"], \"inflight\": {}, \"done\": [], \"per_unit_min\": 60}" > $AR/.autopilot/state.json
 cd $AR; export AUTOPILOT_REPO=$AR
+APPROVE_PLAN_FALLBACK "$AR"
 SESS x 10 10 1
 CLEAN '{}'; SESS a 100 50 1; SESS b 10 10 1
 $H/bin/run-model usage --apply >/dev/null 2>&1
@@ -2080,6 +2103,7 @@ runtime, scratch = sys.argv[1:]
 with tempfile.TemporaryDirectory(dir=scratch) as root:
     os.mkdir(root+'/.maxxfactory')
     open(root+'/.maxxfactory/state.json','w').write('{}')
+    open(root+'/models.json','w').write('{"models":{},"health":{}}')
     for cli in ('claude','codex'):
         tool=root+'/'+cli
         with open(tool,'w') as f:
@@ -2087,7 +2111,8 @@ with tempfile.TemporaryDirectory(dir=scratch) as root:
         os.chmod(tool,0o700)
         env={'HOME':root,'PATH':root+':'+os.environ['PATH'],'AUTOPILOT_CONFIG_DIR':root}
         master,slave=pty.openpty()
-        args=[runtime+'/bin/remote','coordinate','--account','~','--model','test-model']
+        model='claude-opus-5-5' if cli=='claude' else 'gpt-6.1-sol'
+        args=[runtime+'/bin/remote','coordinate','--account','~','--model',model]
         if cli=='codex': args+=['--cli','codex']
         proc=subprocess.Popen(args,stdin=slave,stdout=slave,stderr=slave,env=env,cwd=root)
         os.write(master,b'hello\n')
@@ -2097,7 +2122,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as root:
             data+=os.read(master,4096)
         os.close(slave); os.close(master)
         text=data.decode()
-        print(proc.returncode==0 and 'reply hello '+cli+' '+root+' ' in text and '--model test-model' in text
+        print(proc.returncode==0 and 'reply hello '+cli+' '+root+' ' in text and '--model '+model in text
               and ('/maxxfactory-continue' in text) and ' exec ' not in text and ' -p ' not in text)
 PY
 )" "True
@@ -2145,9 +2170,9 @@ def ssh(h, cmd, **kw):
     return subprocess.CompletedProcess([],int('has-session' in cmd),reply)
 with patch.dict(fn.__globals__,host_of=lambda a: ('host',{'user':'run'}),where=lambda *a: {'rel':'project','owner':None},
                 rel_home=lambda path:'runtime',sync_runtime=lambda *a:None,ssh=ssh), patch('time.sleep'), patch.dict(fn.__globals__,print=lambda *a,**kw: calls.append(str(a[0]))):
-    fn(['/project','--cli','codex','--model','test-model'])
+    fn(['/project','--cli','codex','--model','gpt-6.1-sol'])
     launch=next(c for c in calls if 'tmux new ' in c)
-    print('has-session -t =mf-project' in calls[0], '-n coordinator' in launch, 'remote coordinate --cli codex --model test-model' in launch,
+    print('has-session -t =mf-project' in calls[0], '-n coordinator' in launch, 'remote coordinate --cli codex --model gpt-6.1-sol' in launch,
           any('WAITING' in c for c in calls), not any('send-keys' in c for c in calls))
 PY
 )" "True True True True True"
@@ -2248,6 +2273,8 @@ check "runtime delivery rejects private commit messages before staging"   "$? $(
 deliver_fixture git commit -qm unrelated
 deliver_fixture bin/update-push 'feat(test): follow up' 'update file' > "$UP/ahead.log" 2>&1
 check "runtime delivery refuses to push earlier unrelated local commits"   "$? $(deliver_fixture git rev-list --count HEAD) $(deliver_fixture git --git-dir="$UP/target" rev-list --count published)" "2 3 2"
-python3 "$H/tests/runtime_reconcile.py" > "$SCR/reconcile.log" 2>&1
+python3 "$H/tests/runtime_reconcile.py" ReconcileTests > "$SCR/reconcile.log" 2>&1
 check "runtime reconciliation: worker launch markers and ticket-owned note paths" "$?" "0"
+python3 "$H/tests/runtime_reconcile.py" PhasePolicyTests > "$SCR/phase-policy.log" 2>&1
+check "phase model defaults, scoped owner approvals, model-switch guard and review inheritance" "$?" "0"
 echo "=== $PASS passed, $FAIL failed"

@@ -15,9 +15,9 @@ similarity), ranks by probability x impact and writes:
 
 Hard rules (fail closed):
 - --planner <roster key> is required (or --exclude-vendor): the planner's vendor and model id are excluded on every
-  account, so a model never reviews its own plan. The recorded project coordinator (state.json `coordinator`) is
+  account, so a model never reviews its own plan. The recorded planner (state.json `planner`, legacy `coordinator`) is
   excluded the same way `run-model` excludes it for a plan role: picker and runner must refuse the same keys;
-- reviewers are Tier 0 first, Tier 1 when no Tier 0 model is eligible (logged by run-model), never lower (roles premortem / plan_review, drawn at random weighted by the credit left on each
+- reviewers are Tier 0 first, explicitly approved Tier 1 when no Tier 0 model is eligible (logged by run-model), never lower (roles premortem / plan_review, drawn at random weighted by the credit left on each
   account), k distinct vendors; when fewer are available the run is degraded, never filled with a second model of the
   same vendor nor with another tier (the old --allow-mid is refused);
 - a reviewer that modified the tree, or whose output does not parse, does not count.
@@ -32,6 +32,7 @@ import concurrent.futures as cf, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
+import model_policy as policy
 
 RM = os.path.join(lib.HERE, 'run-model')
 IMPACT = {'fatal': 3.0, 'severe': 2.0, 'moderate': 1.0}
@@ -73,19 +74,25 @@ if not ex_vendors:
     sys.exit('premortem: --planner <roster key> (or --exclude-vendor <vendor>) is required: a model must not review its own plan')
 # Same exclusion run-model applies for a plan role (bin/run-model, PLAN_ROLES): the recorded coordinator's vendor.
 # Without it the weighted draw can select that vendor and the runner returns status "excluded" immediately.
-coord = lib.load_state(repo).get('coordinator')
+coord = planner or lib.load_state(repo).get('planner') or lib.load_state(repo).get('coordinator')
 if coord in reg['models']:
     ex_keys.append(coord); ex_vendors.append(lib.vendor_of(reg['models'][coord], ad.get(reg['models'][coord]['cli'])))
 EX = lib.expand_exclusions(reg, keys=ex_keys, vendors=ex_vendors, ad=ad)
 if '--allow-mid' in args:
     sys.exit('premortem: --allow-mid was removed by the tier policy: pre-mortems are Tier 0, then Tier 1, never lower (run-model wait premortem, or tell the owner)')
+pending = [key for key in lib.candidates(reg, 'premortem', ad) if key not in EX
+           and not policy.planning_allowed(repo, key, reg)]
+EX.update(pending)
 pick, vendors = lib.pick_reviewers(reg, ['premortem', 'plan_review'], k, EX, ad)
+if pending:
+    print('Tier 1 planning approval required for: ' + ', '.join(pending))
+
 names = ', '.join('%s (%s)' % (x, v) for x, v in zip(pick, vendors)) or 'none'
 print('reviewers: %s  (excluded vendors: %s; Tier 1)' % (names, ', '.join(sorted(set(ex_vendors)))))
 if '--dry-run' in args:
     sys.exit(0 if len(pick) >= k else 1)
 if not pick:
-    print('NO_REVIEWER: no healthy Tier 0 or Tier 1 model outside the excluded vendors (run-model health / usage; wait: run-model wait premortem; tell the owner)'); sys.exit(2)
+    print('WAITING ON OWNER: approve a scoped Tier 1 planning exception, or wait for Tier 0. NO_REVIEWER: no healthy Tier 0 or approved Tier 1 model outside the excluded vendors (run-model health / usage; wait: run-model wait premortem; tell the owner)'); sys.exit(2)
 out_dir = os.path.abspath(opt(args, '--out-dir', lib.pdir(repo, 'plan'))); os.makedirs(out_dir, exist_ok=True)
 plan = open(plan_path).read()
 plan_digest = lib.digest_text(plan)
@@ -111,6 +118,8 @@ def brief_for(key, n, mine, other):
 def run(key, n, mine=None, other=None):
     out = os.path.join(out_dir, f'premortem-{key}-{n}.md')
     cmd = [RM, 'run', 'review', brief_for(key, n, mine, other), out, '--cwd', repo, '--standalone', '--pool', 'premortem', '--exclude-vendor', ','.join(sorted(set(ex_vendors))), '--model', key]
+    if coord:
+        cmd += ['--planner', coord]
     p = subprocess.run(cmd, capture_output=True, text=True)
     try: res = json.loads(p.stdout.strip().splitlines()[-1])
     except Exception: res = {'status': 'error', 'raw': p.stdout[-300:]}

@@ -30,8 +30,8 @@ Confirmed by the owner at intake (verbatim), from `bin/run-model pool <role>`:
 
 | Phase | Tier | Models and accounts now (capacity, credit left) | Excluded / last resort |
 |---|---|---|---|
-| Planning (the planner session) | 0 (1 without a Tier 0 subscription) | | |
-| Pre-mortem, plan review, milestone review | 0, another vendor than the planner (1 when no Tier 0 is eligible, logged) | | |
+| Planning draft (delegated or planning-only session) | 0 (1 only with scoped owner approval) | | |
+| Pre-mortem, plan review, milestone review | 0, another vendor than the planner (1 only with scoped owner approval, logged) | | |
 | Coordination of the run | 1 | | coordinator account: protected |
 | Express changes (small, no risk flag): implementation, and review of the final diff | 1; two reviewers of two vendors, neither the implementer's | | entries flagged `no_implement` never implement |
 | Implementation and fix rounds | 2 (3 only if pinned) | | coordinator account: last resort |
@@ -129,3 +129,5 @@ before the change is acted on, then mirrored in Linear. A change of plan without
 ## Approval
 - Pre-mortem reviewed by: <models> on <date>
 - Plan approved by: <owner> on <date>
+
+Model cost policy: Tier 0 drafts and adversarial planning reviews, Tier 1 coordination, Tier 1/2 implementation by lane/profile. Exceptions require explicit owner evidence scoped to the current project, model, phase and session (`bin/phase-policy`); general plan or technical approval does not grant an exception.

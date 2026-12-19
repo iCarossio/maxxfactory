@@ -17,6 +17,8 @@ You are the coordinator who leaves. The next one starts with `/maxxfactory-conti
 
 ## Steps
 
+0. **Model phase.** The destination coordinates on Tier 1 by default and runs the gate in `/maxxfactory-continue` (`references/model-phases.md` in the shared runtime repository). Preserve state.json `planner` when the coordinator changes. A planning-only Tier 0 session may prepare the handoff or launch a Tier 1 replacement, but must not merge or dispatch while its coordinate gate is blocked. Continuing on Tier 0 requires explicit current-session owner tier approval; planning consent and standing technical auto-approval do not transfer.
+
 1. **Find the run.** The nearest `.maxxfactory/state.json`. None: say so and stop, there is nothing to hand over. The next coordinator works on another machine: finish these steps, then `bin/remote doctor --repo <repo>` must exit 0 and the owner runs `bin/remote move <repo> --to <machine>` and `bin/remote start <repo>` (the pipeline stops here and the run belongs to that machine).
 2. **`bin/handoff check`.** Fix every `BLOCK` line with the command it names, then run it again:
    - `decisions`: `bin/decision pending`, mirror each entry in Linear, `bin/decision synced`.
