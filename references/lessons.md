@@ -417,3 +417,9 @@ What the runtime does now:
 ## Current model IDs can hide outdated coding tools (2026-12-19)
 
 Model discovery kept the roster current while CLI update settings could drift. The runtime now checks user settings on entry and during runs, prefers native automatic installation, and schedules recognized package installations separately. It reports settings it cannot safely repair.
+
+## pbcopyenv fails on a Linux server: `command not found: pbpaste` (2026-12-19)
+
+Symptom: on a Linux server, `! pbcopyenv NAME` printed `pbcopyenv:7: command not found: pbpaste` and wrote nothing; the owner could not hand over a key.
+Cause: the helper read the clipboard with `pbpaste` only (macOS). A server has no clipboard, and a `!` command of an agent session has no terminal to ask in.
+Now: `shell/pbcopyenv.zsh` reads `pbpaste`, `wl-paste`, `xclip` or `xsel`; with none, it asks in the terminal without echo; with no terminal either, it writes nothing and prints the line to run in a terminal of that machine. The self-test covers the three cases. A shell that pasted an older copy of the function into `~/.zshrc` keeps the old behaviour until it sources the file instead.

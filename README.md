@@ -185,9 +185,9 @@ An agent often needs a token (an API key for the app under test, `LINEAR_API_KEY
 
 That appends `MY_SUPER_TOKEN_NAME=<clipboard>` to `.env` in the current folder (created if missing, readable by you only) and prints only `pbcopyenv: added MY_SUPER_TOKEN_NAME to <path>`, never the value. It refuses an empty or multi-line clipboard and warns when the name is already in the file. Keep `.env` in `.gitignore`.
 
-On a server with no clipboard, run `bin/remote env NAME --repo <repo>` on your own machine instead: it sends this machine's clipboard to `<repo>/.env` there, never printed.
+The clipboard is read with `pbpaste` on macOS, and with `wl-paste`, `xclip` or `xsel` on a Linux desktop. Where no clipboard command works (a Linux server, an SSH session), it asks for the value in the terminal without echoing it; from a `!` command there is no terminal, so it writes nothing and prints the line to run in a terminal of that machine (`cd <folder of the .env> && pbcopyenv NAME`). From your own machine, `bin/remote env NAME --repo <repo>` also sends your clipboard to `<repo>/.env` on a registered server, never printed.
 
-`/maxxfactory-init` offers to install it. By hand (zsh on macOS), from the clone, then open a new terminal and a new session:
+`/maxxfactory-init` offers to install it. By hand (zsh, macOS or Linux), from the clone, then open a new terminal and a new session:
 
 ```bash
 echo "source $PWD/shell/pbcopyenv.zsh" >> ~/.zshrc
@@ -203,7 +203,7 @@ prompts/     briefs for implementers, reviewers and the pre-mortem
 templates/   example roster, state, plan and ticket
 references/  lessons from real runs
 tests/       behavioural suite against a fake harness (no quota spent)
-shell/       pbcopyenv, a zsh helper that puts a secret from the clipboard into .env
+shell/       pbcopyenv, a zsh helper that puts a secret from the clipboard (or a hidden prompt) into .env
 ```
 
 ## License

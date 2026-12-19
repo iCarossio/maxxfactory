@@ -2069,4 +2069,21 @@ bad = subprocess.run(['python3', H + '/bin/remote', 'start', '/x', '--local', '-
 print(c.startswith('CLAUDE_CONFIG_DIR="$HOME"/.claude-b '), out, m.coordinator_cmd(ad) == m.coordinator_cmd(ad, account=None), bad.returncode != 0, '--account takes' in bad.stderr + bad.stdout)
 EOF2
 )" "True /h/.claude-b True True True"
+# pbcopyenv (rule 2026-12-19): clipboard on macOS or a Linux display, else a hidden prompt in a
+# terminal, else nothing written; the value is never printed.
+if command -v zsh >/dev/null 2>&1; then
+  PB="$SCR/pbcopyenv"; mkdir -p "$PB/bin" "$PB/a" "$PB/b" "$PB/c"
+  printf '#!/bin/sh\nprintf clip-value-1\n' > "$PB/bin/xclip"; chmod +x "$PB/bin/xclip"
+  (cd "$PB/a" && env -i HOME="$PB" PATH="$PB/bin:/usr/bin:/bin" DISPLAY=:0 zsh -fc "source '$H/shell/pbcopyenv.zsh'; pbcopyenv TOK_A" > "$PB/a.out" 2>&1)
+  check "pbcopyenv reads a Linux clipboard (xclip), writes NAME=value with mode 600, prints no value" \
+    "$? $(cat "$PB/a/.env") $(stat -c %a "$PB/a/.env" 2>/dev/null || stat -f %Lp "$PB/a/.env") $(grep -c clip-value-1 "$PB/a.out")" "0 TOK_A=clip-value-1 600 0"
+  (cd "$PB/b" && env -i HOME="$PB" PATH=/usr/bin:/bin zsh -fc "source '$H/shell/pbcopyenv.zsh'; pbcopyenv TOK_B" < /dev/null > "$PB/b.out" 2>&1)
+  check "pbcopyenv with no clipboard and no terminal writes nothing and names the terminal command" \
+    "$? $(test -e "$PB/b/.env" && echo written || echo none) $(grep -c 'run it in a terminal' "$PB/b.out")" "1 none 1"
+  if command -v script >/dev/null 2>&1 && script -qec true /dev/null >/dev/null 2>&1; then
+    (cd "$PB/c" && (sleep 1; printf 'typed-value-1\n') | env -i HOME="$PB" PATH=/usr/bin:/bin TERM=dumb script -qec "zsh -fc 'source $H/shell/pbcopyenv.zsh; pbcopyenv TOK_C'" /dev/null > "$PB/c.out" 2>&1)
+    check "pbcopyenv with no clipboard asks in the terminal without echo" \
+      "$(cat "$PB/c/.env" 2>/dev/null) $(grep -c typed-value-1 "$PB/c.out")" "TOK_C=typed-value-1 0"
+  fi
+fi
 echo "=== $PASS passed, $FAIL failed"
