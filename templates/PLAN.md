@@ -1,6 +1,6 @@
 # <Project name>
 
-**Owner:** <who decides> · **Deadline:** <date> · **Repo:** <path or URL> · **Default branch:** <main>
+**Owner:** <who decides> · **Deadline:** <date> · **Repo:** <path or URL> · **Default branch:** <main> · **Delivery branch on origin:** <destination>
 
 ## Goal
 <One paragraph: what exists at the deadline that does not exist today, for whom, and why now.>

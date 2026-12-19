@@ -29,6 +29,7 @@ Goal: at the end, `git status` is empty, `git worktree list` holds only the main
    - Directories in the worktrees directory that git does not know (no entry in `git worktree list`): an orphan directory. If it holds no file outside build output and dependencies, remove it. If it holds files, copy them as a tarball to `.maxxfactory/gc/<name>-<time>.tgz` (or the scratchpad when there is no `.maxxfactory/`), then remove it, and name the tarball in the report.
    - Never touch worktrees of other repositories, even if they sit in the same parent folder.
 
+4b. Before cleaning up a finished project branch, check `bin/gate delivery` as described in the run skill. Preserve an unverified project branch.
 5. **Branches.** `git branch -vv --format='%(refname:short) %(upstream:short) %(upstream:track)'`. For each local branch other than the current one, the default branch, the project branch and the in-flight ones:
    - fully merged into the current or the default branch (`git branch --merged`, or `git cherry` shows no `+`): `git branch -d` (`-D` only after `git cherry` proved every commit is in).
    - identical to its upstream (`[gone]` excluded, no `ahead`): the remote keeps it; delete the local copy and print the remote ref so the owner can restore it (`git branch <name> <remote>/<name>`).

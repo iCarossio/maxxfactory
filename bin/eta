@@ -752,6 +752,9 @@ for x in spotlight:
     print(x)
 if RUN:
     print(RUN['line'])
+    # The ticket clock and delivery are separate. Status stays offline (2026-12-19).
+    if RUN['state'] == 'DONE':
+        print('DELIVERY: verify with bin/gate delivery before closing the project')
 if rows:
     w = max(len(r['name']) for r in rows)
     for r in rows:

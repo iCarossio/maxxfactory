@@ -9,7 +9,12 @@ check goes over its budget (10 min) or the release gate over its own (20 min), n
 
   gate ticket  [--base REF] [--dry-run]   # affected test files + smoke (base: --base, $MF_BASE, else state.json branch)
   gate release [--jobs N] [--dry-run]     # the full suite, once, sharded; without `gate.list` the state.json `checks`
+  gate delivery                         # verify project closure against origin (2026-12-19), without publishing
   gate times   [--top N]                  # the last runs and the slowest test files
+
+Delivery checks every commit on the project branch against the live destination. Set delivery.target to a
+branch name in state.json (default: origin's default branch). delivery.deferred maps full commit IDs to
+decision IDs. The synced decision must say "Defer <full commit ID> <reason>" in its change field. Exit 1 for outstanding work, 2 when proof is unavailable. Recheck before closing.
 
 Settings, state.json `gate` (all optional but `list` and `run` for sharding):
   list      shell command printing the project's test files, one per line (e.g. `git ls-files 'tests/test_*.py'`)
@@ -322,7 +327,86 @@ def cmd_times(a):
     return 0
 
 
+def delivery():
+    """Check both copies of the project branch. A stale local target or a failed fetch cannot prove delivery."""
+    repo = lib.find_repo()
+    st = lib.load_state(repo)
+    cfg = st.get('delivery', {})
+    source = st.get('branch')
+    if any(lib.open_tickets(st)):
+        print('DELIVERY: open tickets remain')
+        return 1
+    if not isinstance(cfg, dict) or not isinstance(source, str) or not source:
+        raise ValueError('check branch and delivery in state.json')
+    target = cfg.get('target', '')
+    deferred = cfg.get('deferred', {})
+    if not isinstance(deferred, dict) or not isinstance(target, str):
+        raise ValueError('expected delivery.target (branch) and delivery.deferred (commit to decision map)')
+
+    def git(*args):
+        p = subprocess.run(['git', '--no-replace-objects', '-C', repo, *args], text=True, capture_output=True,
+                           timeout=90, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+        if p.returncode:
+            raise ValueError('git %s failed. Check the refs, history and access to origin' % args[0])
+        return p.stdout.strip()
+
+    if git('rev-parse', '--is-shallow-repository') != 'false':
+        raise ValueError('fetch complete history first')
+    src = 'refs/heads/' + source
+    git('check-ref-format', src)
+    local = git('rev-parse', '--verify', src)
+    if target:
+        git('check-ref-format', 'refs/heads/' + target)
+    refs = git('ls-remote', '--symref', 'origin', 'HEAD', src, 'refs/heads/' + (target or source))
+    remote = {}
+    for line in refs.splitlines():
+        value, ref = line.split('\t')
+        if value.startswith('ref: refs/heads/') and ref == 'HEAD' and not target:
+            target = value[len('ref: refs/heads/'):]
+        else:
+            remote[ref] = value
+    dest = remote.get('refs/heads/' + target) if cfg.get('target') else remote.get('HEAD')
+    if not target or not dest:
+        raise ValueError('destination missing on origin. Set delivery.target to the intended branch')
+    tips = {local, remote.get(src, local)}
+    for sha in tips | {dest}:
+        if lib.git(repo, 'cat-file', '-e', sha).returncode:
+            git('fetch', '--no-tags', '--no-write-fetch-head', 'origin', sha)
+    for tip in tips:
+        git('merge-base', dest, tip)
+    missing = git('rev-list', *sorted(tips), '--not', dest).splitlines()
+    print('DELIVERY: %s %s -> origin/%s %s' % (source, ', '.join(sorted(tips)), target, dest))
+    decisions = set()
+    if any(sha in deferred for sha in missing):
+        tool = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'decision')
+        entries = subprocess.run([tool, 'list'], cwd=repo, capture_output=True, text=True, timeout=30)
+        if entries.returncode:
+            raise ValueError('cannot read decision log')
+        for line in entries.stdout.splitlines():
+            row = re.match(r'^(D-\d+)  \S+  \[(?!pending\])[^]]+\]  Defer ([a-f0-9]{40,64}) (.+?)  <- .+', line)
+            if row and row[3].strip():
+                decisions.add((row[1], row[2]))
+    pending = 0
+    for sha in missing:
+        decision = deferred.get(sha)
+        if isinstance(decision, str) and (decision, sha) in decisions:
+            print('DEFERRED %s %s' % (sha, decision))
+        else:
+            pending += 1
+            print('PENDING %s %s' % (sha, git('show', '-s', '--format=%s', sha)))
+    if git('rev-parse', '--verify', src) != local or st != lib.load_state(repo):
+        raise ValueError('project changed during the check. Run again')
+    print('DELIVERY: %s, %d pending, %d deferred' % ('BLOCKED' if pending else 'PASS', pending, len(missing) - pending))
+    return int(bool(pending))
+
+
 def main(a):
+    if a == ['delivery']:
+        try:
+            return delivery()
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            print('DELIVERY: unverified, %s' % exc)
+            return 2
     if not a or a[0] in ('-h', '--help') or a[0] not in ('ticket', 'release', 'times'):
         print(__doc__); return 0 if a and a[0] in ('-h', '--help') else 2
     if a[0] == 'times':

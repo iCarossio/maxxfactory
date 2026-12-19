@@ -4,6 +4,7 @@
   "team": "<Linear team key>",
   "branch": "maxxfactory/<project-slug>",
   "push": false,
+  "delivery": { "target": "", "deferred": {} },
   "trailer": "",
   "checks": [],
   "checks_fast": [],

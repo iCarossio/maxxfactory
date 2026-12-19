@@ -445,3 +445,7 @@ A session name alone left the owner to reconstruct the login and target. The lau
 ## Verified runtime updates stayed local (2026-12-19)
 
 The update workflow required a second request to commit. A working fix could therefore be missing from the shared branch. A request to change MaxxFactory now authorizes delivery of that update unless the requester limits it. After verification, `bin/update-push` commits only the named files, pushes to the configured upstream and checks the remote commit ID. Earlier local commits or remote divergence stop delivery before the commit. Each managed project retains its own publishing rules.
+
+### The ticket queue ended with unpublished commits (2026-12-19)
+
+A release shipped before follow-up work finished. The clock then stopped with every ticket done and a green suite on the project branch. The next coordinator assumed the follow-ups had shipped. Check `bin/gate delivery` against the intended branch before project closure. Record the exact commits and decisions for work left behind.

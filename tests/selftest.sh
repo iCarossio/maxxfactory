@@ -762,6 +762,46 @@ check "run state: a ticket in the pipeline while no clock runs -> STUCK" "$(RE |
 RST '"queue": [], "inflight": {}, "done": ["A", "B"]'
 check "wait-approval: ends on DONE" "$(cd $RS && $H/bin/pipeline wait-approval --interval 0.1 --tick 0)" "RUN: DONE | 2/2 tickets done, nothing left to run"
 check "pipeline status: the verdict is the first line" "$(cd $RS && $H/bin/pipeline status | head -1)" "RUN: DONE | 2/2 tickets done, nothing left to run"
+check "delivery: a finished queue still needs verification" "$(cd "$RS" && "$H/bin/pipeline" status | grep -c '^DELIVERY: verify')" "1"
+DR=$SCR/delivery
+git init -q -b trunk "$DR"
+git init -q --bare -b trunk "$DR.git"
+mkdir "$DR/.maxxfactory"
+git -C "$DR" remote add origin "$DR.git"
+DC() { git -C "$DR" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "$1"; }
+DG() { AUTOPILOT_REPO="$DR" "$H/bin/gate" delivery; }
+DS() { printf '{"branch":"work","done":["A"],"delivery":{%s}}\n' "$1" > "$DR/.maxxfactory/state.json"; }
+DC base; git -C "$DR" push -q origin trunk
+git -C "$DR" switch -q -c work
+DC implementation; D1=$(git -C "$DR" rev-parse HEAD)
+DS ''
+OUT=$(DG); check "delivery: unfinished before publication" "$? $(echo "$OUT" | grep -c "^PENDING $D1 ")" "1 1"
+git -C "$DR" push -q origin work:review
+DS '"target":"review"'
+OUT=$(DG); check "delivery: configured destination" "$? $(echo "$OUT" | grep -c 'DELIVERY: PASS')" "0 1"
+DC followup; D2=$(git -C "$DR" rev-parse HEAD)
+DS "\"target\":\"review\",\"deferred\":{\"$D2\":\"D-1\"}"
+printf '# Plan\n' > "$DR/PLAN.md"
+OUT=$(DG); check "delivery: no invented deferral" "$?" "1"
+AUTOPILOT_REPO="$DR" "$H/bin/decision" add --source check:review --change "Defer $D2 until the next window" --by coordinator --linear pending >/dev/null
+OUT=$(DG); check "delivery: an unsynced decision is pending" "$?" "1"
+AUTOPILOT_REPO="$DR" "$H/bin/decision" synced D-1 https://example.invalid/review >/dev/null
+OUT=$(DG); check "delivery: only an exact logged deferral counts" "$? $(echo "$OUT" | grep -c "^DEFERRED $D2 D-1")" "0 1"
+DS "\"deferred\":{\"$D1\":\"D-1\"}"
+OUT=$(DG); check "delivery: decision does not cover a different commit" "$? $(echo "$OUT" | grep -c '^PENDING ')" "1 2"
+git -C "$DR" push -q origin work:trunk
+DS ''
+OUT=$(DG); check "delivery: earlier PR already merged through another branch" "$?" "0"
+git -C "$DR.git" update-ref refs/heads/trunk "$D1"
+OUT=$(DG); check "delivery: stale tracking ref cannot prove publication" "$? $(echo "$OUT" | grep -c "^PENDING $D2 ")" "1 1"
+git -C "$DR" push -q origin work
+git -C "$DR" switch -q trunk; git -C "$DR" branch -f work "$D1"
+OUT=$(DG); check "delivery: a remote follow-up survives a local rewind" "$? $(echo "$OUT" | grep -c "^PENDING $D2 ")" "1 1"
+DS '"target":"unavailable"'
+OUT=$(DG); check "delivery: missing target fails closed" "$?" "2"
+printf '{"branch":"work","queue":["A"]}\n' > "$DR/.maxxfactory/state.json"
+OUT=$(DG); check "delivery: open ticket blocks closure" "$? $OUT" "1 DELIVERY: open tickets remain"
+
 check "eta --from-mcp: refuses a partial page" "$(ETA_LOAD=0 AUTOPILOT_REPO=$ER $H/bin/eta --from-mcp $ER/.autopilot/mcp-partial.json >/dev/null 2>&1; echo $?)" "1"
 rm -f $ER/.autopilot/eta-history.jsonl
 check "eta --from-mcp: milestone order, done/inflight, canceled dropped, blocker depth" "$(ETA_LOAD=0 AUTOPILOT_REPO=$ER $H/bin/eta --from-mcp $ER/.autopilot/mcp.json --json | python3 -c "
