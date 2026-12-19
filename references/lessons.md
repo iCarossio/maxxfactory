@@ -427,3 +427,17 @@ Now: `shell/pbcopyenv.zsh` reads `pbpaste`, `wl-paste`, `xclip` or `xsel`; with 
 ## Runtime copies drift across machines (2026-12-19)
 
 Independent runtime edits left useful fixes on separate machines and branches. Reconciliation preserves both commit histories and pending changes before combining them. Worker runs now set both `AUTOPILOT_MODEL_RUN` and `MAXXFACTORY_MODEL_RUN`; the ETA hook accepts either marker so sessions started by either version remain compatible. Ticket-owned note paths and Linux secret entry remain supported. Clipboard tests isolate command lookup from the host desktop. Portable fixtures normalize temporary paths before comparing worktree locations.
+
+## Attaching to a running project left no way to give instructions (2026-12-19)
+
+Symptom: a terminal showed a blank pane or a status view. A similar session name could hide the fact that the coordinator had exited.
+
+Cause: an alternate CLI was launched with worker flags and closed input. The normal launcher supported only one coordinator CLI. A named attachment could create an empty shell.
+
+The runtime now launches either supported coordinator CLI in the foreground through `bin/remote coordinate`. It requires terminal input and output, rejects worker flags and keeps model and login selection separate. Remote starts open a dedicated coordinator window. Named attachments use an exact session and never create a replacement. The pipeline and worker jobs continue in the background.
+
+Existing interactive sessions need no change. To replace a legacy service, hand off the run, retire the old coordinator and its restart loop, then run `bin/remote coordinate` from a project terminal. Preserve active worker jobs.
+
+## A VPS update did not say how to reconnect (2026-12-19)
+
+A session name alone left the owner to reconstruct the login and target. The launcher and location check now print a pasteable SSH command. The run stores the SSH destination in its tmux session so the coordinator can reproduce the command with `bin/remote link` in every VPS reply. The command targets a live interactive window and stays out of shared project records.

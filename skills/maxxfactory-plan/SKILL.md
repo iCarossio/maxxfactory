@@ -138,6 +138,8 @@ From now on, a change of plan reaches Linear as well as `PLAN.md`: re-sync the p
 
 ## 8. Handoff
 
+1. If execution follows, keep the current interactive coordinator or launch one through `bin/remote start` as in `/maxxfactory-continue` step 0. Never create a second coordinator for an active run. Include the SSH command from `bin/remote link` in the VPS reply.
+
 - Commit `PLAN.md` on a branch `maxxfactory/<project-slug>` if the user agrees (ask; the user is here). Add `.maxxfactory/` to `.git/info/exclude`.
 - Seed `<repo>/.maxxfactory/state.json` from `templates/state.json`: project, project id, team, branch, push, checks, coordinator. Then `bin/milestone seed .maxxfactory/plan/tickets.json`: `milestones`, `blockers`, `sizes`, `queue`, `stages` and `critical_path` from the plan (with MCP tools, write `tickets.created.json` in the same format first). Then `bin/milestone sync`: target dates and the first milestone bars in Linear.
 - Tell the user, in a few lines: the Linear project link, the number of tickets and milestones, the top three failure reasons and their guardrails, the human prerequisites deferred (what each holds back, and when the owner said they would provide it), and that `/maxxfactory-run` will execute it.

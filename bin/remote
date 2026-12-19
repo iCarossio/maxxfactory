@@ -31,6 +31,8 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
                                          # blocks a run there. The tracker key is checked in the project (--repo, default:
                                          # the project of the working directory), here and in its copy there
   remote env NAME --repo PATH [-H ALIAS] # this machine's clipboard -> NAME=<value> in <repo>/.env there; never printed
+  remote link [<repo>|--session S] [-H ALIAS]
+                                         # print the owner's SSH command for a live tmux window, no attachment
   remote attach [-H ALIAS] [--session S] # SSH + tmux: the session survives a disconnect (default session `maxxfactory`)
   remote where <repo> [-H ALIAS]         # which machine the project's run belongs to, and what runs on each
   remote stop <repo> [-H ALIAS]          # stop the run where it runs: the pipeline and every bgrun job, and on a remote
@@ -43,9 +45,11 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
                                          # takes along the objects, its branches and its worktree records of the
                                          # repository it belongs to. Refused when the target copy holds
                                          # the run, or exists and was not left by a previous move (--force)
-  remote start <repo> [-H ALIAS|--local] [--account DIR]
+  remote coordinate [--cli claude|codex] [--model ID] [--account DIR]
+                                         # foreground coordinator in the current project terminal (also used by start)
+  remote start <repo> [-H ALIAS|--local] [--account DIR] [--cli claude|codex] [--model ID]
                                          # start the run on the machine that holds it: on a remote, a tmux session
-                                         # `mf-<repo>` with Claude Code running /maxxfactory-continue; it answers
+                                         # `mf-<repo>` with an interactive coordinator (default Claude Code). It answers
                                          # Claude Code's folder-trust and bypass-permissions questions there itself.
                                          # --account: the coordinator's login there (its config directory, e.g.
                                          # ~/.claude-b, set in CLAUDE_CONFIG_DIR); default: the default login
@@ -53,6 +57,9 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
 `move` to a remote and `start` on a remote first copy this maxxfactory checkout there, so the run never starts on
 older scripts than the ones here.
 
+Rule (2026-12-19): coordinators always run interactively with a terminal. Named sessions use exact targets.
+Show the exact SSH attach command to the owner whenever reporting remote work.
+Workers and the pipeline remain background jobs. A dashboard cannot take the coordinator's place.
 Rules (2026-12-03): a project's run belongs to one machine at a time (state.json `run_host`, see lib.run_host_problem;
 the pipeline refuses to move tickets elsewhere); it moves only by `remote move`, never by copying files by hand.
 OAuth logins are made fresh on each machine: a copied OAuth file is rotated by one machine and logs the other out.
@@ -393,7 +400,19 @@ def project_check_line(name, ok_there, repo, has_copy):
             'or remote env LINEAR_API_KEY --repo %s' % repo), True
 
 
-def coordinator_cmd(ad, prompt='/maxxfactory-continue', account=None):
+def interactive_args(ad, model=None):
+    cli = ad['name']
+    args = list((ad.get('full_access') or {}).get('argv') or [])
+    if cli not in ('claude', 'codex') or any(x.split('=')[0] in ('exec', 'e', '-p', '--print', '--output-format', '--json') for x in args):
+        die('coordinators require an interactive Claude Code or Codex adapter')
+    if model is not None:
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._:/+-]*', model):
+            die('--model takes one model ID')
+        args.extend(['--model', model])
+    return args
+
+
+def coordinator_cmd(ad, prompt='/maxxfactory-continue', account=None, model=None):
     """The shell command that starts a coordinator session with full access. Rule (2026-12-04): the flags come from the
     adapter (`full_access`), and `command` skips any function or alias of the same name: a session maxxfactory starts
     never depends on the owner's shell setup, without which it asked for permission on every command with nobody
@@ -403,7 +422,7 @@ def coordinator_cmd(ad, prompt='/maxxfactory-continue', account=None):
     env = ['%s=%s' % (k, shlex.quote(v)) for k, v in sorted((fa.get('env') or {}).items())]
     if account:  # rule (2026-12-15): the coordinator's own login, set in the adapter's `account_env`
         env.insert(0, '%s=%s' % (ad['account_env'], account_value(account)))
-    return ' '.join(env + ['command', shlex.quote(ad.get('binary', ad['name']))] + [shlex.quote(x) for x in fa.get('argv') or []] + [shlex.quote(prompt)])
+    return ' '.join(env + ['command', shlex.quote(ad.get('binary', ad['name']))] + [shlex.quote(x) for x in interactive_args(ad, model)] + [shlex.quote(prompt)])
 
 
 def account_value(acc):
@@ -571,9 +590,77 @@ def cmd_env(a):
     ssh(h, 'python3 -c %s' % shlex.quote(script), user=hc['user'], stdin=v)
 
 
+def attach_line(destination, name, windows):
+    """One pasteable command for a live interactive window. Quote the = target even on zsh."""
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9_][A-Za-z0-9_.-]*', destination):
+        die('need a registered SSH run account and host alias')
+    live = [row.rsplit(' ', 2) for row in windows.splitlines() if row.endswith(' 0') and row.count(' ') >= 2]
+    choices = [w for w in ('coordinator', 'shell') if any(row[0] == w for row in live)]
+    if not choices and not any(active == '1' and w not in ('live', 'dashboard', 'runner') for w, active, _ in live):
+        return None
+    target = '=' + name + (':=' + choices[0] if choices else ':')
+    # The login shell interprets the remote command. Quote the entire argument, including the leading equals sign.
+    quoted = '"=' + target[1:] + '"' if re.fullmatch(r'[A-Za-z0-9._ +()-]+', name) else "'='" + shlex.quote(target[1:])
+    return shlex.join(['ssh', '-t', destination, 'tmux attach-session -t ' + quoted])
+
+
+def show_link(h, hc, name, remember=False):
+    if not name or ':' in name or name.startswith('-'):
+        die('need an exact tmux session name')
+    dest = hc['user'] + '@' + h
+    target = shlex.quote('=' + name)
+    cmd = 'tmux list-windows -t %s -F "#{window_name} #{window_active} #{pane_dead}"' % target
+    if remember:
+        # tmux set-option does not understand the exact-name prefix on every version. Resolve it to a session ID.
+        cmd += (' && sid=$(tmux display-message -p -t %s: "#{session_id}") && test -n "$sid"'
+                ' && tmux set-option -t "$sid" @maxxfactory-ssh %s') % (target, shlex.quote(dest))
+    result = ssh(h, cmd, user=hc['user'], check=False, capture=True)
+    line = attach_line(dest, name, result.stdout) if result.returncode == 0 else None
+    print(line or 'No verified interactive tmux window for %s on %s.' % (name, h))
+    return bool(line)
+
+
+def cmd_link(a):
+    """On the VPS use the session's SSH alias from the owner's computer, never its local hostname."""
+    if not a and os.environ.get('TMUX'):
+        def tmux(*args):
+            return subprocess.check_output(['tmux', *args], text=True).strip()
+        pane = os.environ.get('TMUX_PANE')
+        if not pane:
+            die('need a current tmux pane or an explicit --session')
+        sid = tmux('display-message', '-p', '-t', pane, '#{session_id}')
+        if not sid:
+            die('the coordinator pane has closed')
+        name = tmux('display-message', '-p', '-t', pane, '#S')
+        dest = tmux('show-options', '-qv', '-t', sid, '@maxxfactory-ssh')
+        windows = tmux('list-windows', '-t', sid, '-F', '#{window_name} #{window_active} #{pane_dead}')
+        line = attach_line(dest, name, windows)
+        if not line:
+            die('no interactive tmux window in this session')
+        print(line)
+        return
+    h, hc = host_of(a)
+    name = opt(a, '--session') if '--session' in a else session_name(os.path.realpath(a[0] if a and not a[0].startswith('-') else '.'))
+    if not show_link(h, hc, name):
+        sys.exit(1)
+
+
 def cmd_attach(a):
-    h, hc = host_of(a); s = opt(a, '--session', 'maxxfactory')
-    os.execvp('ssh', ['ssh', '-t', '-l', hc['user'], h, 'tmux new -A -s %s' % shlex.quote(s)])
+    h, hc = host_of(a)
+    cmd = 'tmux new -A -s maxxfactory'
+    if '--session' in a:
+        name = opt(a, '--session')
+        if not name or ':' in name or name.startswith('-'):
+            die('--session takes an exact session name')
+        target = shlex.quote('=' + name)
+        # Older sessions may have only a single CLI window. Never silently land on a dashboard.
+        cmd = ('tmux has-session -t {0} || exit 1; '
+               'tmux select-window -t {0}:=coordinator 2>/dev/null || '
+               'tmux select-window -t {0}:=shell 2>/dev/null || '
+               'case "$(tmux display-message -p -t {0}: "#{{window_name}}")" in '
+               'live|dashboard|runner) echo "Missing interactive coordinator. Resume with remote coordinate." >&2; exit 1;; esac; '
+               'exec tmux attach-session -t {0}').format(target)
+    os.execvp('ssh', ['ssh', '-t', '-l', hc['user'], h, 'bash -c ' + shlex.quote(cmd)])
 
 
 # ---------------------------------------------------------------- where, stop, move, start
@@ -602,8 +689,8 @@ def where(repo, h, hc):
     st_there = remote_state(h, user, rel)
     rid = remote_id(h, user)
     owner = lib.run_host(st_here or {}) or lib.run_host(st_there or {})
-    running_there = ssh(h, 'cd ~/%s 2>/dev/null && ~/%s/bin/bgrun ls 2>/dev/null | grep -c ": running" ; tmux has-session -t %s 2>/dev/null && echo tmux'
-                        % (rel, rel_home(lib.HOME), session_name(rel)), user=user, check=False, capture=True).stdout.split()
+    running_there = ssh(h, 'cd ~/%s 2>/dev/null && ~/%s/bin/bgrun ls 2>/dev/null | grep -c ": running" ; tmux has-session -t =%s 2>/dev/null && echo tmux'
+                        % (rel, rel_home(lib.HOME), shlex.quote(session_name(rel))), user=user, check=False, capture=True).stdout.split()
     return {'rel': rel, 'here': lib.host_id(), 'there': rid, 'owner': owner, 'state_here': st_here, 'state_there': st_there,
             'clock_here': bool(st_here) and lib.clock_alive(repo), 'jobs_there': running_there}
 
@@ -618,6 +705,8 @@ def cmd_where(a):
                                ('running: %s bgrun job(s)%s' % (jobs[0], ' + coordinator session' if 'tmux' in jobs else '')
                                 if jobs and jobs[0] != 'tmux' else 'coordinator session running' if jobs else 'nothing running')))
 
+    if 'tmux' in jobs:
+        show_link(h, hc, session_name(w['rel']))
 
 def stop_here(repo):
     subprocess.run([os.path.join(lib.HERE, 'bgrun'), 'stop', 'all'], cwd=repo)
@@ -628,7 +717,7 @@ def stop_here(repo):
 
 def stop_there(h, hc, rel):
     mf = rel_home(lib.HOME)
-    ssh(h, 'cd ~/%s && ~/%s/bin/bgrun stop all; tmux kill-session -t %s 2>/dev/null; true' % (rel, mf, session_name(rel)), user=hc['user'])
+    ssh(h, 'cd ~/%s && ~/%s/bin/bgrun stop all; tmux kill-session -t =%s 2>/dev/null; true' % (rel, mf, shlex.quote(session_name(rel))), user=hc['user'])
     print('stopped on %s (pipeline, bgrun jobs, coordinator session %s)' % (h, session_name(rel)))
 
 
@@ -892,22 +981,60 @@ def cmd_arrive(a):
     print('arrived: %s (dependencies, caches and build output were not copied%s)' % (repo, '; `setup` ran' if setup else ': install the dependencies before the checks run'))
 
 
-def cmd_start(a):
-    repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local] [--account DIR]')
-    # Rule (2026-12-15): --account names the coordinator's login (its config directory), so a run can be coordinated
-    # by another account than the default one without starting the session by hand. Without it: the default login.
-    ad = lib.adapters()['claude']
-    acc = opt(a, '--account') if '--account' in a else None
+def coordinator_options(a):
+    cli = opt(a, '--cli', 'claude')
+    if cli not in ('claude', 'codex'):
+        die('--cli takes claude or codex')
+    ad = lib.adapters()[cli]
+    model = opt(a, '--model', '') if '--model' in a else None
+    acc = opt(a, '--account')
     if '--account' in a and not acc:
         die('--account takes a login directory: --account ~/.claude-b')
     if acc:
         account_value(acc)
+    interactive_args(ad, model)
+    return ad, model, acc
+
+
+def cmd_coordinate(a):
+    """Replace this process with a foreground CLI. An unattended tmux pane still has a terminal."""
+    ad, model, acc = coordinator_options(a)
+    if not all(os.isatty(fd) for fd in (0, 1, 2)):
+        die('interactive coordinator needs a terminal on stdin, stdout and stderr. Use remote start or a real terminal')
+    why = lib.run_host_problem(os.getcwd())
+    if why:
+        die(why)
+    env = dict(os.environ, **(ad.get('full_access') or {}).get('env', {}))
+    if acc:
+        directory = os.path.expanduser(acc)
+        if not os.path.isdir(directory):
+            die('coordinator login directory is missing')
+        env[ad['account_env']] = directory
+    env['AUTOPILOT_COORDINATOR'] = ad['name']
+    prompt = '/maxxfactory-continue'
+    if ad['name'] == 'codex':
+        skill = os.path.join(lib.HOME, 'skills', 'maxxfactory-continue', 'SKILL.md')
+        prompt = ('Read and follow ' + skill + ' to continue this MaxxFactory project interactively in this terminal. '
+                  'Keep the turn active while the run can advance. Await pipeline wait-approval, handle its events, '
+                  'then wait again. Report progress without ending the turn. Accept owner input throughout.')
+    binary = ad.get('binary', ad['name'])
+    os.execvpe(binary, [binary, *interactive_args(ad, model), prompt], env)
+
+
+def cmd_start(a):
+    repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local] [--account DIR] [--cli claude|codex] [--model ID]')
+    ad, model, acc = coordinator_options(a[1:])
+    args = ['coordinate', '--cli', ad['name']]
+    if model:
+        args += ['--model', model]
+    if acc:
+        args += ['--account', acc]
     if '--local' in a:
         why = lib.run_host_problem(repo)
         if why:
             die(why)
-        print('open Claude Code in %s%s and run /maxxfactory-continue'
-              % (repo, ' with %s=%s' % (ad['account_env'], acc) if acc else '')); return
+        print('In a terminal: cd %s && %s' % (shlex.quote(repo), shlex.join([os.path.realpath(__file__), *args])))
+        return
     h, hc = host_of(a[1:]); w = where(repo, h, hc)
     if w['owner'] and w['owner'] != w['there']:
         die('the run belongs to %s, not %s: remote move %s --to %s' % (w['owner'], w['there'], repo, h))
@@ -915,15 +1042,24 @@ def cmd_start(a):
         die('no login directory %s on %s: log that account in there first (remote login -H %s)' % (acc, h, h))
     sync_runtime(h, hc['user'])
     s = session_name(w['rel'])
-    if ssh(h, 'tmux has-session -t %s 2>/dev/null' % s, user=hc['user'], check=False, capture=True).returncode == 0:
-        print('already running on %s in tmux session %s (left as it is%s). Watch it: remote attach --session %s'
-              % (h, s, ', --account not applied: remote stop first' if acc else '', s))
+    target = shlex.quote('=' + s)
+    if ssh(h, 'tmux has-session -t %s 2>/dev/null' % target, user=hc['user'], check=False, capture=True).returncode == 0:
+        show_link(h, hc, s, remember=True)
+        print('existing session %s left untouched. Attach to check the coordinator: remote attach --session %s' % (s, s))
         return
-    ssh(h, 'tmux new -d -s %s -c ~/%s %s'
-        % (s, w['rel'], shlex.quote('"${SHELL:-bash}" -lic ' + shlex.quote(coordinator_cmd(ad, account=acc) + '; exec "${SHELL:-bash}"'))),
-        user=hc['user'])
-    print('started on %s in tmux session %s%s. Watch it: remote attach --session %s'
-          % (h, s, ' as the login %s' % acc if acc else '', s), flush=True)
+    launch = 'exec ~/%s/bin/remote %s' % (shlex.quote(rel_home(lib.HOME)), shlex.join(args))
+    shell = 'exec "${SHELL:-bash}" -lic ' + shlex.quote(launch)
+    pane_id = ssh(h, 'tmux new -d -P -F "#{pane_id}" -s %s -n coordinator -c ~/%s %s'
+                  % (shlex.quote(s), shlex.quote(w['rel']), shlex.quote(shell)), user=hc['user'], capture=True).stdout.strip()
+    if not re.fullmatch(r'%[0-9]+', pane_id):
+        die('could not identify the new coordinator pane')
+    time.sleep(1)
+    if ssh(h, 'tmux display-message -p -t %s "#{pane_dead}"' % pane_id, user=hc['user'], check=False, capture=True).stdout.strip() != '0':
+        die('coordinator exited during startup. Check the CLI and login in a terminal')
+    if not show_link(h, hc, s, remember=True):
+        die('coordinator window unavailable')
+    print('started interactive %s on %s in tmux session %s. Attach: remote attach --session %s'
+          % (ad['name'], h, s, s), flush=True)
     # Rule (2026-12-15, replaces 2026-12-04): a session `remote start` opens answers Claude Code's startup
     # confirmations itself (the folder-trust question, the bypass-permissions warning), in that session only, for the
     # run's own folder. Nobody sits at the server to answer, and an owner's `!` shell has no terminal to attach with.
@@ -931,7 +1067,18 @@ def cmd_start(a):
     answered, quiet, stuck = [], 0, None
     for _ in range(20):
         time.sleep(2)
-        pane = ssh(h, 'tmux capture-pane -p -t %s 2>/dev/null; true' % s, user=hc['user'], check=False, capture=True).stdout
+        pane = ssh(h, 'tmux capture-pane -p -t %s 2>/dev/null; true' % pane_id, user=hc['user'], check=False, capture=True).stdout
+        if ad['name'] == 'codex':
+            # Codex can request trust for a parent repository. Surface the prompt without granting wider access.
+            if 'Trust this folder?' in pane:
+                stuck = 'the folder-trust question'
+                break
+            if 'Ask Codex' in pane or 'esc to interrupt' in pane:
+                break
+            quiet += 1
+            if quiet >= 6:
+                break
+            continue
         found = startup_prompt(pane)
         if not found:
             quiet += 1
@@ -943,14 +1090,14 @@ def cmd_start(a):
         if key is None or answered.count(label) >= 3:
             stuck = label
             break
-        ssh(h, 'tmux send-keys -t %s %s' % (s, key), user=hc['user'], check=False)
+        ssh(h, 'tmux send-keys -t %s %s' % (pane_id, key), user=hc['user'], check=False)
         if key == 'Enter':
             answered.append(label)
     for label in sorted(set(answered)):
         print('answered %s there: yes' % label)
     if stuck:
-        print('WAITING: Claude Code there asks %s and it could not be answered. Answer it: remote attach --session %s'
-              % (stuck, s))
+        print('WAITING: %s needs an answer to %s. Answer it: remote attach --session %s'
+              % (ad['name'], stuck, s))
 
 
 # Claude Code's startup confirmations a session `remote start` opens may answer (rule of 2026-12-15): the text that
@@ -982,7 +1129,7 @@ def main(a):
     if not a or a[0] in ('-h', '--help'):
         print(__doc__); sys.exit(0 if a else 1)
     cmds = {'status': cmd_status, 'none': cmd_none, 'add': cmd_add, 'setup': cmd_setup, 'login': cmd_login, 'doctor': cmd_doctor, 'env': cmd_env,
-            'attach': cmd_attach, 'where': cmd_where, 'stop': cmd_stop, 'move': cmd_move, 'start': cmd_start,
+            'attach': cmd_attach, 'link': cmd_link, 'where': cmd_where, 'stop': cmd_stop, 'move': cmd_move, 'start': cmd_start, 'coordinate': cmd_coordinate,
             '_arrive': cmd_arrive}
     if a[0] not in cmds:
         print(__doc__); sys.exit(1)

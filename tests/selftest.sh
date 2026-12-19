@@ -2034,6 +2034,92 @@ print(' '.join(m.check_tools({'checks': ['just check', 'cd web && npm test'], 'p
 EOF2
 )" "just npm uv"
 check "remote: login, doctor and move announce their silent steps; move and start sync the runtime" "$(grep -c 'no output meanwhile' $H/bin/remote) $(grep -c 'rsync prints nothing until' $H/bin/remote) $(grep -c 'sync_runtime(h, ' $H/bin/remote) $(grep -c "print('WAITING: " $H/bin/remote)" "2 1 3 1"
+check "interactive coordinator keeps both CLI terminals readable and writable, including model and login selection" "$(python3 - "$H" "$SCR" <<'PY'
+import os, pty, select, subprocess, sys, tempfile
+runtime, scratch = sys.argv[1:]
+with tempfile.TemporaryDirectory(dir=scratch) as root:
+    os.mkdir(root+'/.maxxfactory')
+    open(root+'/.maxxfactory/state.json','w').write('{}')
+    for cli in ('claude','codex'):
+        tool=root+'/'+cli
+        with open(tool,'w') as f:
+            f.write('#!/bin/sh\nread line\nprintf "reply %s %s %s %s\\n" "$line" "$AUTOPILOT_COORDINATOR" "${CLAUDE_CONFIG_DIR:-$CODEX_HOME}" "$*"\n')
+        os.chmod(tool,0o700)
+        env={'HOME':root,'PATH':root+':'+os.environ['PATH'],'AUTOPILOT_CONFIG_DIR':root}
+        master,slave=pty.openpty()
+        args=[runtime+'/bin/remote','coordinate','--account','~','--model','test-model']
+        if cli=='codex': args+=['--cli','codex']
+        proc=subprocess.Popen(args,stdin=slave,stdout=slave,stderr=slave,env=env,cwd=root)
+        os.write(master,b'hello\n')
+        proc.wait(timeout=10)
+        data=b''
+        while select.select([master],[],[],0.1)[0]:
+            data+=os.read(master,4096)
+        os.close(slave); os.close(master)
+        text=data.decode()
+        print(proc.returncode==0 and 'reply hello '+cli+' '+root+' ' in text and '--model test-model' in text
+              and ('/maxxfactory-continue' in text) and ' exec ' not in text and ' -p ' not in text)
+PY
+)" "True
+True"
+check "a coordinator refuses redirected input or output, including background jobs without a terminal" "$(python3 - "$H" <<'PY'
+import os,pty,subprocess,sys
+m,s=pty.openpty()
+for i in range(3):
+    fds=[s]*3
+    fds[i]=subprocess.DEVNULL
+    print(subprocess.run([sys.argv[1]+'/bin/remote','coordinate','--cli','codex'],stdin=fds[0],stdout=fds[1],stderr=fds[2],env={'PATH':os.path.dirname(sys.executable)}).returncode==1)
+PY
+)" "True
+True
+True"
+check "a coordinator rejects worker flags even if an adapter was changed" "$(python3 - "$H" <<'PY'
+import runpy,sys
+m=runpy.run_path(sys.argv[1]+'/bin/remote')
+for cli,flag in [('codex','exec'),('claude','-p')]:
+    try: m['coordinator_cmd']({'name':cli,'full_access':{'argv':[flag]}})
+    except SystemExit as exc: print(exc.code==1)
+PY
+)" "True
+True"
+check "named attach uses the exact session, prefers the coordinator and cannot create an empty shell" "$(python3 - "$H" <<'PY'
+import runpy,sys
+from unittest.mock import patch
+m=runpy.run_path(sys.argv[1]+'/bin/remote')
+fn=m['cmd_attach']
+with patch.dict(fn.__globals__,host_of=lambda a: ('host',{'user':'run'})), patch('os.execvp') as call:
+    fn(['--session','mf-example'])
+    cmd=call.call_args[0][1][-1]
+    print('has-session -t =mf-example' in cmd, 'attach-session -t =mf-example' in cmd, ':=coordinator' in cmd, 'new ' not in cmd)
+PY
+)" "True True True True"
+check "remote start launches a foreground coordinator in its own pane and reports a Codex trust prompt" "$(python3 - "$H" <<'PY'
+import os,runpy,sys,subprocess
+from unittest.mock import patch
+m=runpy.run_path(sys.argv[1]+'/bin/remote')
+fn=m['cmd_start']
+calls=[]
+def ssh(h, cmd, **kw):
+    calls.append(cmd)
+    reply = 'coordinator 1 0' if 'list-windows' in cmd else '0' if 'display-message' in cmd else '%12' if 'tmux new' in cmd else 'Trust this folder?'
+    return subprocess.CompletedProcess([],int('has-session' in cmd),reply)
+with patch.dict(fn.__globals__,host_of=lambda a: ('host',{'user':'run'}),where=lambda *a: {'rel':'project','owner':None},
+                rel_home=lambda path:'runtime',sync_runtime=lambda *a:None,ssh=ssh), patch('time.sleep'), patch.dict(fn.__globals__,print=lambda *a,**kw: calls.append(str(a[0]))):
+    fn(['/project','--cli','codex','--model','test-model'])
+    launch=next(c for c in calls if 'tmux new ' in c)
+    print('has-session -t =mf-project' in calls[0], '-n coordinator' in launch, 'remote coordinate --cli codex --model test-model' in launch,
+          any('WAITING' in c for c in calls), not any('send-keys' in c for c in calls))
+PY
+)" "True True True True True"
+check "VPS replies give the exact SSH login and coordinator window even when a dashboard is selected" "$(python3 - "$H" <<'PY'
+import runpy,sys,shlex
+link=runpy.run_path(sys.argv[1]+'/bin/remote')['attach_line']
+cmd=shlex.split(link('run@server','mf-work','live 1 0\ncoordinator 0 0'))
+print(cmd[:3]==['ssh','-t','run@server'],shlex.split(cmd[3])==['tmux','attach-session','-t','=mf-work:=coordinator'])
+print(link('run@server','mf-work','live 1 0\ncoordinator 0 1') is None,link('run@server','mf-work','') is None)
+PY
+)" "True True
+True True"
 check "remote start answers the folder-trust and bypass-permissions questions itself, only with a yes on screen" "$(python3 - $H/bin <<'EOF2'
 import sys, importlib.machinery, importlib.util
 ld = importlib.machinery.SourceFileLoader('remote_mod', sys.argv[1] + '/remote')

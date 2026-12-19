@@ -17,6 +17,8 @@ Accounts of the same CLI and models of the same account share their windows (eve
 
 ## How to report
 
+For a VPS request include the SSH attach command from `bin/remote link` as in `/maxxfactory-continue` step 0.
+
 Show the table as printed, then at most three lines: any window at 90% or more with its reset, any model with no reading (and the note), any cooldown. Token consumption is `/maxxfactory-usage`.
 
 ## Other quota commands (on request)
