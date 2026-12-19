@@ -3,11 +3,59 @@
 # spent, the user's config is never touched (everything happens in a temporary directory). Run: tests/selftest.sh
 set -u
 H="$(cd "$(dirname "$0")/.." && pwd)"; export H
-SCR=$(mktemp -d -t autopilot-selftest); LPID=""; trap '[ -n "$LPID" ] && kill $LPID 2>/dev/null; rm -rf "$SCR"' EXIT
+SCR=$(mktemp -d "${TMPDIR:-/tmp}/autopilot-selftest.XXXXXXXX") || exit 1; SCR=$(cd "$SCR" && pwd -P); LPID=""; trap '[ -n "$LPID" ] && kill $LPID 2>/dev/null; rm -rf "$SCR"' EXIT
 export AUTOPILOT_CONFIG_DIR=$SCR/cfg3; mkdir -p "$SCR/fake"; export AUTOPILOT_LOGIN_CHECK=off AUTOPILOT_GH=off
 printf '#!/bin/sh\necho "${FAKE_MD_COUNT:-0}"\n' > $SCR/mdfind; chmod +x $SCR/mdfind; export AUTOPILOT_MDFIND=$SCR/mdfind AUTOPILOT_PS_SPOTLIGHT="" AUTOPILOT_SPOTLIGHT_ALLOWED=0 AUTOPILOT_SPOTLIGHT_RESTART_CMD=false  # never the real Spotlight index, server load or a real restart  # never probe the real CLIs here
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got '$2' want '$3'"; fi; }
+export AUTOPILOT_TOOL_UPDATES=off
+(
+  export HOME="$SCR/update-home" XDG_CONFIG_HOME="$SCR/update-home/.config"
+  unset CLAUDE_CONFIG_DIR GROK_HOME DISABLE_AUTOUPDATER GROK_DISABLE_AUTOUPDATER OPENCODE_DISABLE_AUTOUPDATE
+  mkdir -p "$HOME/.grok" "$HOME/tools" "$XDG_CONFIG_HOME/opencode"
+  for tool in claude grok opencode; do ln -s "$(type -P false)" "$HOME/tools/$tool"; done
+  ln -s "$(command -v python3)" "$HOME/tools/python3"
+  export PATH="$HOME/tools:/usr/bin:/bin"
+  printf '[cli]\nauto_update = false # keep\n' > "$HOME/.grok/config.toml"
+  printf '{"update":"notify","model":"keep"}' > "$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+  updates() { "$H/bin/tool-updates" "$@" > "$SCR/updates.log" 2>&1; }
+  updates status
+  check 'update audit detects drift without writing' "$? $(test -e "$HOME/.claude.json" && echo changed || echo clean)" '1 clean'
+  updates apply
+  check 'native updates enabled preserving unrelated data' "$? $(grep -c 'true # keep' "$HOME/.grok/config.toml") $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(int(d["update"]=="auto")+int(d["model"]=="keep"))' "$XDG_CONFIG_HOME/opencode/opencode.jsonc")" '0 1 2'
+  mkdir "$HOME/.claude-b"
+  echo '{"autoUpdates": false}' > "$HOME/.claude-b/.claude.json"
+  echo '{ /* keep */ "nested":{"update":"notify"}, "update":"disable",}' > "$XDG_CONFIG_HOME/opencode/opencode.jsonc"
+  updates apply
+  check 'secondary profiles and commented config repaired' "$? $(grep -c true "$HOME/.claude-b/.claude.json") $(grep -c 'keep.*notify.*auto' "$XDG_CONFIG_HOME/opencode/opencode.jsonc")" '0 1 1'
+  updates status
+  check 'update audit converges' "$?" 0
+  echo '{"autoUpdates":false}' > "$HOME/.claude.json"
+  updates apply
+  check 'setting drift repaired' "$(grep -c true "$HOME/.claude.json")" 1
+  echo broken > "$HOME/.claude.json"
+  updates apply
+  check 'malformed settings preserved' "$? $(cat "$HOME/.claude.json")" '1 broken'
+  rm "$HOME/tools/claude"
+  if [ "$(uname)" = Linux ]; then
+    mkdir -p "$HOME/tools/uvroot/tools/mistral-vibe/bin"
+    ln -s "$HOME/tools/uvroot/tools/mistral-vibe/bin/vibe" "$HOME/tools/vibe"
+    touch "$HOME/tools/uvroot/tools/mistral-vibe/bin/vibe"
+    chmod +x "$HOME/tools/vibe"
+    ln -s /bin/false "$HOME/tools/uv"
+    ln -s /bin/true "$HOME/tools/systemctl"
+    mkdir -p "$HOME/lib/node_modules/@openai/codex/bin"
+    cp /bin/false "$HOME/lib/node_modules/@openai/codex/bin/codex.js"
+    ln -s "$HOME/lib/node_modules/@openai/codex/bin/codex.js" "$HOME/tools/codex"
+    ln -s /bin/false "$HOME/tools/npm"
+    ln -s /bin/false "$HOME/tools/node"
+    updates apply
+    check 'uv fallback scheduled without invoking uv' "$? $(grep -c 'uv tool upgrade mistral-vibe' "$XDG_CONFIG_HOME/maxxfactory/maxxfactory-tool-updates.sh")" '0 1'
+    check 'npm fallback targets only the global installation' "$(grep -c -- "--prefix $HOME .*@openai/codex@latest" "$XDG_CONFIG_HOME/maxxfactory/maxxfactory-tool-updates.sh")" 1
+  fi
+  echo "$PASS $FAIL" > "$SCR/update-result"
+)
+read -r PASS FAIL < "$SCR/update-result"
 cat > "$SCR/fake/fakecli" <<'EOF'
 #!/bin/bash
 if [ "$1" = usage ]; then echo "5h ${FAKE_5H:-10}% resets 2099-01-01T00:00:00+00:00"; [ -n "${FAKE_NO_WEEK:-}" ] || echo "weekly ${FAKE_WEEK:-10}% resets 2099-01-02T00:00:00+00:00"; exit 0; fi
@@ -782,7 +830,7 @@ check "recompute: stages match the hand-computed fixture" "$(J $MR/.autopilot/st
 check "recompute: size-weighted critical path" "$(J $MR/.autopilot/state.json "' '.join(d['critical_path'])")" "ENG-1 ENG-2 ENG-3 ENG-5"
 check "recompute: queue in stage order" "$(J $MR/.autopilot/state.json "' '.join(d['queue'])")" "ENG-1 ENG-4 ENG-2 ENG-3 ENG-5"
 EO=$(ETA)
-check "eta: 3 milestones -> 3 bars then the overall line" "$(echo "$EO" | grep -vE '^(REPLAN|ACCELERATE|ASK OWNER|RUN: )' | cut -c1-10 | tr '\n' '|')" "Foundation|Core      |Polish    |[░░░░░░░░░|"
+check "eta: 3 milestones -> 3 bars then the overall line" "$(echo "$EO" | grep -vE '^(REPLAN|ACCELERATE|ASK OWNER|RUN: )' | python3 -c 'import sys; [print(line.rstrip("\n")[:10]) for line in sys.stdin]' | tr '\n' '|')" "Foundation|Core      |Polish    |[░░░░░░░░░|"
 check "eta: no out-of-step signal once recomputed" "$(echo "$EO" | grep -c 'out of step')" "0"
 check "eta --json: per-milestone ETAs, cross-milestone dependency" "$(ETA --json | python3 -c "import json,sys;print(*[(m['id'], m['minutes'], m['total']) for m in json.load(sys.stdin)['milestones']])")" "('m1', 180, 2) ('m2', 360, 1) ('m3', 480, 2)"
 # Fake Linear: ENG-1..5 exist, with the same blocks relations as the state.
@@ -1760,6 +1808,7 @@ OUT=$(E2E)
 check "ACCELERATE: automation left off, approved not merged, past round 5, held outside the clock, ready tickets by work behind them" "$(echo "$OUT" | grep -c '^ACCELERATE: pipeline.auto_merge is off\|^ACCELERATE: pipeline.auto_start is off') $(echo "$OUT" | grep -c '^ACCELERATE: 1 approved, not merged (A1)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 past round 5 (L r7)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 in flight outside the clock (HD hold)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 ready and not started, most work behind them first: Q1 (1 behind)')" "2 1 1 1 1"
 check "ASK OWNER: the decisions that are the owner's; an old estimate on a held ticket makes the date a guess" "$(echo "$OUT" | grep -c '^ASK OWNER: L is past round 5: keep going, cut') $(echo "$OUT" | grep -c '^ASK OWNER: Q3 waits on you: sign the copy') $(echo "$OUT" | grep -c 'REPLAN: HD (hold) is outside the clock and its estimate is')" "1 1 1"
 G() { printf '%s' "$1" | $H/bin/eta-guard 2>$SCR/guard.err; echo $?; }
+check "eta-guard: worker sessions with either runtime marker skip coordinator reporting" "$(AUTOPILOT_MODEL_RUN=1 G '{"cwd":"'$E2'","last_assistant_message":"STATUS: done"}') $(MAXXFACTORY_MODEL_RUN=1 G '{"cwd":"'$E2'","last_assistant_message":"STATUS: done"}')" "0 0"
 check "eta-guard: a run is active and the message has no ETA -> sent back with the bars" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Four tickets are running.\"}") $(grep -c 'shows no ETA' $SCR/guard.err) $(grep -c '^RUN: \|[█░]' $SCR/guard.err | awk '{print ($1 >= 2)}') $(grep -c '^ACCELERATE: ' $SCR/guard.err | awk '{print ($1 >= 1)}')" "2 1 1 1"
 check "eta-guard: a message with the bar and its ETA passes; a continuation asked by a stop hook is never blocked again" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Status\\n[███░░] 60%  3 done  |  ETA Mon 10:00 EST (±20 min)\\nOptimizations: none found\"}") $(G "{\"cwd\": \"$E2\", \"stop_hook_active\": true, \"last_assistant_message\": \"x\"}") $(G "not json")" "0 0 0"
 E2S '"queue": ["Q1", "Q2"], "inflight": {"L": {"stage": "implement", "round": 1, "wt": "/nonexistent"}}, "milestones": [{"id": "m0", "name": "Zero done", "issues": ["d1"]}, {"id": "m1", "name": "First open", "issues": ["L", "Q1"]}, {"id": "m2", "name": "Second open", "issues": ["Q2"]}]'
@@ -2022,4 +2071,23 @@ bad = subprocess.run(['python3', H + '/bin/remote', 'start', '/x', '--local', '-
 print(c.startswith('CLAUDE_CONFIG_DIR="$HOME"/.claude-b '), out, m.coordinator_cmd(ad) == m.coordinator_cmd(ad, account=None), bad.returncode != 0, '--account takes' in bad.stderr + bad.stdout)
 EOF2
 )" "True /h/.claude-b True True True"
+# pbcopyenv (rule 2026-12-19): clipboard on macOS or a Linux display, else a hidden prompt in a
+# terminal, else nothing written; the value is never printed.
+if command -v zsh >/dev/null 2>&1; then
+  PB="$SCR/pbcopyenv"; mkdir -p "$PB/bin" "$PB/empty" "$PB/a" "$PB/b" "$PB/c"
+  printf '#!/bin/sh\nprintf clip-value-1\n' > "$PB/bin/xclip"; chmod +x "$PB/bin/xclip"
+  (cd "$PB/a" && env -i HOME="$PB" PATH="$PB/bin:/usr/bin:/bin" DISPLAY=:0 zsh -fc "source '$H/shell/pbcopyenv.zsh'; path=('$PB/bin'); rehash; pbcopyenv TOK_A" > "$PB/a.out" 2>&1)
+  check "pbcopyenv reads a Linux clipboard (xclip), writes NAME=value with mode 600, prints no value" \
+    "$? $(cat "$PB/a/.env") $(stat -c %a "$PB/a/.env" 2>/dev/null || stat -f %Lp "$PB/a/.env") $(grep -c clip-value-1 "$PB/a.out")" "0 TOK_A=clip-value-1 600 0"
+  (cd "$PB/b" && env -i HOME="$PB" PATH=/usr/bin:/bin zsh -fc "source '$H/shell/pbcopyenv.zsh'; path=('$PB/empty'); rehash; pbcopyenv TOK_B" < /dev/null > "$PB/b.out" 2>&1)
+  check "pbcopyenv with no clipboard and no terminal writes nothing and names the terminal command" \
+    "$? $(test -e "$PB/b/.env" && echo written || echo none) $(grep -c 'run it in a terminal' "$PB/b.out")" "1 none 1"
+  if command -v script >/dev/null 2>&1 && script -qec true /dev/null >/dev/null 2>&1; then
+    (cd "$PB/c" && (sleep 1; printf 'typed-value-1\n') | env -i HOME="$PB" PATH=/usr/bin:/bin TERM=dumb script -qec "zsh -fc 'source $H/shell/pbcopyenv.zsh; path=($PB/empty); rehash; pbcopyenv TOK_C'" /dev/null > "$PB/c.out" 2>&1)
+    check "pbcopyenv with no clipboard asks in the terminal without echo" \
+      "$(cat "$PB/c/.env" 2>/dev/null) $(grep -c typed-value-1 "$PB/c.out")" "TOK_C=typed-value-1 0"
+  fi
+fi
+python3 "$H/tests/runtime_reconcile.py" > "$SCR/reconcile.log" 2>&1
+check "runtime reconciliation: worker launch markers and ticket-owned note paths" "$?" "0"
 echo "=== $PASS passed, $FAIL failed"

@@ -98,7 +98,9 @@ def cmd_status():
 
 def hook():
     ev = json.load(sys.stdin)
-    if ev.get('stop_hook_active') or os.environ.get('AUTOPILOT_MODEL_RUN'):  # a model run of run-model is not the coordinator
+    # 2026-12-19: accept both worker markers used by older runtime copies.
+    if (ev.get('stop_hook_active') or os.environ.get('AUTOPILOT_MODEL_RUN')
+            or os.environ.get('MAXXFACTORY_MODEL_RUN')):
         return 0
     import autopilot_lib as lib
     repo = lib.find_repo(required=False, start=ev.get('cwd') or os.getcwd())

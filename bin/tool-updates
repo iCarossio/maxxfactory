@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""2026-12-19: prefer native coding CLI updates, reconcile settings and daily user jobs.
+Status never writes. Never run upgrades from the coordinator or trust project package paths.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+home = Path.home()
+config = Path(os.getenv('XDG_CONFIG_HOME') or home / '.config')
+local = home / '.local/bin'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('action', choices=['status', 'apply'], nargs='?', default='status')
+apply = parser.parse_args().action == 'apply'
+issues = []
+jobs = {}
+env = os.environ.copy()
+runtime = Path('/run/user') / str(os.getuid())
+if (runtime / 'bus').exists():
+    env.setdefault('XDG_RUNTIME_DIR', str(runtime))
+
+
+def report(tool, message):
+    issues.append(tool)
+    print(tool, message, file=sys.stderr)
+
+
+def save(path, old, data):
+    if old == data:
+        return
+    if not apply:
+        raise ValueError('needs repair')
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+    tmp = Path(f.name)
+    try:
+        if path.is_symlink() or (path.read_bytes() if path.exists() else None) != old:
+            raise ValueError('link or concurrent edit')
+        if old is not None:
+            tmp.chmod(path.stat().st_mode & 0o777)
+        tmp.replace(path)
+        if path.read_bytes() != data:
+            raise ValueError('verification failed')
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def opencode_update(path):
+    """Mask comments at equal offsets so replacing a root field preserves JSONC."""
+    old = path.read_bytes() if path.exists() else None
+    text = old.decode() if old is not None else '{}'
+    tokens = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/', re.S)
+    clean = tokens.sub(lambda m: m[0] if m[0][0] == '"' else ' ' * len(m[0]), text)
+    clean = re.sub(r',(?=\s*[}\]])', ' ', clean)
+    doc = json.loads(clean)
+    if not isinstance(doc, dict):
+        raise ValueError('expected an object')
+    if doc.get('update') == 'auto':
+        return
+    decoder = json.JSONDecoder()
+    i = clean.index('{') + 1
+    replacement = None
+    while True:
+        i += len(clean[i:]) - len(clean[i:].lstrip())
+        if clean[i] == '}':
+            break
+        name, i = decoder.raw_decode(clean, i)
+        i = clean.index(':', i) + 1
+        start = i + len(clean[i:]) - len(clean[i:].lstrip())
+        value, i = decoder.raw_decode(clean, start)
+        if name == 'update':
+            if replacement or not isinstance(value, (str, bool)):
+                raise ValueError('ambiguous update field')
+            replacement = text[:start] + '"auto"' + text[i:]
+        if clean[i:].lstrip().startswith('}'):
+            break
+        i = clean.index(',', i) + 1
+    if replacement is None:
+        i = clean.index('{') + 1
+        replacement = text[:i] + '\n  "update": "auto"' + (',' if doc else '') + text[i:]
+    save(path, old, replacement.encode())
+
+
+def setting(path, key, value, section=''):
+    old = path.read_bytes() if path.exists() else None
+    text = (old or b'').decode()
+    if path.suffix == '.toml':
+        try:
+            import tomllib
+        except ImportError:
+            try:
+                import tomli as tomllib
+            except ImportError:
+                raise ValueError('TOML requires Python 3.11 or tomli')
+        doc = tomllib.loads(text)
+        if (doc.get(section, {}) if section else doc).get(key) is True:
+            return
+        if section and section not in doc:
+            text += '\n[' + section + ']\n'
+        header = re.search(r'(?m)^\s*\[' + section + r'\][ \t]*(?:#.*)?$', text) if section else None
+        if section and not header:
+            raise ValueError('unsupported table')
+        start = header.end() if header else 0
+        head, tail = text[:start], text[start:]
+        block = re.split(r'(?m)^[ \t]*\[', tail, maxsplit=1)[0]
+        line = re.search(r'(?m)^[ \t]*' + key + r'\s*=\s*(false)\b', block)
+        if line:
+            text = head + tail[:line.start(1)] + 'true' + tail[line.end(1):]
+        else:
+            text = head + ('\n' if head else '') + key + ' = true\n' + tail
+        doc = tomllib.loads(text)
+        if (doc[section] if section else doc)[key] is not True:
+            raise ValueError('unsupported table')
+    else:
+        doc = json.loads(text) if old is not None else {}
+        if doc.get('env', {}).get('DISABLE_AUTOUPDATER') in ('1', 'true', True):
+            raise ValueError('disabled by settings environment')
+        if doc.get(key) == value and type(doc[key]) is type(value):
+            return
+        doc[key] = value
+        text = json.dumps(doc, indent=2, ensure_ascii=False) + '\n'
+    save(path, old, text.encode())
+    print(path.name, 'enabled', key)
+
+
+def fallback(tool, binary):
+    if tool == 'vibe':
+        if not shutil.which('uv') or '/tools/mistral-vibe/bin/' not in str(binary):
+            raise ValueError('unrecognized uv installation')
+        jobs[tool] = [shutil.which('uv'), 'tool', 'upgrade', 'mistral-vibe']
+        return
+    package = '@openai/codex' if tool == 'codex' else '@mariozechner/pi-coding-agent'
+    if tool == 'pi' and '@earendil-works' in binary.parts:
+        package = '@earendil-works/pi-coding-agent'
+    prefix = next((p.parent.parent for p in binary.parents if p.name == 'node_modules' and p.parent.name == 'lib'), None)
+    if prefix and ('node_modules' in prefix.parts or not binary.is_relative_to(prefix / 'lib/node_modules' / package)):
+        raise ValueError('unexpected npm package')
+    if not prefix:
+        raise ValueError('unrecognized global npm installation')
+    if not shutil.which('npm') or not os.access(prefix / 'lib/node_modules', os.W_OK):
+        raise ValueError('npm unavailable or prefix not writable')
+    jobs[tool] = ['npm', 'install', '--global', '--prefix', str(prefix), '--no-fund', '--no-audit', package+'@latest']
+
+
+def native(tool, binary, account=None):
+    disable = dict(claude='DISABLE_AUTOUPDATER', grok='GROK_DISABLE_AUTOUPDATER',
+                   agy='AGY_CLI_DISABLE_AUTO_UPDATE', opencode='OPENCODE_DISABLE_AUTOUPDATE')
+    flag = disable.get(tool)
+    if flag and os.getenv(flag, '').lower() in ('1', 'true', 'yes'):
+        raise ValueError('blocked by ' + flag)
+    if tool == 'claude':
+        root = account
+        path = Path(root) / '.claude.json' if root else home / '.claude.json'
+        settings = Path(root or home / '.claude') / 'settings.json'
+        if settings.exists() and json.loads(settings.read_text()).get('env', {}).get(flag) in ('1','true',True):
+            raise ValueError('blocked by settings environment')
+        setting(path, 'autoUpdates', True)
+    elif tool == 'grok':
+        setting(Path(account or home / '.grok') / 'config.toml', 'auto_update', True, 'cli')
+    elif tool == 'opencode':
+        path = config / 'opencode/opencode.jsonc'
+        if path.with_suffix('.json').exists():
+            path = path.with_suffix('.json')
+        opencode_update(path)
+    elif tool == 'agy':
+        print('agy native background updates by default')
+        return
+    else:
+        fallback(tool, binary)
+        return
+    print(account.name if account else tool, 'user setting enabled')
+
+
+def command(*args, check=True):
+    return subprocess.run(args, env=env, capture_output=True, timeout=8, check=check).returncode == 0
+
+
+def schedule():
+    name = 'maxxfactory-tool-updates'
+    units = config / 'systemd/user'
+    linux = sys.platform.startswith('linux')
+    ctl = ['systemctl', '--user']
+    legacy = local / 'update-coding-tools'
+    if linux and legacy.is_file() and (units / 'coding-tools-update.service').is_file():
+        text = legacy.read_text()
+        if ('ExecStart=%h/.local/bin/update-coding-tools\n' in (units / 'coding-tools-update.service').read_text()
+                and command(*ctl, 'is-active', 'coding-tools-update.timer', check=False)
+                and command(*ctl, 'is-enabled', 'coding-tools-update.timer', check=False)):
+            for tool, marker in [('codex', 'run_update Codex npm install --global --no-fund --no-audit @openai/codex@latest'),
+                                 ('vibe', 'run_update Vibe "$HOME/.local/bin/uv" tool upgrade mistral-vibe')]:
+                if tool in jobs and marker in text.splitlines():
+                    print(tool, 'existing daily timer')
+                    del jobs[tool]
+    script = config / 'maxxfactory' / (name + '.sh')
+    if not jobs and not script.exists():
+        return
+    paths = [str(local), '/usr/local/bin', '/usr/bin', '/bin']
+    if any(j[0] == 'npm' for j in jobs.values()):
+        paths.insert(0, str(Path(shutil.which('npm')).parent.resolve()))
+        paths.insert(0, str(Path(shutil.which('node')).resolve().parent))
+    body = ['# managed by maxxfactory', 'export CI=1 PATH=' + shlex.quote(':'.join(paths)), 'status=0']
+    for tool, job in jobs.items():
+        binary = shlex.quote(shutil.which(tool))
+        body.append('if [ -x ' + binary + ' ]; then ' + shlex.join(job) + ' || status=1; fi')
+    body.append('exit "$status"')
+    files = {script: ('\n'.join(body)+'\n').encode()}
+    if linux:
+        timer = name + '.timer'
+        files[units / (name+'.service')] = ('[Service]\nType=oneshot\nExecStart=/bin/sh "' +
+            str(script).replace('%','%%').replace('"','\\"') + '"\n').encode()
+        files[units / timer] = b'[Timer]\nOnCalendar=*-*-* 03:30:00\nPersistent=true\n[Install]\nWantedBy=timers.target\n'
+    elif sys.platform == 'darwin':
+        path = home / 'Library/LaunchAgents' / (name+'.plist')
+        domain = 'gui/' + str(os.getuid())
+        files[path] = plistlib.dumps(dict(Label=name, ProgramArguments=['/bin/sh', str(script)],
+                                          StartCalendarInterval=dict(Hour=3, Minute=30)))
+    else:
+        raise ValueError('unsupported scheduler')
+    changed = False
+    for path, data in files.items():
+        old = path.read_bytes() if path.exists() else None
+        if path == script and old is not None and not old.startswith(b'# managed by maxxfactory\n'):
+            raise ValueError('unmanaged scheduler script')
+        if old != data:
+            save(path, old, data)
+            changed = True
+    if linux:
+        def active():
+            return command(*ctl, 'is-enabled', timer, check=False) and command(*ctl, 'is-active', timer, check=False)
+        if apply and (changed or not active()):
+            command(*ctl, 'daemon-reload')
+            command(*ctl, 'enable', '--now', timer)
+            if changed:
+                command(*ctl, 'restart', timer)
+        if not active():
+            raise ValueError('user timer inactive')
+    else:
+        label = domain + '/' + name
+        loaded = command('launchctl', 'print', label, check=False)
+        if apply and (changed or not loaded):
+            if loaded:
+                command('launchctl', 'bootout', label)
+            command('launchctl', 'bootstrap', domain, str(path))
+        command('launchctl', 'print', label)
+    print('daily schedule', *jobs)
+
+
+for tool in ('claude', 'grok', 'opencode', 'agy', 'codex', 'vibe', 'pi'):
+    binary = shutil.which(tool)
+    if not binary:
+        continue
+    accounts = [None]
+    if tool in ('claude', 'grok'):
+        override = os.getenv('CLAUDE_CONFIG_DIR' if tool == 'claude' else 'GROK_HOME')
+        accounts.extend(sorted(p for p in home.glob('.' + tool + '-[b-z]') if p.is_dir() and not p.is_symlink()))
+        if override and Path(override) not in accounts:
+            accounts.append(Path(override))
+    for account in accounts:
+        try:
+            native(tool, Path(binary).resolve(), account)
+        except (OSError, ValueError, AttributeError, TypeError, ImportError) as error:
+            report(account.name if account else tool, str(error) if type(error) is ValueError else type(error).__name__)
+try:
+    schedule()
+except (OSError, ValueError, subprocess.SubprocessError, TypeError) as error:
+    report(', '.join(jobs) + ' schedule', error)
+sys.exit(bool(issues))

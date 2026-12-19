@@ -35,6 +35,7 @@ bin/decision add --change "<before -> after>" --source <kind>:<reference> --by <
 
 ## 0. Intake gate (no plan without expectations)
 
+0a. Run `bin/tool-updates apply` on the execution machine and report unresolved settings (see /maxxfactory-init, Coding tool updates).
 **Before anything else, on macOS: `bin/spotlight check`** (run it from the repo; it checks the folder that holds the repo and its future `<repo>-wt` worktrees directory). Exit 1: tell the owner, run `bin/spotlight fix` (it opens Search Privacy and prints the folder to add), and check again; the intake questions go on meanwhile, but no model is started (pre-mortem, plan review) and nothing is created while it fails, unless the owner says to go on with Spotlight on (recorded with `bin/decision add` once `PLAN.md` exists). A repo directly in the home directory: advise moving it into a folder for code first, since worktrees are created next to it.
 
 **Ask only what changes the plan.** What the user's message, the repo or your memory of the owner's standing decisions already answers is stated as one `Assumed: ...` line the owner corrects, not asked. A question is asked only when two answers would produce two different plans, each with your default.

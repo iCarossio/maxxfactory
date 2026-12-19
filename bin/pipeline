@@ -1475,8 +1475,20 @@ def cmd_run(a):
         sys.exit('pipeline: already running for %s (lock %s)' % (M, lk.name))
     if '--once' not in a:
         print('pipeline: running for %s, every %ss (log %s)' % (M, interval, lib.pdir(M, 'pipeline', 'pipeline.log')), flush=True)
+    # 2026-12-19: reconcile user CLI updates at startup and every ten minutes.
+    next_updates = 0
     while True:
         del EVENTS[:]
+        if time.monotonic() >= next_updates and os.getenv('AUTOPILOT_TOOL_UPDATES') != 'off':
+            next_updates = time.monotonic() + 600
+            try:
+                result = subprocess.run([sys.executable, os.path.join(os.path.dirname(SELF), 'tool-updates'), 'apply'],
+                                        cwd=os.path.expanduser('~'), stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE, text=True, timeout=40)
+                if result.returncode:
+                    log('tool-updates: ' + result.stderr.strip())
+            except (OSError, subprocess.TimeoutExpired) as error:
+                log('tool-updates: ' + str(error))
         try:
             n = tick()
             print('tick %s inflight=%d jobs=%d%s' % (dt.datetime.now().strftime('%H:%M:%S'), n, jobs_running(),
@@ -1606,7 +1618,9 @@ def restore_foreign_notes(t, wt):
     ticket's tree held 166 such files, and the squash would have committed them as this ticket's change."""
     out = lib.git(wt, 'diff', '--name-only', 'HEAD', '--', 'docs/notes').stdout.split()
     own = ('docs/notes/%s/' % t, 'docs/notes/%s.' % t, 'docs/notes/%s-' % t)
-    foreign = [f for f in out if not f.startswith(own)]
+    # A docs/notes path the ticket's own Touches line names is its work (a generated sheet), not another ticket's evidence.
+    named = tuple(p.rstrip('/') for p in touches_named(t) if p.startswith('docs/notes/') and p.rstrip('/') != 'docs/notes')
+    foreign = [f for f in out if not f.startswith(own) and not any(f == p or f.startswith(p + '/') for p in named)]
     if foreign:
         lib.git(wt, 'checkout', 'HEAD', '--', *foreign)
         log('%s: restored %d tracked notes of other tickets before the merge' % (t, len(foreign)))

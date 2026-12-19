@@ -76,6 +76,7 @@ Rules enforced in code:
 - **Vendor's own CLI.** Anthropic through Claude Code, OpenAI through Codex, Google through Antigravity or the Gemini CLI, Mistral through Vibe, xAI through Grok; other vendors through pi (OpenCode Go) or opencode (free models).
 - **No speed variants.** `-fast` variants cost more for the same quality and are refused (Flash and Flash-Lite are families, not speed variants).
 - **The coordinator's account is protected.** Detected at run time; models on it run last, for cheap roles only, while it keeps a reserve (30% of the 5-hour window, 20% of the weekly one). `coordinator_as_peer: true` in `models.json` draws it like any other account; the reserve still applies, except for a run on extra credits the owner declared on that account.
+- **Coding tools.** Setup, planning, resume and run reconcile automatic updates for installed assistants. The pipeline repeats the check every ten minutes. See /maxxfactory-init for supported installations, user timers and exceptions. Project pins are independent.
 - **Latest versions.** `run-model discover --apply` (daily) finds newer model ids, smoke-tests them and switches the roster.
 
 `bin/harness check` shows, per role, the candidates and what is missing.
@@ -123,6 +124,7 @@ The skills are the interface; they call the runtime in `bin/`, which you can als
 | Command | What it does |
 |---|---|
 | `install.sh [--agents] [--import <models.json>]` | links the skills and creates the user config |
+| `bin/tool-updates` | `status` audits coding CLI updates, `apply` repairs settings and user jobs. |
 | `bin/harness` | registry of CLIs, accounts and the model roster: `init`, `discover`, `list`, `check`, `logins`, `pools`, `adapters`, `whoami`, `add-model`, `add-account`, `subscription`, `credits` (extra credits the owner declares on an account), `set`, `set-home`, `remove`, `new`, `migrate` |
 | `bin/run-model` | `run` runs one model for one role and prints one JSON line; also `pool`, `whoami`, `smoke`, `discover`, `health`, `reset`, `wait`, `usage`, `status`, `alerts`, `vendor` |
 | `bin/pipeline` | the ticket clock (implement, rebase, checks, review, fix rounds): `run`, `wt` (a ticket's worktree, `--on <ISSUE>` to start on an unmerged blocker), `start`, `fix`, `retry`, `merge`, `status` (first line: the run verdict, `RUN: RUNNING`, `DONE`, `STUCK`, `WAITING ON OWNER` or `STOPPED`), `wait-approval` (the coordinator's wake-up job: approvals, a change of verdict, a tick every 10 minutes) |
@@ -183,9 +185,9 @@ An agent often needs a token (an API key for the app under test, `LINEAR_API_KEY
 
 That appends `MY_SUPER_TOKEN_NAME=<clipboard>` to `.env` in the current folder (created if missing, readable by you only) and prints only `pbcopyenv: added MY_SUPER_TOKEN_NAME to <path>`, never the value. It refuses an empty or multi-line clipboard and warns when the name is already in the file. Keep `.env` in `.gitignore`.
 
-On a server with no clipboard, run `bin/remote env NAME --repo <repo>` on your own machine instead: it sends this machine's clipboard to `<repo>/.env` there, never printed.
+The clipboard is read with `pbpaste` on macOS, and with `wl-paste`, `xclip` or `xsel` on a Linux desktop. Where no clipboard command works (a Linux server, an SSH session), it asks for the value in the terminal without echoing it; from a `!` command there is no terminal, so it writes nothing and prints the line to run in a terminal of that machine (`cd <folder of the .env> && pbcopyenv NAME`). From your own machine, `bin/remote env NAME --repo <repo>` also sends your clipboard to `<repo>/.env` on a registered server, never printed.
 
-`/maxxfactory-init` offers to install it. By hand (zsh on macOS), from the clone, then open a new terminal and a new session:
+`/maxxfactory-init` offers to install it. By hand (zsh, macOS or Linux), from the clone, then open a new terminal and a new session:
 
 ```bash
 echo "source $PWD/shell/pbcopyenv.zsh" >> ~/.zshrc
@@ -201,7 +203,7 @@ prompts/     briefs for implementers, reviewers and the pre-mortem
 templates/   example roster, state, plan and ticket
 references/  lessons from real runs
 tests/       behavioural suite against a fake harness (no quota spent)
-shell/       pbcopyenv, a zsh helper that puts a secret from the clipboard into .env
+shell/       pbcopyenv, a zsh helper that puts a secret from the clipboard (or a hidden prompt) into .env
 ```
 
 ## License
