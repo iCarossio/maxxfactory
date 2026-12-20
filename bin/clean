@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Inspect and remove obsolete runtime worktrees and files (2026-12-20).
+
+  clean [--repo PATH] [--apply] [--archive-orphans] [--retire-projects] [--archive-dir PATH]
+
+The default is a read-only plan. --apply removes confirmed unused checkouts,
+empty roots and old scratch logs. --archive-orphans also evicts dormant orphan
+work after preserving its commits, staged/unstaged changes and private files.
+--retire-projects checks delivery before removing a closed project anchor.
+--scratch PATH archives stale untracked files in a named checkout-local scratch
+directory. It refuses tracked files and protects paths referenced by tracked source
+or documentation. Use --keep PATH for inputs referenced from other repositories.
+It never implicitly scans source or data.
+Active processes, queues, locks, primary checkouts and foreign repositories stay.
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import cleanup_lib
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--repo',default=os.getcwd())
+    p.add_argument('--apply',action='store_true')
+    p.add_argument('--archive-orphans',action='store_true')
+    p.add_argument('--retire-projects',action='store_true')
+    p.add_argument('--archive-dir')
+    p.add_argument('--within',help='only remove filesystem items inside this directory')
+    p.add_argument('--scratch',action='append',default=[],help='archive unused files inside this checkout-local scratch directory')
+    p.add_argument('--keep',action='append',default=[],help='preserve a path, including an input referenced by another repository')
+    a=p.parse_args()
+    root=subprocess.run(['git','-C',a.repo,'rev-parse','--show-toplevel'],capture_output=True,text=True)
+    if root.returncode:p.error('pass a repository checkout with --repo')
+    rows=cleanup_lib.collect(root.stdout.strip(),dry=not a.apply,explicit=True,
+        archive_orphans=a.archive_orphans,archive_dir=os.path.abspath(os.path.expanduser(a.archive_dir)) if a.archive_dir else None,
+        retire_projects=a.retire_projects,within=os.path.abspath(os.path.expanduser(a.within)) if a.within else None,scratch=a.scratch,keep=a.keep)
+    for action,path,why in rows:print('CLEAN %s %s: %s'%(action,path,why),flush=True)
+    if not rows:print('clean: nothing to collect')
+    return int(any(action=='orphan' for action,_,_ in rows))
+
+
+if __name__=='__main__':
+    try:sys.exit(main())
+    except (OSError,ValueError,subprocess.SubprocessError) as error:sys.exit('clean: '+str(error))

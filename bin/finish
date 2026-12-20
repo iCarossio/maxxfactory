@@ -64,7 +64,9 @@ if [ -d "$WT" ]; then
     || echo "finish: $WT could not be removed (the ticket is committed; bin/gc collects it)"
   # Rule (2026-12-04): a removal failure must not stop the push below: the ticket is already committed, and a
   # stopped finish left it approved but unpushed and stuck.
-  git worktree prune; git branch -q -D "$WTBRANCH" 2>/dev/null || true
+  # 2026-12-20: blanket prune can discard another missing checkout's staged index.
+  # The shared collector verifies and removes missing registrations individually.
+  git branch -q -D "$WTBRANCH" 2>/dev/null || true
 elif [ "${NO_WT:-}" = 1 ]; then
   cd "$M"; git add -A; commit
 else

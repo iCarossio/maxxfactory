@@ -2277,4 +2277,9 @@ python3 "$H/tests/runtime_reconcile.py" ReconcileTests > "$SCR/reconcile.log" 2>
 check "runtime reconciliation: worker launch markers and ticket-owned note paths" "$?" "0"
 python3 "$H/tests/runtime_reconcile.py" PhasePolicyTests > "$SCR/phase-policy.log" 2>&1
 check "phase model defaults, scoped owner approvals, model-switch guard and review inheritance" "$?" "0"
+# Cleanup recovery and protection checks are hermetic; no live process is killed.
+for cleanup_case in registered_scope_and_stale_base detached_queue_locked_and_operations busy_and_unknown_processes_stay dirty_and_unique_commits_stay_automatic explicit_recovery_preserves_index_private_and_untracked done_ticket_keeps_legacy_patch changed_tracked_contents_invalidate_backup orphan_directories_logs_and_foreign_repositories symlink_roots_and_nested_repositories_stay missing_worktree_preserves_staged_index closed_project_requires_delivery_proof corrupt_related_state_blocks_collection automatic_generated_orphans_and_empty_roots recent_nested_edits_keep_old_directory explicit_scratch_requires_untracked_local_paths related_milestone_queue_protects_legacy_stash; do
+  python3 -W ignore::ResourceWarning "$H/tests/cleanup_test.py" "CleanupTests.test_$cleanup_case" > "$SCR/cleanup-$cleanup_case.log" 2>&1
+  check "cleanup: $cleanup_case" "$?" "0"
+done
 echo "=== $PASS passed, $FAIL failed"

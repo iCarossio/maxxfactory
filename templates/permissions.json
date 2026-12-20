@@ -16,6 +16,8 @@
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/mkbrief *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/finish *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/gc *)",
+      "Bash(~/.claude/skills/maxxfactory-run/bin/clean *)",
+      "Bash({HOME}/.claude/skills/maxxfactory-run/bin/clean *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/ci *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/finish *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/gc *)",
