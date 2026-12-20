@@ -78,6 +78,21 @@ class CleanupTests(unittest.TestCase):
         for path in (queued, locked, paused):self.old(path)
         self.collect(explicit=True, archive_orphans=True)
         self.assertTrue(all(path.exists() for path in (queued, locked, paused)))
+        unresolved = self.wt('unresolved')
+        blob = self.git(unresolved, 'rev-parse', 'HEAD:source')
+        subprocess.run(['git', '-C', str(unresolved), 'update-index', '--index-info'],
+            input=f'0 {"0" * 40}\tsource\n100644 {blob} 1\tsource\n100644 {blob} 2\tsource\n100644 {blob} 3\tsource\n',
+            text=True,capture_output=True,check=True)
+        before = self.git(unresolved, 'ls-files', '--unmerged')
+        self.collect(explicit=True, archive_orphans=True)
+        self.assertTrue(unresolved.exists())
+        self.assertEqual(self.git(unresolved, 'ls-files', '--unmerged'), before)
+        hidden = self.wt('hidden')
+        self.git(hidden, 'update-index', '--assume-unchanged', 'source')
+        (hidden / 'source').write_text('hidden work')
+        self.old(hidden)
+        self.collect(explicit=True, archive_orphans=True)
+        self.assertEqual((hidden / 'source').read_text(), 'hidden work')
 
     def test_busy_and_unknown_processes_stay(self):
         wt = self.wt()
@@ -159,6 +174,9 @@ class CleanupTests(unittest.TestCase):
         (wt / 'source').write_text('after\n')
         self.assertFalse(cleanup.verified_backup(str(wt), saved))
         self.assertTrue(wt.exists())
+        saved = cleanup.backup(str(self.repo), str(wt), self.git(wt, 'rev-parse', 'HEAD'))
+        self.git(wt, 'add', 'source')
+        self.assertFalse(cleanup.verified_backup(str(wt), saved))
 
     def test_orphan_directories_logs_and_foreign_repositories(self):
         container = self.root / 'repo-wt'

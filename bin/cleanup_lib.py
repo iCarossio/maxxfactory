@@ -127,6 +127,13 @@ class Processes:
 
 
 def operation_pending(path):
+    conflicts = lib.git(path, 'ls-files', '--unmerged', '-z')
+    if conflicts.returncode:return 'cannot inspect saved index stages'
+    if conflicts.stdout:return 'unresolved index entries, including conflicts without merge markers'
+    flags = lib.git(path, 'ls-files', '-v', '-z')
+    if flags.returncode:return 'cannot inspect index visibility flags'
+    if any(entry and (entry[0] == 'S' or entry[0].islower()) for entry in flags.stdout.split('\0')):
+        return 'index hides files with skip-worktree or assume-unchanged flags'
     for name in ('rebase-merge','rebase-apply','MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','sequencer','BISECT_LOG'):
         p=lib.git(path,'rev-parse','--git-path',name)
         if p.returncode:return 'cannot inspect Git operation state'
@@ -217,7 +224,11 @@ def unchanged(path, meta):
 
 
 def verified_backup(path, saved):
-    return unchanged(path, lib.read_json(os.path.join(saved, 'recovery.json')))
+    meta = lib.read_json(os.path.join(saved, 'recovery.json'))
+    if 'index_entries' in meta:
+        current = lib.git(path, 'ls-files', '--stage', '-z')
+        if current.returncode or current.stdout != meta['index_entries']:return False
+    return unchanged(path, meta)
 
 
 def referenced_scratch(repo, roots):
@@ -265,6 +276,9 @@ def delete_branch(repo, branch, expected):
 def backup(repo, path, head=None, base=None, directory=None):
     """Store recoverable changes without modifying the user's index. Fail before removal."""
     root = directory or lib.pdir(repo, 'gc')
+    if head:
+        pending = operation_pending(path)
+        if pending:raise ValueError(pending + '; nothing removed')
     if os.path.realpath(root) == os.path.realpath(path) or os.path.realpath(root).startswith(os.path.realpath(path).rstrip('/') + '/'):
         raise ValueError('recovery storage must be outside the item being removed')
     if nested_repository(path):
@@ -280,6 +294,9 @@ def backup(repo, path, head=None, base=None, directory=None):
     tracked = set()
     signatures = {'.': signature(path)}
     if head:
+        index = lib.git(path, 'ls-files', '--stage', '-z')
+        if index.returncode:raise ValueError('cannot preserve saved index; nothing removed')
+        meta['index_entries'] = index.stdout
         ref = 'refs/maxxfactory/gc/' + tag
         if lib.git(repo, 'update-ref', ref, head).returncode:
             raise ValueError('could not preserve the commit; nothing removed')
