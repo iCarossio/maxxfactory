@@ -10,11 +10,16 @@ check goes over its budget (10 min) or the release gate over its own (20 min), n
   gate ticket  [--base REF] [--dry-run]   # affected test files + smoke (base: --base, $MF_BASE, else state.json branch)
   gate release [--jobs N] [--dry-run]     # the full suite, once, sharded; without `gate.list` the state.json `checks`
   gate delivery                         # verify project closure against origin (2026-12-19), without publishing
+  gate session [--confirmed]              # report whether the completed run's session can close (2026-12-20)
   gate times   [--top N]                  # the last runs and the slowest test files
 
 Delivery checks every commit on the project branch against the live destination. Set delivery.target to a
 branch name in state.json (default: origin's default branch). delivery.deferred maps full commit IDs to
 decision IDs. The synced decision must say "Defer <full commit ID> <reason>" in its change field. Exit 1 for outstanding work, 2 when proof is unavailable. Recheck before closing.
+
+Session checks delivery, handoff gaps, owner decisions and active work on the run host. Use --confirmed only
+after verifying required checks, reporting and any promised publication, and that no external job or follow-up
+depends on this session. Without it the result stays unverified. Only exit 0 means safe to close.
 
 Settings, state.json `gate` (all optional but `list` and `run` for sharding):
   list      shell command printing the project's test files, one per line (e.g. `git ls-files 'tests/test_*.py'`)
@@ -400,13 +405,67 @@ def delivery():
     return int(bool(pending))
 
 
+def checked_delivery():
+    try:
+        return delivery()
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        print('DELIVERY: unverified, %s' % exc)
+        return 2
+
+
+def session_status(confirmed):
+    """2026-12-20: a finished queue alone cannot establish that the coordinator can leave."""
+    repo = lib.find_repo(required=False)
+    if not repo:
+        return 2, 'No project found. Check from the run directory.'
+    st = lib.load_state(repo)
+    if lib.run_host_problem(repo, st):
+        return 2, 'Check on the machine that owns the run.'
+    if any(lib.open_tickets(st)):
+        return 1, 'Tickets remain. Check bin/pipeline status.'
+    if not isinstance(st.get('done'), list) or not st.get('done'):
+        return 2, 'No completed tickets recorded.'
+    rc = checked_delivery()
+    if rc:
+        return rc, 'Delivery is pending.' if rc == 1 else 'Delivery is unverified.'
+
+    # Reuse the handoff checks without carrying exceptions or writing a handoff.
+    p = subprocess.run([os.path.join(lib.HERE, 'handoff'), 'check'], cwd=repo,
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if p.returncode:
+        for line in p.stdout.splitlines():
+            if line.startswith('BLOCK '):
+                print(line)
+        return 1 if p.returncode == 1 else 2, 'Resolve the gaps from bin/handoff check.'
+    asks = lib.pdir(repo, 'owner-decisions.md')
+    if os.path.exists(asks):
+        with open(asks) as f:
+            if f.read().strip():
+                return 1, 'Owner decisions remain open.'
+    if lib.clock_alive(repo, strict=True):
+        return 1, 'The pipeline clock is still running.'
+    jobs = lib.live_bg_jobs(repo, strict=True)
+    if jobs:
+        return 1, 'Background work is still running: ' + ', '.join(jobs)
+    if st != lib.load_state(repo):
+        return 2, 'Run state changed. Check again.'
+    if not confirmed:
+        return 2, 'Verify checks, reporting, publication and outstanding session work before using --confirmed.'
+    return 0, 'Work complete. You can safely close this session.'
+
+
 def main(a):
-    if a == ['delivery']:
+    if a[:1] == ['session']:
         try:
-            return delivery()
-        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            print('DELIVERY: unverified, %s' % exc)
-            return 2
+            if a[1:] not in ([], ['--confirmed']):
+                raise ValueError('usage: gate session [--confirmed]')
+            rc, reason = session_status(bool(a[1:]))
+        except (ValueError, TypeError, AttributeError, OverflowError, OSError, subprocess.TimeoutExpired) as exc:
+            rc, reason = 2, 'Cannot verify session safety: %s' % exc
+        print(('' if rc == 0 else 'Keep this session open. ') + reason)
+        return rc
+    if a == ['delivery']:
+        return checked_delivery()
     if not a or a[0] in ('-h', '--help') or a[0] not in ('ticket', 'release', 'times'):
         print(__doc__); return 0 if a and a[0] in ('-h', '--help') else 2
     if a[0] == 'times':

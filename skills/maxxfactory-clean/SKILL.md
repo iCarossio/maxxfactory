@@ -45,6 +45,7 @@ Goal: at the end, `git status` is empty, `git worktree list` holds only the main
 7. **Push.** Only if the current branch tracks a remote and the owner asked for pushes before (`state.json` `push`, or the request). Otherwise say how many commits are ahead.
 
 8. **Report, in a few lines:**
+   - Give the session closure statement from `/maxxfactory-run` under “End of session” for the cleanup itself. Preserve the final lines below.
    - committed: one line per commit (`hash subject`);
    - deleted: junk files, worktrees, branches (with the remote ref that still holds it), stashes;
    - saved: every patch or tarball written before a removal;

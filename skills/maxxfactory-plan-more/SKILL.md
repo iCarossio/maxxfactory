@@ -175,6 +175,8 @@ Then: apply the outside-the-milestone decisions from step 4, run `bin/decision c
 
 ## 6. Handoff
 
+Use the standalone session closure rule in `/maxxfactory-run` under “End of session” when planning ends here. If this session drives execution, keep it open.
+
 1. If execution follows, keep the current interactive coordinator or launch one through `bin/remote start` as in `/maxxfactory-continue` step 0. Never create a second coordinator for an active run. Include the SSH command from `bin/remote link` in the VPS reply.
 
 Tell the user in a few lines: the shape you took, the Linear milestone link, the ideas closed into it (with their new tickets), the number of tickets, the top three failure reasons and their guardrails (a new milestone) or the findings folded in (added tickets), the `bin/eta` lines (one bar per milestone), and what happens next: the running `/maxxfactory-run` picks the tickets up at its next re-plan; if none is running, `/maxxfactory-run` starts them.

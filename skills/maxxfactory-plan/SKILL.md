@@ -141,6 +141,8 @@ From now on, a change of plan reaches Linear as well as `PLAN.md`: re-sync the p
 
 ## 8. Handoff
 
+For planning alone, use the standalone session closure rule in `/maxxfactory-run` under “End of session”. When execution follows here, keep the session open.
+
 1. If execution follows, pass the coordinate phase gate first. Keep the current interactive session only on verified Tier 1 or with an explicit current-session owner tier exception; otherwise switch model or launch a Tier 1 coordinator through `bin/remote start` as in `/maxxfactory-continue` step 0. Never create a second coordinator for an active run. Include the SSH command from `bin/remote link` in the VPS reply.
 
 - Commit `PLAN.md` on a branch `maxxfactory/<project-slug>` if the user agrees (ask; the user is here). Add `.maxxfactory/` to `.git/info/exclude`.

@@ -784,6 +784,7 @@ RST '"queue": [], "inflight": {}, "done": ["A", "B"]'
 check "wait-approval: ends on DONE" "$(cd $RS && $H/bin/pipeline wait-approval --interval 0.1 --tick 0)" "RUN: DONE | 2/2 tickets done, nothing left to run"
 check "pipeline status: the verdict is the first line" "$(cd $RS && $H/bin/pipeline status | head -1)" "RUN: DONE | 2/2 tickets done, nothing left to run"
 check "delivery: a finished queue still needs verification" "$(cd "$RS" && "$H/bin/pipeline" status | grep -c '^DELIVERY: verify')" "1"
+check "session: offline status prompts a separate session check" "$(cd "$RS" && "$H/bin/pipeline" status | grep -c '^SESSION: tickets finished.*bin/gate session')" "1"
 DR=$SCR/delivery
 git init -q -b trunk "$DR"
 git init -q --bare -b trunk "$DR.git"
@@ -797,9 +798,46 @@ git -C "$DR" switch -q -c work
 DC implementation; D1=$(git -C "$DR" rev-parse HEAD)
 DS ''
 OUT=$(DG); check "delivery: unfinished before publication" "$? $(echo "$OUT" | grep -c "^PENDING $D1 ")" "1 1"
+session_gate() { AUTOPILOT_REPO="$DR" "$H/bin/gate" session "$@"; }
+OUT=$(session_gate --confirmed)
+check "session: a finished queue with undelivered commits cannot close" "$? $(echo "$OUT" | tail -1)" "1 Keep this session open. Delivery is pending."
 git -C "$DR" push -q origin work:review
 DS '"target":"review"'
 OUT=$(DG); check "delivery: configured destination" "$? $(echo "$OUT" | grep -c 'DELIVERY: PASS')" "0 1"
+OUT=$(session_gate)
+check "session: external work needs explicit coordinator confirmation" "$? $(echo "$OUT" | grep -c '^Keep this session open.*confirmed')" "2 1"
+OUT=$(session_gate --confirmed)
+check "session: completed verified run says explicitly that the session can close" "$? $(echo "$OUT" | tail -1)" "0 Work complete. You can safely close this session."
+touch "$DR/unsaved"
+OUT=$(session_gate --confirmed)
+check "session: handoff gaps prevent a safe verdict" "$? $(echo "$OUT" | grep -c '^BLOCK repo')" "1 1"
+rm "$DR/unsaved"
+echo pending > "$DR/.maxxfactory/owner-decisions.md"
+OUT=$(session_gate --confirmed)
+check "session: an open owner decision prevents closure" "$? $(echo "$OUT" | grep -c '^Keep this session open.*Owner decisions')" "1 1"
+rm "$DR/.maxxfactory/owner-decisions.md"
+mkdir -p "$DR/.maxxfactory/jobs" "$DR/.maxxfactory/pipeline"
+for job in pipeline checks; do
+    printf '{"name":"%s","status":"running","pid":%s}\n' "$job" "$$" > "$DR/.maxxfactory/jobs/job.json"
+    OUT=$(session_gate --confirmed)
+    check "session: a live $job job blocks closure" "$? $(echo "$OUT" | grep -c "^Keep this session open.*running: $job")" "1 1"
+done
+echo '{' > "$DR/.maxxfactory/jobs/job.json"
+OUT=$(session_gate --confirmed)
+check "session: a corrupt job record fails closed" "$? $(echo "$OUT" | grep -c '^Keep this session open')" "2 1"
+rm "$DR/.maxxfactory/jobs/job.json"
+OUT=$(AUTOPILOT_REPO="$DR" python3 - "$DR" "$H/bin/gate" <<'PYSESSION'
+import fcntl, subprocess, sys
+with open(sys.argv[1] + '/.maxxfactory/pipeline/run.lock', 'w') as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    result = subprocess.run([sys.argv[2], 'session', '--confirmed'], capture_output=True, text=True)
+    print(result.returncode, result.stdout.splitlines()[-1])
+PYSESSION
+)
+check "session: a live clock without a job record blocks closure" "$OUT" "1 Keep this session open. The pipeline clock is still running."
+printf '{"branch":"work","done":["A"],"run_host":"other-machine"}\n' > "$DR/.maxxfactory/state.json"
+OUT=$(AUTOPILOT_HOST=here session_gate --confirmed)
+check "session: verify on the execution host" "$? $(echo "$OUT" | grep -c '^Keep this session open.*machine')" "2 1"
 DC followup; D2=$(git -C "$DR" rev-parse HEAD)
 DS "\"target\":\"review\",\"deferred\":{\"$D2\":\"D-1\"}"
 printf '# Plan\n' > "$DR/PLAN.md"
@@ -820,8 +858,12 @@ git -C "$DR" switch -q trunk; git -C "$DR" branch -f work "$D1"
 OUT=$(DG); check "delivery: a remote follow-up survives a local rewind" "$? $(echo "$OUT" | grep -c "^PENDING $D2 ")" "1 1"
 DS '"target":"unavailable"'
 OUT=$(DG); check "delivery: missing target fails closed" "$?" "2"
+OUT=$(session_gate --confirmed)
+check "session: missing proof cannot give a safe verdict" "$? $(echo "$OUT" | tail -1)" "2 Keep this session open. Delivery is unverified."
 printf '{"branch":"work","queue":["A"]}\n' > "$DR/.maxxfactory/state.json"
 OUT=$(DG); check "delivery: open ticket blocks closure" "$? $OUT" "1 DELIVERY: open tickets remain"
+OUT=$(session_gate --confirmed)
+check "session: an open ticket blocks closure" "$? $(echo "$OUT" | grep -c '^Keep this session open.*Tickets remain')" "1 1"
 
 check "eta --from-mcp: refuses a partial page" "$(ETA_LOAD=0 AUTOPILOT_REPO=$ER $H/bin/eta --from-mcp $ER/.autopilot/mcp-partial.json >/dev/null 2>&1; echo $?)" "1"
 rm -f $ER/.autopilot/eta-history.jsonl

@@ -2319,7 +2319,7 @@ PIPELINE_DRIVEN = ('starting', 'implement', 'merge', 'rebase', 'review', 'final'
 RUN_STATES = ('RUNNING', 'DONE', 'STUCK', 'WAITING ON OWNER', 'STOPPED')
 
 
-def clock_alive(repo):
+def clock_alive(repo, *, strict=False):
     """True while a `pipeline run` holds this project's lock."""
     p = pdir(repo, 'pipeline', 'run.lock')
     if not os.path.exists(p):
@@ -2332,21 +2332,32 @@ def clock_alive(repo):
                 return True
             fcntl.flock(f, fcntl.LOCK_UN)
     except OSError:
-        pass
+        if strict:
+            raise
     return False
 
 
-def live_bg_jobs(repo):
-    """Names of the bgrun jobs of this project that still run (the clock itself excluded)."""
+def live_bg_jobs(repo, *, strict=False):
+    """Live project jobs. For session closure (2026-12-20) include the clock and surface unreadable records."""
     d, out = pdir(repo, 'jobs'), []
+    if strict and os.path.exists(d) and not os.path.isdir(d):
+        raise ValueError('cannot read background jobs')
     for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         try:
             j = read_json(os.path.join(d, name))
-            if j.get('status') != 'running' or j.get('name') == 'pipeline':
+            if strict and not re.fullmatch(r'running|ok|stopped|stalled|rc=-?\d+', j.get('status', '')):
+                raise ValueError('invalid job status in ' + name)
+            if j.get('status') != 'running' or (not strict and j.get('name') == 'pipeline'):
                 continue
+            if strict and j.get('host') not in (None, host_id()):
+                raise ValueError('verify job on its original host: ' + name)
             os.kill(int(j['pid']), 0)
             out.append(j['name'])
-        except (OSError, ValueError, KeyError, TypeError):
+        except ProcessLookupError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if strict:
+                raise ValueError('cannot verify background job ' + name) from exc
             continue
     return out
 

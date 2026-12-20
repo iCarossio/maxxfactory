@@ -467,3 +467,9 @@ Ignored scratch can still contain a pinned test input. The scratch collector pre
 ## Conflicts survived without a merge marker (2026-12-20)
 
 A failed stash application can leave unmerged index stages without MERGE_HEAD or a rebase directory. A combined conflict diff is not a replayable ordinary patch. Cleanup now checks `git ls-files --unmerged` directly and preserves unresolved checkouts, including during explicit orphan eviction. It also preserves skip-worktree and assume-unchanged indexes, records index stages in recovery metadata, and rechecks them before removal so concurrent staging changes are detected even when status filenames stay the same.
+
+## The owner had to ask whether the session could close (2026-12-20)
+
+A final report listed delivered work and remaining findings. It left the owner guessing whether closing the chat would interrupt anything. The queue and delivery checks each answered only part of that question.
+
+The coordinator now states the outcome of the requested work and whether the session can close. For project runs, `bin/gate session` checks delivery, handoff gaps, decisions and active work. A positive answer also requires explicit confirmation of checks and commitments outside the runtime. A paused run or handoff includes what remains and how to resume.

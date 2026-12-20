@@ -96,6 +96,8 @@ Everything persisted in the repo (skills, code, comments, tests, lessons, README
 
 ## 8. Report
 
+Include the standalone session closure statement from `/maxxfactory-run` under “End of session”. Verify the requested delivery and check that all commands are finished before saying the session can close.
+
 Give the changed rules (`file:line`), conflicts and resolutions, any action for running projects, the test and leak results, and unrelated work left alone. Include the commit ID and verified remote branch, or explain why delivery remains local.
 
 ## Rules

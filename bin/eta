@@ -755,6 +755,8 @@ if RUN:
     # The ticket clock and delivery are separate. Status stays offline (2026-12-19).
     if RUN['state'] == 'DONE':
         print('DELIVERY: verify with bin/gate delivery before closing the project')
+        # 2026-12-20: the offline status never certifies that a session can close.
+        print('SESSION: tickets finished. Check bin/gate session before closing this session.')
 if rows:
     w = max(len(r['name']) for r in rows)
     for r in rows:
