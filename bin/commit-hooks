@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Opt in to filtering coding-agent co-author lines across repositories (2026-12-21).
+
+install copies a standalone filter and registers both message hooks for this
+Git user. Older Git needs a hooks directory that forwards to .git/hooks.
+status checks the current user without changing Git or a checkout.
+"""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+
+EVENTS = ('prepare-commit-msg', 'commit-msg')
+KEY = 'hook.maxxfactory-message.'
+ROOT = Path.home() / '.config' / 'maxxfactory' / 'commit-hooks'
+HOOKS = ROOT / 'hooks'
+FILTER = ROOT / 'commit_message.py'
+SOURCE = Path(__file__).resolve().with_name(FILTER.name)
+COMMAND = 'python3 -I ' + shlex.quote(str(FILTER)) + ' hook'
+# core.hooksPath replaces Git's normal hook lookup. Preserve repository hooks,
+# including hooks in the shared Git directory of a linked worktree.
+FORWARD = '''#!/bin/sh
+set -e
+# During git init, reference-transaction runs before HEAD exists.
+common=$(git rev-parse --git-common-dir 2>/dev/null) || common=${GIT_COMMON_DIR:-${GIT_DIR:-.git}}
+original="$common/hooks/${0##*/}"
+if test -x "$original"; then
+    "$original" "$@"
+fi
+'''
+OTHER = """applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit
+post-commit pre-rebase post-checkout post-merge pre-push pre-receive update
+proc-receive post-receive post-update reference-transaction push-to-checkout
+pre-auto-gc post-rewrite sendemail-validate p4-changelist p4-prepare-changelist
+p4-post-changelist p4-pre-submit post-index-change""".split()
+
+
+def settings(key):
+    result = subprocess.run(['git', 'config', '--global', '--get-all', key],
+                            stdout=subprocess.PIPE, text=True)
+    if result.returncode not in (0, 1):
+        sys.exit('Could not inspect global Git configuration')
+    return result.stdout.splitlines()
+
+
+def save(path, data):
+    if path.is_file() and path.read_bytes() == data and os.access(path, os.X_OK):
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+        os.fchmod(tmp.fileno(), 0o700)
+    os.replace(tmp.name, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('status', 'install'))
+    args = parser.parse_args()
+    native = 'hook.<friendly-name>.event' in subprocess.check_output(['git', 'help', '--config'], text=True)
+    paths = settings('core.hooksPath')
+    files = {FILTER: SOURCE.read_bytes()}
+    if native and paths != [str(HOOKS)]:
+        config = {KEY + 'command': [COMMAND], KEY + 'event': list(EVENTS)}
+        mode = 'Git configuration'
+    else:
+        if paths and paths != [str(HOOKS)]:
+            sys.exit('Existing global hooks directory left unchanged')
+        config = {'core.hooksPath': [str(HOOKS)]}
+        mode = 'forwarding hooks'
+        for name in OTHER + list(EVENTS):
+            extra = 'exec ' + COMMAND + ' "$@"\n' if name in EVENTS else ''
+            files[HOOKS / name] = (FORWARD + extra).encode()
+    if args.action == 'install':
+        for path, data in files.items():
+            save(path, data)
+        for key, values in config.items():
+            if settings(key) != values:
+                subprocess.run(['git', 'config', '--global', '--replace-all', key, values[0]], check=True)
+                for value in values[1:]:
+                    subprocess.run(['git', 'config', '--global', '--add', key, value], check=True)
+    if (any(settings(key) != values for key, values in config.items()) or
+            any(not os.access(path, os.X_OK) or path.read_bytes() != data for path, data in files.items())):
+        sys.exit('Commit filter absent or outdated')
+    print('Commit filter installed via ' + mode)
+
+
+if __name__ == '__main__':
+    main()

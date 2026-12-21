@@ -498,3 +498,9 @@ A coordinator listed routine repairs, timing assumptions and runtime maintenance
 The coordinator now investigates and handles safe technical choices itself. Independent review can challenge its choice. A new critical request needs evidence of the checks made and the reason a human must act. The shared action list groups direct dependencies, includes login actions and separates optional choices with defaults. It ignores inherited waits and tracker synchronization tasks. Unstructured old notes still require reconciliation before closure. A project update shows the current numbered list even when the ticket clock has finished.
 
 Setup, move and start protect local edits in a server runtime checkout and fast-forward published changes. Project-specific edits stay on that machine unless independently authorized for the shared runtime.
+
+## Coding agents appeared as co-authors on commits (2026-12-21)
+
+Commit messages could acquire model credits from a supplied body, a configured trailer, a reused ticket commit or a coding tool. A prompt alone could not cover these paths.
+
+Ticket integration and runtime delivery now strip recognized agent co-author lines and check the resulting message before publication. An optional pair of Git hooks filters ordinary commits during preparation and after editing. Human co-authors, sign-offs and existing history stay intact.

@@ -27,6 +27,7 @@ You are the coordinator who leaves. The next one starts with `/maxxfactory-conti
    - `push`: `git push` of the project branch (only when `push` is on).
    - a ticket in `triage` or `stuck`: settle it now if it takes a few minutes (`bin/pipeline fix`, `retry` or `merge`). You hold the context; the next coordinator pays for it again.
    - a ticket driven by hand (`hold`, `plan`, any stage the clock does not drive): put it back under the clock when you can.
+   - For each new handoff commit, follow the commit attribution rule in `/maxxfactory-run`. Exclude coding-agent co-authors and run `bin/commit_message.py check`.
    - `repo`: commit your own changes on the project branch. Changes that are not yours are never committed, reverted or stashed.
    - a worktree that holds work and is in no ticket: merge it, put it back in flight or remove it, then `bin/gc` and inspect `bin/clean --repo <repo>` for leftover directories and logs. Preserve active projects; explicit archived cleanup follows `/maxxfactory-clean`.
 3. **Carry what you cannot settle.** For a ticket, the checkout or a worktree left as it is: `--carry <KEY> "<text>"` on the next commands. The text says what was done, what is left, where the evidence is (file, log, command) and what you would do next. It is the only place where that knowledge will exist: write it for someone who has never seen the ticket. `decisions`, `merge`, `git` and `push` are never carried.

@@ -6,12 +6,14 @@
 
 Paths are individual files relative to the runtime root. Check the upstream
 before committing so an update never publishes earlier local work.
+2026-12-21: remove coding-agent co-authors and verify the resulting commit.
 """
 import argparse
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from commit_message import clean
 
 root = Path(__file__).resolve().parents[1]
 
@@ -50,6 +52,7 @@ def main():
         path = Path(name)
         if path.is_absolute() or '..' in path.parts or (path.is_dir() and not path.is_symlink()):
             parser.error('name each update file relative to the runtime root')
+    args.message = os.fsdecode(clean(os.fsencode(args.message)))
     with tempfile.NamedTemporaryFile(mode='w') as message:
         message.write(args.message)
         message.flush()
@@ -60,6 +63,9 @@ def main():
         parser.error('branch changed during verification')
     print(git('commit', '--only', '-m', args.message, '--', *args.files), flush=True)
     commit = git('rev-parse', 'HEAD')
+    message = git('show', '-s', '--format=%B', commit).encode()
+    if clean(message) != message:
+        parser.error('coding-agent co-author added during commit, leaving the commit local')
     if git('show', '-s', '--format=%P', commit) != base:
         parser.error('unexpected commit ancestry, leaving the commit local')
     git('push', '--no-follow-tags', remote, commit + ':' + ref)

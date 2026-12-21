@@ -21,6 +21,7 @@ Goal: at the end, `git status` is empty, `git worktree list` holds only the main
    - **meaningful** (source, docs, tests, config the project uses): commit it to the current branch. Group by intent into small commits with conventional messages (`fix(scope): ...`, `feat(scope): ...`), never one catch-all "wip" commit. Run the project's fast checks first when they exist (syntax check, linter, the test file that covers the change); a change that breaks them is work in progress: leave it uncommitted and report it.
    - **junk** (logs, `*.log`, scratch output, editor and OS files, build output, `__pycache__`, temporary patches already applied): delete it. A kind of junk that will come back (a generated file, a log the tools write): add a pattern to `.gitignore` and commit that instead.
    - **unclear** (half-written code, a file you cannot tell apart from work): leave it, report it as work in progress.
+   Follow the commit attribution rule in `/maxxfactory-run`. Never list a coding agent as a co-author. Verify each new commit with `bin/commit_message.py check`.
    Never commit secrets (`.env`, keys, tokens, `credentials*`): leave them, warn. On the default branch, commit only when the project already commits there (look at `git log`); otherwise create a branch first.
 
 4. **Worktrees and unused files.** Use the shared collector for every repository, including one without project state:

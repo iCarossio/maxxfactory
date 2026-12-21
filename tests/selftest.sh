@@ -2362,10 +2362,78 @@ if command -v zsh >/dev/null 2>&1; then
       "$(cat "$PB/c/.env" 2>/dev/null) $(grep -c typed-value-1 "$PB/c.out")" "TOK_C=typed-value-1 0"
   fi
 fi
+echo "--- coding-agent co-author policy"
+credit_fixture() (
+  export HOME="$SCR/credit home" XDG_CONFIG_HOME="$SCR/credit home/.config" GIT_CONFIG_NOSYSTEM=1
+  export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
+  export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.com
+  mkdir -p "$HOME/repo"
+  cd "$HOME/repo" || exit 1
+  "$@"
+)
+check "remove model and agent credits, preserve human names, prose and other trailers" \
+  "$(printf '%s\n' 'Discuss Co-authored-by: Codex' 'Co-Authored-By: Claude Fable 5.2' 'co authored by: OpenAI Codex' 'Co-authored-by: GitHub Copilot' 'Co-authored-by: Example AI coding agent' 'Co-authored-by: Claude Example <human@example.com>' 'Signed-off-by: Fixture' | "$H/bin/commit_message.py")" \
+  $'Discuss Co-authored-by: Codex\nCo-authored-by: Claude Example <human@example.com>\nSigned-off-by: Fixture'
+check "filter coding tools by label or mailbox and keep unrelated automation and CRLF" \
+  "$(printf '%s\r\n' 'Co-authored-by: CodeRabbit' 'Co-authored-by: Assistant <noreply@anthropic.com>' 'Co-authored-by: Cursor' 'Co-authored-by: Build[bot]' | "$H/bin/commit_message.py")" \
+  $'Co-authored-by: Build[bot]\r'
+credit_setup() {
+  set -e
+  git init -q -b main
+  mkdir .maxxfactory
+  echo '{"branch":"main","trailer":"Co-authored-by: Claude Code\nReviewed-by: Fixture"}' > .maxxfactory/state.json
+  git add .maxxfactory && git commit -qm base
+  echo work > tracked
+  NO_WT=1 "$H/bin/finish" T-1 feat $'body\nCo-Authored-By: Gemini CLI' >/dev/null
+  git log -1 --format=%B
+}
+check "direct finish filters the body and multiline state trailer without installed hooks" "$(credit_fixture credit_setup)" $'feat [T-1]\n\nbody\n\nReviewed-by: Fixture'
+credit_recover() {
+  set -e
+  git worktree add -q -b topic "$HOME/repo-wt/T-2" HEAD
+  (cd "$HOME/repo-wt/T-2"; echo fix > tracked; git commit -qam 'existing ticket' -m 'Co-Authored-By: Claude Opus 5.5' -m 'Co-authored-by: Human' --author='Contributor <human@example.com>')
+  "$H/bin/finish" T-2 ignored ignored >/dev/null
+  git log -1 --format='%an %B' | git stripspace
+}
+check "finish recovers a single commit with its original author and human co-author" "$(credit_fixture credit_recover)" $'Contributor existing ticket\n\nCo-authored-by: Human'
+credit_install() {
+  set -e
+  "$H/bin/commit-hooks" install >/dev/null
+  "$H/bin/commit-hooks" install >/dev/null
+  "$H/bin/commit-hooks" status >/dev/null
+  printf '#!/bin/sh\necho existing >> "$1"\n' > .git/hooks/prepare-commit-msg
+  chmod +x .git/hooks/prepare-commit-msg
+  git commit --no-verify --allow-empty -qm normal -m 'Co-Authored-By: Claude Code'
+  git log -1 --format=%B
+}
+check "Git hook works with --no-verify, repeated install, spaces and an existing hook" "$(credit_fixture credit_install)" $'normal\n\nexisting'
+credit_new_repo() {
+  set -e
+  git init -q -b main "$HOME/new"
+  git -C "$HOME/new" commit --allow-empty -qm init --trailer 'Co-authored-by: Cursor'
+  git -C "$HOME/new" worktree add -q -b linked "$HOME/linked"
+  git -C "$HOME/linked" commit --allow-empty -qm linked -m 'Co-Authored-By: Codex'
+  git -C "$HOME/linked" log --format=%B | git stripspace
+}
+check "user hooks allow fresh init and filter --trailer and linked worktrees" "$(credit_fixture credit_new_repo)" $'linked\n\ninit'
+credit_editor() {
+  set -e
+  printf '#!/bin/sh\necho "Co-authored-by: Codex" >> "$1"\n' > "$HOME/editor"
+  chmod +x "$HOME/editor"
+  GIT_EDITOR='"$HOME/editor"' git commit --amend --allow-empty -q --edit -m editor
+  git log -1 --format=%B
+}
+check "commit-msg filters credits added in the editor after preparation" "$(credit_fixture credit_editor)" $'editor\n\nexisting'
+credit_block() {
+  printf '#!/bin/sh\nexit 1\n' > .git/hooks/pre-commit
+  chmod +x .git/hooks/pre-commit
+  git commit -q --allow-empty -m rejected
+}
+check "filter preserves rejection by repository checks" "$(credit_fixture credit_block >/dev/null 2>&1; echo $?)" 1
 # Automatic runtime delivery uses a private local remote and a different upstream branch.
 UP="$SCR/update-push"
 mkdir -p "$UP/work/bin"
-cp "$H"/bin/{update-push,leak,autopilot_lib.py} "$UP/work/bin/"
+cp "$H"/bin/{update-push,leak,autopilot_lib.py,commit_message.py} "$UP/work/bin/"
 deliver_fixture() (
   cd "$UP/work" || exit 1
   export HOME="$UP" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 AUTOPILOT_CONFIG_DIR="$UP/config"
@@ -2386,8 +2454,9 @@ check "runtime delivery checks the configured upstream without committing" "$? $
 echo unrelated > "$UP/work/other"
 deliver_fixture git add other
 echo change > "$UP/work/update file"
-deliver_fixture bin/update-push 'feat(test): publish the selected update' 'update file' > "$UP/delivery.log" 2>&1
+deliver_fixture bin/update-push $'feat(test): publish the selected update\n\nCo-Authored-By: Codex' 'update file' > "$UP/delivery.log" 2>&1
 check "runtime delivery commits only named files and verifies the upstream commit"   "$? $(deliver_fixture git diff --cached --name-only) $(deliver_fixture git rev-list --count HEAD) $(deliver_fixture git rev-parse HEAD)"   "0 other 2 $(deliver_fixture git --git-dir="$UP/target" rev-parse published)"
+check "runtime updates filter coding-agent co-authors before publication" "$(deliver_fixture git log -1 --format=%B)" "feat(test): publish the selected update"
 echo followup >> "$UP/work/update file"
 mkdir -p "$UP/config"
 echo confidential-fixture > "$UP/config/private-terms.txt"

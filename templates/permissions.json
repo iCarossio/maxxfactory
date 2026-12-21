@@ -14,6 +14,8 @@
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/review *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/mkbrief *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/mkbrief *)",
+      "Bash(~/.claude/skills/maxxfactory-run/bin/commit_message.py check)",
+      "Bash({HOME}/.claude/skills/maxxfactory-run/bin/commit_message.py check)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/finish *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/gc *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/clean *)",

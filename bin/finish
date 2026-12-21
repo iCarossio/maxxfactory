@@ -12,6 +12,8 @@
 # `pipeline merge` does that sequence for you (rebase first, squash, finish, abort and hand a conflict to a merge round).
 # Exit 3 too when the worktree has a rebase in progress or unresolved files (finish the merge round first).
 # Exit 4 when the push did not reach the remote.
+# 2026-12-21: remove coding-agent co-author lines, including on recovered tickets.
+case "${1:-}" in -h|--help) echo 'finish <ISSUE> "<commit subject>" "<body>"'; exit 0;; esac
 set -e
 ID=$1; SUBJ=$2; BODY=$3
 # Project state: <repo>/.maxxfactory/state.json, or <repo>/.autopilot/state.json for a project started before 2026-11-23.
@@ -30,19 +32,24 @@ if why:
     sys.exit(2)
 PY_POLICY
 
-IFS=$'\t' read -r BRANCH PUSH WTDEF TRAILER < <(python3 - "$M" "$ID" "$SF" <<'PY'
+IFS=$'\t' read -r BRANCH PUSH WTDEF < <(python3 - "$M" "$ID" "$SF" <<'PY'
 import json, os, sys
 m = sys.argv[1]; s = json.load(open(sys.argv[3]))
 # Worktree of the ticket (no apostrophe in this heredoc: bash rejects one inside <(...)): the one recorded when it went in flight, else <repo>-wt/<ISSUE> (always next to the repo).
 v = (s.get('inflight') or {}).get(sys.argv[2])
 wt = (v.get('wt') if isinstance(v, dict) else None) or os.path.join(os.path.abspath(m).rstrip('/') + '-wt', sys.argv[2])
-print('\t'.join([s['branch'], 'yes' if s.get('push') else 'no', wt, s.get('trailer', '')]))
+print('\t'.join([s['branch'], 'yes' if s.get('push') else 'no', wt]))
 PY
 )
 WT="${WT:-$WTDEF}"  # WT= overrides when the worktree is named after a parent ticket (e.g. ENG-101a for step a1)
 # Append the ticket id once: a subject that already ends with it keeps it as is.
 case "$SUBJ" in *"[$ID]"|*"[${ID%[a-z]}]") FULL="$SUBJ" ;; *) FULL="$SUBJ [$ID]" ;; esac
-commit() { if [ -n "$TRAILER" ]; then git commit -q -m "$FULL" -m "$BODY" -m "$TRAILER"; else git commit -q -m "$FULL" -m "$BODY"; fi; }
+message() { python3 "$MF_RUNTIME_BIN/commit_message.py" "$@"; }
+commit() {
+  local text
+  text=$(message ticket -- "$SF" "$FULL" "$BODY")
+  git commit -q -m "$text"
+}
 if [ -d "$WT" ]; then
   cd "$WT"; WTBRANCH=$(git branch --show-current)
   if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ] || [ -n "$(git diff --name-only --diff-filter=U)" ]; then
@@ -54,7 +61,9 @@ if [ -d "$WT" ]; then
   elif ! git diff --cached --quiet; then commit; fi    # a ticket already committed once with nothing new keeps its commit
   RANGE=$(git rev-list --count "$BASE..HEAD")
   [ "$RANGE" -gt 0 ] || { echo "finish: nothing to integrate for $ID (no changes, no commits ahead of $BRANCH)"; exit 1; }
-  cd "$M"; git cherry-pick "$BASE..$WTBRANCH" >/dev/null || { echo "CONFLICT $ID"; git diff --name-only --diff-filter=U; exit 3; }
+  [ "$RANGE" = 1 ] || { echo "finish: expected a single ticket commit"; exit 1; }
+  SOURCE=$(message pick "$BASE")
+  cd "$M"; git cherry-pick "$SOURCE" >/dev/null || { echo "CONFLICT $ID"; git diff --name-only --diff-filter=U; exit 3; }
   # Stop what the ticket's checks left running in the worktree (servers, browsers, test runners) before removing it:
   # a removed worktree must not leave processes behind (2026-11-20: 13 leaked next-server processes).
   python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l; print("reaped", len(l.reap_worktree(sys.argv[2])))' "$(cd "$(dirname "$0")" && pwd)" "$WT" || true
@@ -73,6 +82,7 @@ else
   echo "finish: worktree $WT does not exist (set WT=<path>, or NO_WT=1 to commit in the repo itself)"; exit 1
 fi
 cd "$M"
+message check
 if [ "$PUSH" = yes ]; then
   git push -q origin "$BRANCH" 2>&1 | grep -v '^remote' || true
   # A silent push failure must not pass for success: compare the remote branch with HEAD.

@@ -91,6 +91,7 @@ Everything persisted in the repo (skills, code, comments, tests, lessons, README
 ## 7. Commit and push automatically
 
 1. After verification, inspect the final diff and run `git diff --check`. Name the exact runtime files belonging to this update. Do not stage the whole checkout. Skip empty updates.
+   Follow the commit attribution rule in `/maxxfactory-run`. Omit coding-agent co-authors. `bin/update-push` filters the message and checks the new commit before pushing.
 2. Run `bin/update-push 'feat(<scope>): <the rule>' <file> ...` from the runtime root. Use one generalized commit per update. The helper checks the change and message for private details, commits only those files and verifies that the remote branch points to the new commit.
 3. If delivery fails, preserve the work and diagnose the failure. Retry transient errors. If the commit exists, verify its parent is still the upstream tip before retrying the push of that same commit. Never force-push, publish unrelated commits or create a duplicate commit. Report any unresolved blocker and the local commit ID when available.
 
