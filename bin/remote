@@ -57,6 +57,9 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
 `move` to a remote and `start` on a remote first copy this maxxfactory checkout there, so the run never starts on
 older scripts than the ones here.
 
+Rule (2026-12-21): identify a Claude launch with full tool access so permit check --session
+can skip unnecessary settings writes. This grants no additional authority over project actions.
+
 Rule (2026-12-19): coordinators always run interactively with a terminal. Named sessions use exact targets.
 Show the exact SSH attach command to the owner whenever reporting remote work.
 Workers and the pipeline remain background jobs. A dashboard cannot take the coordinator's place.
@@ -1027,12 +1030,17 @@ def cmd_coordinate(a):
     # The foreground CLI adds its own session ID where supported; this remains a
     # unique launch identity for harnesses that do not export one.
     env['AUTOPILOT_SESSION_ID'] = 'launch-' + str(os.getpid()) + '-' + str(time.time_ns())
+    env.pop('AUTOPILOT_FULL_ACCESS_SESSION', None)
+    if ad['name'] == 'claude' and '--dangerously-skip-permissions' in interactive_args(ad):
+        env['AUTOPILOT_FULL_ACCESS_SESSION'] = env['AUTOPILOT_SESSION_ID']
     prompt = '/maxxfactory-continue'
     if ad['name'] == 'codex':
         skill = os.path.join(lib.HOME, 'skills', 'maxxfactory-continue', 'SKILL.md')
         prompt = ('Read and follow ' + skill + ' to continue this MaxxFactory project interactively in this terminal. '
                   'Keep the turn active while the run can advance. Await pipeline wait-approval, handle its events, '
-                  'then wait again. Report progress without ending the turn. Accept owner input throughout.')
+                  'then wait again. Report progress without ending the turn. Resolve routine choices yourself. '
+                  'Continue after the final ticket through delivery and bin/gate session --confirmed. '
+                  'Accept owner input throughout.')
     binary = ad.get('binary', ad['name'])
     os.execvpe(binary, [binary, *interactive_args(ad, model), prompt], env)
 

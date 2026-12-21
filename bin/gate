@@ -20,6 +20,8 @@ decision IDs. The synced decision must say "Defer <full commit ID> <reason>" in 
 Session checks delivery, handoff gaps, owner decisions and active work on the run host. Use --confirmed only
 after verifying required checks, reporting and any promised publication, and that no external job or follow-up
 depends on this session. Without it the result stays unverified. Only exit 0 means safe to close.
+2026-12-21: nonzero is work in progress. Resolve the cause or monitor the active job and rerun.
+Only the coordinator can confirm external work. This command never publishes or stops jobs.
 
 Settings, state.json `gate` (all optional but `list` and `run` for sharding):
   list      shell command printing the project's test files, one per line (e.g. `git ls-files 'tests/test_*.py'`)
@@ -427,7 +429,8 @@ def session_status(confirmed):
         return 2, 'No completed tickets recorded.'
     rc = checked_delivery()
     if rc:
-        return rc, 'Delivery is pending.' if rc == 1 else 'Delivery is unverified.'
+        return rc, ('Delivery is pending. Complete authorized delivery and recheck.' if rc == 1 else
+                    'Delivery is unverified. Check the destination, history and access, then retry.')
 
     # Reuse the handoff checks without carrying exceptions or writing a handoff.
     p = subprocess.run([os.path.join(lib.HERE, 'handoff'), 'check'], cwd=repo,
@@ -437,16 +440,13 @@ def session_status(confirmed):
             if line.startswith('BLOCK '):
                 print(line)
         return 1 if p.returncode == 1 else 2, 'Resolve the gaps from bin/handoff check.'
-    asks = lib.pdir(repo, 'owner-decisions.md')
-    if os.path.exists(asks):
-        with open(asks) as f:
-            if f.read().strip():
-                return 1, 'Owner decisions remain open.'
+    if lib.open_owner_decisions(repo):
+        return 1, 'Owner decisions remain open. Reconcile with the decision log and clear settled items.'
     if lib.clock_alive(repo, strict=True):
-        return 1, 'The pipeline clock is still running.'
+        return 1, 'The pipeline clock is still running. Stop the finished clock and recheck.'
     jobs = lib.live_bg_jobs(repo, strict=True)
     if jobs:
-        return 1, 'Background work is still running: ' + ', '.join(jobs)
+        return 1, 'Monitor background work still running: ' + ', '.join(jobs)
     if st != lib.load_state(repo):
         return 2, 'Run state changed. Check again.'
     if not confirmed:
@@ -462,7 +462,7 @@ def main(a):
             rc, reason = session_status(bool(a[1:]))
         except (ValueError, TypeError, AttributeError, OverflowError, OSError, subprocess.TimeoutExpired) as exc:
             rc, reason = 2, 'Cannot verify session safety: %s' % exc
-        print(('' if rc == 0 else 'Keep this session open. ') + reason)
+        print(('' if rc == 0 else 'Work in progress. ') + reason)
         return rc
     if a == ['delivery']:
         return checked_delivery()

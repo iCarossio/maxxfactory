@@ -6,6 +6,9 @@ unblocked tickets). Otherwise it never pushes, never touches the shared stack (D
 checkout) and never starts a live gate: it only runs model rounds through run-model, the project checks in the
 ticket's worktree, and bin/review.
 
+2026-12-21: status reports owner waits in the verdict once. DONE ends the ticket wait and starts
+session verification. Continue through delivery, checks and bin/gate session --confirmed.
+
   pipeline run [--interval S] [--once]           # the loop; start it under bin/bgrun (one `tick` line per pass)
   pipeline start <ISSUE> [--wt PATH] [--pool P]  # put a planned ticket in flight: round 1 brief + Tier 3 implementer.
                                                   # Sets the Linear state to In Progress (or the team's started state);
@@ -1752,7 +1755,7 @@ def cmd_status():
     # The verdict first, on its own: RUNNING, DONE, STUCK or WAITING ON OWNER is the one thing the owner must never
     # have to work out from the bars.
     verdict = [x for x in eta if x.startswith('RUN: ')] or [lib.run_state(M, st)['line']]
-    eta = [x for x in eta if not x.startswith('RUN: ')]
+    eta = [x for x in eta if not x.startswith(('RUN: ', 'ASK OWNER: '))]
     print(verdict[0])
     h = space_hold()
     if h:
@@ -1803,6 +1806,12 @@ def cmd_wait(a):
             settled += 1
             if settled >= 2:  # two readings: a merge in progress is not the end of the run
                 print(rs['line'])
+                if rs['state'] == 'DONE':
+                    print('Continue through delivery and final checks. Resolve outstanding work and rerun '
+                          'bin/gate session --confirmed before signing off.', file=sys.stderr)
+                else:
+                    print('Recheck owner waits against decisions and available alternatives. Resume any '
+                          'unblocked work. Raise only new critical blockers.', file=sys.stderr)
                 return
         else:
             settled = 0

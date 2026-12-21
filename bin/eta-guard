@@ -12,14 +12,19 @@ Why (2026-11-29): the rule "every update shows the bars and the ETA" was prose i
 session dropped it for whole stretches, so the owner had to ask for the date. Prose is lost at the first compaction;
 a hook is not.
 
-The hook blocks the end of a turn only when all of this holds: the session's directory is inside a project
+2026-12-21: a recorded execution coordinator also gets one continuation when it stops during
+work or after the final ticket without a closure statement. A named external blocker, explicit pause
+or handoff lets it stop. Workers and stop-hook continuations stay exempt. This offline reminder
+never certifies delivery. Only gate session --confirmed can authorize a completion statement.
+
+The ETA check applies when all of this holds: the session's directory is inside a project
 (`.maxxfactory/state.json`); the project has tickets in flight or queued, and its pipeline clock is running or a
 ticket is in flight; the last message lacks a progress bar with its ETA text (a line with `█` or `░` and one of
 `ETA`, `no credible ETA`, `no ETA`, `done`, `waiting on owner`) for the whole project or for any milestone that is
 not finished (2026-11-29: updates showed the nearest milestone and the total, and the owner could not see the
 others; finished milestones may be left out); and the turn is not already a continuation asked
 for by a stop hook (`stop_hook_active`), so it can never loop. What it sends back is the output of `bin/eta`: the
-RUN line, one bar per milestone, the overall bar, then the REPLAN, ACCELERATE and ASK OWNER lines.
+RUN line, one bar per milestone, the overall bar, then the REPLAN and ACCELERATE lines.
 It also blocks a message that shows the bars and proposes nothing to go faster (2026-11-29): the message must hold an
 "Optimizations" section or the ACCELERATE lines (the words `optimization` or `ACCELERATE`).
 Any error inside the hook lets the turn end: a broken guard must never hold a session.
@@ -96,6 +101,41 @@ def cmd_status():
         print('%s: %s' % (p, 'registered' if on else 'not registered'))
 
 
+def continuation(repo, st, event, msg):
+    """Match the recorded coordinator, never a planner or another CLI in the same checkout."""
+    import autopilot_lib as lib
+    import model_policy
+    sessions = model_policy.read(repo).get('sessions', {})
+    sid = event.get('session_id')
+    if not sessions:
+        return ''
+    if sid not in sessions:
+        sid = model_policy.session_id()
+    if sessions.get(sid, {}).get('phase') != 'coordinate' or lib.run_host_problem(repo, st):
+        return ''
+    blocked = re.search(r'(?im)^\s*\**External blocker: +\S', msg)
+    if re.search(r'(?im)^\s*\**(?:Work paused\.|Run handed off\.)', msg):
+        return ''
+    if any(lib.open_tickets(st)):
+        state = lib.run_state(repo, st)['state']
+        if state == 'WAITING ON OWNER' or (blocked and state != 'RUNNING'):
+            return ''
+        return ('Continue the run. Resolve triage, recover stopped work or await bin/pipeline wait-approval '
+                'and handle its result here. Progress reports are intermediate.')
+    if not st.get('done'):
+        return ''
+    try:
+        if not lib.clock_alive(repo, strict=True) and not lib.live_bg_jobs(repo, strict=True):
+            if blocked or ('Work complete. You can safely close this session.' in msg
+                           and not lib.open_owner_decisions(repo)):
+                return ''
+    except (OSError, ValueError):
+        return 'Work in progress. Inspect bin/gate session to resolve unverifiable job or decision records.'
+    return ('Tickets finished. Continue final checks and authorized delivery. Resolve bin/gate session gaps, '
+            'monitor active jobs and rerun. Verify external work before bin/gate session --confirmed. '
+            'Only exit 0 permits its exact completion line.')
+
+
 def hook():
     ev = json.load(sys.stdin)
     # 2026-12-19: accept both worker markers used by older runtime copies.
@@ -107,10 +147,15 @@ def hook():
     if not repo:
         return 0
     st = lib.load_state(repo)
+    msg = str(ev.get('last_assistant_message') or '')
+    resume = continuation(repo, st, ev, msg)
+    if resume:
+        sys.stderr.write(resume + ' If no authorized path remains, name the specific external blocker. '
+                         'Honor an explicit pause or handoff.\n')
+        return 2
     inflight, queue = lib.open_tickets(st)
     if not (inflight or queue) or not (inflight or lib.clock_alive(repo)):
         return 0
-    msg = ev.get('last_assistant_message')
     missing = missing_milestones(msg, repo) if has_eta(msg) else None
     # 2026-11-29: every message of a run also proposes what would make it faster (or says that nothing was found).
     silent = missing == [] and not re.search(r'optimi[sz]ation|ACCELERATE', str(msg or ''), re.I)
@@ -118,7 +163,7 @@ def hook():
         return 0
     p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta')], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
                        capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
-    lines = [x for x in p.stdout.splitlines() if x.strip()]
+    lines = [x for x in p.stdout.splitlines() if x.strip() and not x.startswith('ASK OWNER: ')]
     if p.returncode or not lines:
         return 0
     what = ('proposes no optimization: add a section "Optimizations" that says what you do about each ACCELERATE line '
@@ -127,7 +172,7 @@ def hook():
             'leaves out the bar of %d milestone(s) that are not finished (%s)' % (len(missing), ', '.join(missing)))
     sys.stderr.write('A run is active and your message to the owner ' + what + '. Add, at the end of your message, the RUN '
                      'line, the bar of EVERY milestone that is not at 100% and the overall bar below, verbatim (never a date from memory, never only the nearest milestone). Then say what you do about each '
-                     'ACCELERATE line, and put each ASK OWNER line to the owner as a question.\n\n' + '\n'.join(lines[:60]) + '\n')
+                     'ACCELERATE line. Resolve routine choices yourself. Raise only new critical blockers.\n\n' + '\n'.join(lines[:60]) + '\n')
     return 2
 
 

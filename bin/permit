@@ -11,7 +11,8 @@ project's: checks, deploys, DNS, mail, MCP tools; each with why and who approved
                                         # package scripts, Makefile, deploy configs, git push, pull requests) and the
                                         # connected MCP servers, minus what is already allowed. Nothing is recorded:
                                         # `permit add` those the plan really uses.
-  permit check [--json]                 # wanted rules missing from the effective settings, one per line; exit 1 when any
+  permit check [--json] [--session]     # missing rules, exit 1 when any. Default audits persistent Claude settings.
+                                        # --session skips this audit for Codex or a full-access Claude launch.
   permit add '<rule>' --why TEXT [--by NAME]
                                         # record a project rule in .maxxfactory/permissions.json (not applied yet), e.g.
                                         #   permit add 'Bash(gh workflow run publish.yml *)' --why "PLAN A2: publish to production"
@@ -25,7 +26,9 @@ project's: checks, deploys, DNS, mail, MCP tools; each with why and who approved
                                         # Never removes or reorders anything.
   permit list                           # the wanted rules with their why
 
-The owner is shown the list (`permit check`) and asked for consent once, at the human-prerequisites gate of planning.
+2026-12-21: check --session only assesses the need for Claude settings. It never grants access or authorizes
+project actions. Reuse existing consent for the exact rules and settings scope. Bundle any missing consent
+with plan approval.
 Settings files are protected by Claude Code: an agent that writes them is prompted (default mode) or sent to the
 classifier (auto mode). So after the yes, the agent runs `permit apply`; if the harness refuses that write, the owner
 types `! <bin>/permit apply` in the session. It takes effect at once, without a restart. A rule auto mode would silently drop (`Bash(*)`, `Bash(python *)`, `Bash(timeout *)`,
@@ -148,6 +151,16 @@ def write(path, fn):
         os.replace(tmp, path)
 
 
+def settings_exemption():
+    cli = os.getenv('AUTOPILOT_COORDINATOR', '').split('/')[0]
+    if cli == 'codex' or (not cli and os.getenv('CODEX_THREAD_ID') and not os.getenv('CLAUDECODE')):
+        return 'Codex does not use Claude settings'
+    sid = os.getenv('AUTOPILOT_SESSION_ID')
+    if cli == 'claude' and sid and os.getenv('AUTOPILOT_FULL_ACCESS_SESSION') == sid:
+        return 'Claude already launched with full tool access'
+    return ''
+
+
 def main(a):
     repo = lib.find_repo(required=False)
     cmd = a[0] if a else ''
@@ -158,13 +171,18 @@ def main(a):
         print('permit: %d candidate rule(s), none recorded. For each one the plan uses: permit add \'<rule>\' --why "<A row or ticket>"' % len(cand))
         return
     if cmd == 'check':
+        reason = settings_exemption() if '--session' in a else ''
+        if reason:
+            print(json.dumps({'rules': [], 'notes': [], 'skipped': reason}) if '--json' in a
+                  else 'permissions: no settings changes needed (%s). Plan limits still apply.' % reason)
+            return
         mr, mn = missing(repo)
         if '--json' in a:
             print(json.dumps({'rules': [r for r, _ in mr], 'notes': mn}, indent=1))
         else:
             for r, w in mr: print('MISSING rule %s%s' % (r, '   # ' + w if w else ''))
             for n in mn: print('MISSING note %s' % n)
-            print('permissions: %s' % ('%d rule(s), %d note(s) missing -> show them to the owner; on their yes: `%s apply` (refused by the harness: the owner types it with a leading `! `)' % (len(mr), len(mn), os.path.realpath(__file__)) if mr or mn else 'nothing missing'))
+            print('permissions: %s' % ('%d rule(s), %d note(s) missing -> reuse exact consent or include in plan approval, then: `%s apply` (refused by the harness: the owner types it with a leading `! `)' % (len(mr), len(mn), os.path.realpath(__file__)) if mr or mn else 'nothing missing'))
         sys.exit(1 if mr or mn else 0)
     if cmd in ('add', 'note') and len(a) >= 2:
         if not repo: sys.exit('permit %s: no project (.maxxfactory/state.json) here' % cmd)
@@ -176,7 +194,8 @@ def main(a):
             write(project_file(repo), lambda d: d.setdefault('allow', []).append(entry) if a[1] not in [x['rule'] for x in d.get('allow', [])] else None)
         else:
             write(project_file(repo), lambda d: d.setdefault('notes', []).append(a[1]) if a[1] not in d.get('notes', []) else None)
-        print('recorded in %s; not applied yet: `permit check`, then, with the owner\'s consent, `%s apply`' % (os.path.relpath(project_file(repo)), os.path.realpath(__file__)))
+        print('Recorded in %s. Run `permit check --session` before applying any approved settings.' %
+              os.path.relpath(project_file(repo)))
         return
     if cmd == 'apply':
         mr, mn = missing(repo)
@@ -196,7 +215,7 @@ def main(a):
         for r, w in rules: print('%-90s %s' % (r, w))
         for n in notes: print('note: %s' % n)
         return
-    print(__doc__); sys.exit(1)
+    print(__doc__); sys.exit(0 if cmd in ('-h', '--help') else 1)
 
 
 if __name__ == '__main__':

@@ -781,7 +781,8 @@ check "wait-approval: ends on STUCK instead of waiting for nothing" "$(cd $RS &&
 RST '"queue": [], "inflight": {"Y": {"stage": "review", "round": 2}}, "done": ["A"]'
 check "run state: a ticket in the pipeline while no clock runs -> STUCK" "$(RE | head -1)" "RUN: STUCK | Y review: the pipeline clock is not running"
 RST '"queue": [], "inflight": {}, "done": ["A", "B"]'
-check "wait-approval: ends on DONE" "$(cd $RS && $H/bin/pipeline wait-approval --interval 0.1 --tick 0)" "RUN: DONE | 2/2 tickets done, nothing left to run"
+check "wait-approval: ends on DONE" "$(cd $RS && $H/bin/pipeline wait-approval --interval 0.1 --tick 0 2>"$SCR/next-step")" "RUN: DONE | 2/2 tickets done, nothing left to run"
+check "wait-approval: DONE hands off to session verification" "$(grep -c 'bin/gate session --confirmed' "$SCR/next-step")" "1"
 check "pipeline status: the verdict is the first line" "$(cd $RS && $H/bin/pipeline status | head -1)" "RUN: DONE | 2/2 tickets done, nothing left to run"
 check "delivery: a finished queue still needs verification" "$(cd "$RS" && "$H/bin/pipeline" status | grep -c '^DELIVERY: verify')" "1"
 check "session: offline status prompts a separate session check" "$(cd "$RS" && "$H/bin/pipeline" status | grep -c '^SESSION: tickets finished.*bin/gate session')" "1"
@@ -800,12 +801,12 @@ DS ''
 OUT=$(DG); check "delivery: unfinished before publication" "$? $(echo "$OUT" | grep -c "^PENDING $D1 ")" "1 1"
 session_gate() { AUTOPILOT_REPO="$DR" "$H/bin/gate" session "$@"; }
 OUT=$(session_gate --confirmed)
-check "session: a finished queue with undelivered commits cannot close" "$? $(echo "$OUT" | tail -1)" "1 Keep this session open. Delivery is pending."
+check "session: a finished queue with undelivered commits cannot close" "$? $(echo "$OUT" | tail -1)" "1 Work in progress. Delivery is pending. Complete authorized delivery and recheck."
 git -C "$DR" push -q origin work:review
 DS '"target":"review"'
 OUT=$(DG); check "delivery: configured destination" "$? $(echo "$OUT" | grep -c 'DELIVERY: PASS')" "0 1"
 OUT=$(session_gate)
-check "session: external work needs explicit coordinator confirmation" "$? $(echo "$OUT" | grep -c '^Keep this session open.*confirmed')" "2 1"
+check "session: external work needs explicit coordinator confirmation" "$? $(echo "$OUT" | grep -c '^Work in progress.*confirmed')" "2 1"
 OUT=$(session_gate --confirmed)
 check "session: completed verified run says explicitly that the session can close" "$? $(echo "$OUT" | tail -1)" "0 Work complete. You can safely close this session."
 touch "$DR/unsaved"
@@ -814,17 +815,23 @@ check "session: handoff gaps prevent a safe verdict" "$? $(echo "$OUT" | grep -c
 rm "$DR/unsaved"
 echo pending > "$DR/.maxxfactory/owner-decisions.md"
 OUT=$(session_gate --confirmed)
-check "session: an open owner decision prevents closure" "$? $(echo "$OUT" | grep -c '^Keep this session open.*Owner decisions')" "1 1"
+check "session: an open owner decision prevents closure" "$? $(echo "$OUT" | grep -c '^Work in progress.*Owner decisions')" "1 1"
+printf '%s\n' '- 2026-01-01 | RESOLVED (D-1) | earlier request' '- 2026-01-02 | DONE (D-2) | another' > "$DR/.maxxfactory/owner-decisions.md"
+OUT=$(session_gate --confirmed)
+check "session: closed legacy decision rows leave no open request" "$? $(echo "$OUT" | tail -1)" "0 Work complete. You can safely close this session."
+echo '- 2026-01-03 | OPEN | sign off when DONE' >> "$DR/.maxxfactory/owner-decisions.md"
+OUT=$(session_gate --confirmed)
+check "session: mixed decision history still blocks on open items" "$? $(echo "$OUT" | grep -c 'Owner decisions remain open')" "1 1"
 rm "$DR/.maxxfactory/owner-decisions.md"
 mkdir -p "$DR/.maxxfactory/jobs" "$DR/.maxxfactory/pipeline"
 for job in pipeline checks; do
     printf '{"name":"%s","status":"running","pid":%s}\n' "$job" "$$" > "$DR/.maxxfactory/jobs/job.json"
     OUT=$(session_gate --confirmed)
-    check "session: a live $job job blocks closure" "$? $(echo "$OUT" | grep -c "^Keep this session open.*running: $job")" "1 1"
+    check "session: a live $job job blocks closure" "$? $(echo "$OUT" | grep -c "^Work in progress.*running: $job")" "1 1"
 done
 echo '{' > "$DR/.maxxfactory/jobs/job.json"
 OUT=$(session_gate --confirmed)
-check "session: a corrupt job record fails closed" "$? $(echo "$OUT" | grep -c '^Keep this session open')" "2 1"
+check "session: a corrupt job record fails closed" "$? $(echo "$OUT" | grep -c '^Work in progress')" "2 1"
 rm "$DR/.maxxfactory/jobs/job.json"
 OUT=$(AUTOPILOT_REPO="$DR" python3 - "$DR" "$H/bin/gate" <<'PYSESSION'
 import fcntl, subprocess, sys
@@ -834,10 +841,10 @@ with open(sys.argv[1] + '/.maxxfactory/pipeline/run.lock', 'w') as f:
     print(result.returncode, result.stdout.splitlines()[-1])
 PYSESSION
 )
-check "session: a live clock without a job record blocks closure" "$OUT" "1 Keep this session open. The pipeline clock is still running."
+check "session: a live clock without a job record blocks closure" "$OUT" "1 Work in progress. The pipeline clock is still running. Stop the finished clock and recheck."
 printf '{"branch":"work","done":["A"],"run_host":"other-machine"}\n' > "$DR/.maxxfactory/state.json"
 OUT=$(AUTOPILOT_HOST=here session_gate --confirmed)
-check "session: verify on the execution host" "$? $(echo "$OUT" | grep -c '^Keep this session open.*machine')" "2 1"
+check "session: verify on the execution host" "$? $(echo "$OUT" | grep -c '^Work in progress.*machine')" "2 1"
 DC followup; D2=$(git -C "$DR" rev-parse HEAD)
 DS "\"target\":\"review\",\"deferred\":{\"$D2\":\"D-1\"}"
 printf '# Plan\n' > "$DR/PLAN.md"
@@ -859,11 +866,11 @@ OUT=$(DG); check "delivery: a remote follow-up survives a local rewind" "$? $(ec
 DS '"target":"unavailable"'
 OUT=$(DG); check "delivery: missing target fails closed" "$?" "2"
 OUT=$(session_gate --confirmed)
-check "session: missing proof cannot give a safe verdict" "$? $(echo "$OUT" | tail -1)" "2 Keep this session open. Delivery is unverified."
+check "session: missing proof cannot give a safe verdict" "$? $(echo "$OUT" | tail -1)" "2 Work in progress. Delivery is unverified. Check the destination, history and access, then retry."
 printf '{"branch":"work","queue":["A"]}\n' > "$DR/.maxxfactory/state.json"
 OUT=$(DG); check "delivery: open ticket blocks closure" "$? $OUT" "1 DELIVERY: open tickets remain"
 OUT=$(session_gate --confirmed)
-check "session: an open ticket blocks closure" "$? $(echo "$OUT" | grep -c '^Keep this session open.*Tickets remain')" "1 1"
+check "session: an open ticket blocks closure" "$? $(echo "$OUT" | grep -c '^Work in progress.*Tickets remain')" "1 1"
 
 check "eta --from-mcp: refuses a partial page" "$(ETA_LOAD=0 AUTOPILOT_REPO=$ER $H/bin/eta --from-mcp $ER/.autopilot/mcp-partial.json >/dev/null 2>&1; echo $?)" "1"
 rm -f $ER/.autopilot/eta-history.jsonl
@@ -1726,6 +1733,13 @@ check "logins: a login that outlasts --min-hours is no problem" "$(echo "$LOGINS
 
 # ---- permit: the rules a run needs are recorded, checked and applied; rules auto mode would drop are refused
 PP=$SCR/permit-proj; mkdir -p $PP/.autopilot $SCR/ccdir; echo '{}' > $PP/.autopilot/state.json
+check "permit: only the current full-access Claude launch skips settings, with no writes" "$(cd "$PP"
+ export CLAUDE_CONFIG_DIR="$SCR/ccdir" AUTOPILOT_COORDINATOR=claude AUTOPILOT_FULL_ACCESS_SESSION="$AUTOPILOT_SESSION_ID"
+ "$H/bin/permit" check --session >/dev/null; echo $?
+ AUTOPILOT_FULL_ACCESS_SESSION=expired "$H/bin/permit" check --session >/dev/null; echo $?
+ "$H/bin/permit" check >/dev/null; echo $?
+ test ! -f "$CLAUDE_CONFIG_DIR/settings.json"; echo $?)" $'0\n1\n1\n0'
+check "permit: Codex ignores Claude-only settings in session mode" "$(cd "$PP" && AUTOPILOT_COORDINATOR=codex CLAUDE_CONFIG_DIR="$SCR/ccdir" "$H/bin/permit" check --session --json | python3 -c "import json,sys; d=json.load(sys.stdin);print(d['rules'],d['notes'],'Codex' in d['skipped'])")" "[] [] True"
 (cd $PP && export CLAUDE_CONFIG_DIR=$SCR/ccdir
  $H/bin/permit add 'Bash(gh workflow run publish.yml *)' --why "A1 publish" >/dev/null
  $H/bin/permit add 'Bash(python *)' --why x >/dev/null 2>&1; echo "interp=$?" > $SCR/permit.out
@@ -1906,12 +1920,15 @@ check "track record: readings of an older model are not compared" "$(E2J "d['sli
 HROW 10 220 '{"model": 2, "scope": 9}' > $E2/.autopilot/eta-history.jsonl
 check "track record: the date moved 3 h in 10 h -> the date shown is stretched (400 / 0.7), in the one format, the movement said once in a REPLAN line" "$(E2J "d['slip_rate'], d['converging'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/600)") $(E2E | grep -c 'schedule alone') $(E2E | grep -c 'REPLAN: the ETA moved +3 h in the last 10 h (0.30 h per hour): 1 ticket(s) added since')" "0.3 True 57 0 1"
 HROW 10 -170 '{"model": 2, "scope": 10}' > $E2/.autopilot/eta-history.jsonl
-check "track record: 0.8 h per hour or more and nothing finished -> still a date, five times the schedule, and the owner is asked what to cut" "$(E2J "d['converging'], d['milestones'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/60/d['minutes'])") $(E2E | grep -c 'no credible ETA') $(E2E | grep -c 'The schedule is not trusted: the date shown is forecast') $(E2E | grep -c '^ASK OWNER: the date keeps moving')" "False [] 5 0 1 1"
+check "track record: 0.8 h per hour or more and nothing finished -> still a date, five times the schedule, coordinator replans without asking for cuts" "$(E2J "d['converging'], d['milestones'], round((__import__('datetime').datetime.fromisoformat(d['end'])-__import__('datetime').datetime.fromisoformat(d['at'])).total_seconds()/60/d['minutes'])") $(E2E | grep -c 'no credible ETA') $(E2E | grep -c 'The schedule is not trusted: the date shown is forecast') $(E2E | grep -c '^ASK OWNER:')" "False [] 5 0 1 0"
 rm -f $E2/.autopilot/eta-history.jsonl
 E2S '"queue": ["Q1", "Q2", "Q3"], "blockers": {"Q2": ["Q1"], "Q3": ["Q2"]}, "owner_wait": {"Q3": "sign the copy"}, "inflight": {"L": {"stage": "implement", "round": 7, "wt": "/nonexistent"}, "A1": {"stage": "approved", "round": 1, "wt": "/nonexistent"}, "HD": {"stage": "hold"}}, "est": {"HD": {"min": 60, "at": "2026-01-01T00:00:00+00:00"}}'
 OUT=$(E2E)
 check "ACCELERATE: automation left off, approved not merged, past round 5, held outside the clock, ready tickets by work behind them" "$(echo "$OUT" | grep -c '^ACCELERATE: pipeline.auto_merge is off\|^ACCELERATE: pipeline.auto_start is off') $(echo "$OUT" | grep -c '^ACCELERATE: 1 approved, not merged (A1)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 past round 5 (L r7)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 in flight outside the clock (HD hold)') $(echo "$OUT" | grep -c '^ACCELERATE: 1 ready and not started, most work behind them first: Q1 (1 behind)')" "2 1 1 1 1"
-check "ASK OWNER: the decisions that are the owner's; an old estimate on a held ticket makes the date a guess" "$(echo "$OUT" | grep -c '^ASK OWNER: L is past round 5: keep going, cut') $(echo "$OUT" | grep -c '^ASK OWNER: Q3 waits on you: sign the copy') $(echo "$OUT" | grep -c 'REPLAN: HD (hold) is outside the clock and its estimate is')" "1 1 1"
+check "ASK OWNER: only direct waits; an old estimate on a held ticket makes the date a guess" "$(echo "$OUT" | grep -c '^ASK OWNER: L') $(echo "$OUT" | grep -c '^ASK OWNER: Q3 waits on you: sign the copy') $(echo "$OUT" | grep -c 'REPLAN: HD (hold) is outside the clock and its estimate is')" "0 1 1"
+check "eta JSON: no review churn or inherited asks" "$(E2J "d['ask_owner']")" "['Q3 waits on you: sign the copy']"
+OUT=$("$H/bin/pipeline" status)
+check "status reports the owner dependency without asking again" "$(echo "$OUT" | grep -c '^RUN: .*sign the copy') $(echo "$OUT" | grep -c '^ASK OWNER:')" "1 0"
 G() { printf '%s' "$1" | $H/bin/eta-guard 2>$SCR/guard.err; echo $?; }
 check "eta-guard: worker sessions with either runtime marker skip coordinator reporting" "$(AUTOPILOT_MODEL_RUN=1 G '{"cwd":"'$E2'","last_assistant_message":"STATUS: done"}') $(MAXXFACTORY_MODEL_RUN=1 G '{"cwd":"'$E2'","last_assistant_message":"STATUS: done"}')" "0 0"
 check "eta-guard: a run is active and the message has no ETA -> sent back with the bars" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Four tickets are running.\"}") $(grep -c 'shows no ETA' $SCR/guard.err) $(grep -c '^RUN: \|[█░]' $SCR/guard.err | awk '{print ($1 >= 2)}') $(grep -c '^ACCELERATE: ' $SCR/guard.err | awk '{print ($1 >= 1)}')" "2 1 1 1"
@@ -1920,6 +1937,23 @@ E2S '"queue": ["Q1", "Q2"], "inflight": {"L": {"stage": "implement", "round": 1,
 check "eta-guard: every milestone that is not finished must have its bar; the nearest one and the total are not enough; done ones may be left out" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\\nOptimizations: none found\"}") $(grep -c 'leaves out the bar of 1 milestone(s) that are not finished (Second open)' $SCR/guard.err) $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nSecond open [░░░░] 0%  |  ETA Tue 09:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\\nOptimizations: none found\"}")" "2 1 0"
 E2S '"queue": [], "inflight": {}'
 check "eta-guard: no run, no project, nothing asked" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"x\"}") $(G "{\"cwd\": \"/\", \"last_assistant_message\": \"x\"}")" "0 0"
+printf '%s\n' '{"sessions":{"coord":{"phase":"coordinate"},"plan":{"phase":"planning"}}}' > "$E2/.autopilot/model-policy.json"
+guard_message() { G "{\"cwd\":\"$E2\",\"session_id\":\"$1\",\"last_assistant_message\":\"$2\"}"; }
+check "eta-guard: coordinator continues after the final ticket" "$(guard_message coord 'Work in progress.') $(grep -c 'gate session --confirmed' "$SCR/guard.err")" "2 1"
+check "eta-guard: respect completion, pause, handoff and a named blocker" "$(guard_message coord 'Work complete. You can safely close this session.') $(guard_message coord 'Work paused.') $(guard_message coord 'Run handed off.') $(guard_message coord 'External blocker: sign in')" "0 0 0 0"
+check "eta-guard: no closure nudge for planners, workers or unrelated sessions" "$(guard_message plan x) $(AUTOPILOT_MODEL_RUN=1 guard_message coord x) $(guard_message unknown x)" "0 0 0"
+mkdir -p "$E2/.autopilot/jobs"
+printf '{"name":"checks","status":"running","pid":%s}\n' "$$" > "$E2/.autopilot/jobs/checks.json"
+check "eta-guard: a live job defeats both premature closure and a premature blocker" "$(guard_message coord 'Work complete. You can safely close this session.') $(guard_message coord 'External blocker: login')" "2 2"
+rm "$E2/.autopilot/jobs/checks.json"
+E2S '"queue":["Q"],"inflight":{}'
+check "eta-guard: recover a stopped coordinator with a queued ticket" "$(guard_message coord 'Work in progress.') $(grep -c 'Continue the run' "$SCR/guard.err")" "2 1"
+E2S '"queue":["Q"],"owner_wait":{"Q":"login"}'
+check "eta-guard: an owner-only dependency allows waiting" "$(guard_message coord 'External blocker: login')" "0"
+E2S '"queue":[],"inflight":{"L":{"stage":"triage"}}'
+check "eta-guard: even complete progress bars cannot end execution early" "$(guard_message coord '[██░░] ETA tomorrow. Optimizations checked.')" "2"
+rm "$E2/.autopilot/model-policy.json"
+E2S '"queue": [], "inflight": {}'
 CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard install >/dev/null; CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard install >/dev/null
 check "eta-guard install: one Stop hook in the user settings, idempotent; uninstall removes it" "$(J $SCR/ccg/settings.json "len(d['hooks']['Stop']), d['hooks']['Stop'][0]['hooks'][0]['type'], d['hooks']['Stop'][0]['hooks'][0]['command'].endswith('/bin/eta-guard')") $(CLAUDE_CONFIG_DIR=$SCR/ccg $H/bin/eta-guard uninstall >/dev/null; J $SCR/ccg/settings.json "'Stop' in d['hooks']")" "1 command True False"
 TP() { (cd $1 && python3 -c "import os,sys;sys.path.insert(0,os.environ['H']+'/bin');import autopilot_lib as l;r=l.roles({});print(r['implement'],r['fix'],r['escalate'],r['review'],r['plan_review'])"); }
@@ -2149,9 +2183,9 @@ with tempfile.TemporaryDirectory(dir=scratch) as root:
     for cli in ('claude','codex'):
         tool=root+'/'+cli
         with open(tool,'w') as f:
-            f.write('#!/bin/sh\nread line\nprintf "reply %s %s %s %s\\n" "$line" "$AUTOPILOT_COORDINATOR" "${CLAUDE_CONFIG_DIR:-$CODEX_HOME}" "$*"\n')
+            f.write('#!/bin/sh\nread line\n"$RUNTIME/bin/permit" check --session\nprintf "reply %s %s %s %s\\n" "$line" "$AUTOPILOT_COORDINATOR" "${CLAUDE_CONFIG_DIR:-$CODEX_HOME}" "$*"\n')
         os.chmod(tool,0o700)
-        env={'HOME':root,'PATH':root+':'+os.environ['PATH'],'AUTOPILOT_CONFIG_DIR':root}
+        env={'HOME':root,'PATH':root+':'+os.environ['PATH'],'AUTOPILOT_CONFIG_DIR':root,'RUNTIME':runtime}
         master,slave=pty.openpty()
         model='claude-opus-5-5' if cli=='claude' else 'gpt-6.1-sol'
         args=[runtime+'/bin/remote','coordinate','--account','~','--model',model]
@@ -2164,7 +2198,7 @@ with tempfile.TemporaryDirectory(dir=scratch) as root:
             data+=os.read(master,4096)
         os.close(slave); os.close(master)
         text=data.decode()
-        print(proc.returncode==0 and 'reply hello '+cli+' '+root+' ' in text and '--model '+model in text
+        print(proc.returncode==0 and 'no settings changes needed' in text and 'reply hello '+cli+' '+root+' ' in text and '--model '+model in text
               and ('/maxxfactory-continue' in text) and ' exec ' not in text and ' -p ' not in text)
 PY
 )" "True

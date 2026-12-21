@@ -363,8 +363,7 @@ a decision (`--source check:` with the diff of the reviewed paths and the checks
 tooling or script changes happened, and asks again only when the user-visible output changed beyond the drift tolerance.
 A gate that pins the signed SHA is fixed to accept a recorded carry-forward. More generally the owner is asked only to
 spend money, for an irreversible production action, for a product or design choice with no default, or for an access;
-a technical decision with a recommendation is taken and logged. An ask unanswered after `owner_answer_minutes` (default 120)
-is settled with the lowest-risk option, except spending.
+a technical decision with a recommendation is taken and logged. The earlier timeout for unanswered requests was superseded on 2026-12-21.
 Running projects: on the next resume, open asks in `.maxxfactory/owner-decisions.md` that are no longer the owner's are decided and
 removed. A project gate that pins the signed SHA is changed as above.
 
@@ -473,3 +472,13 @@ A failed stash application can leave unmerged index stages without MERGE_HEAD or
 A final report listed delivered work and remaining findings. It left the owner guessing whether closing the chat would interrupt anything. The queue and delivery checks each answered only part of that question.
 
 The coordinator now states the outcome of the requested work and whether the session can close. For project runs, `bin/gate session` checks delivery, handoff gaps, decisions and active work. A positive answer also requires explicit confirmation of checks and commitments outside the runtime. A paused run or handoff includes what remains and how to resume.
+
+## Repeated questions and early exits during delivery (2026-12-21)
+
+A coordinator repeatedly asked whether to reduce scope after a delay or a long review, even after the owner had answered. It also requested persistent settings in sessions that already had the required access. Some runs stopped with checks or delivery still pending.
+
+The ETA generated questions from timing data, the Stop hook repeated them, and the ticket clock ended before session verification. Closed decision history could also look like a pending request.
+
+Planning now batches essential choices, login needs and delivery permissions. The coordinator uses approved defaults, challenges close calls independently and replans delays without changing scope. Routine ticks stay internal. Session permission checks avoid redundant settings changes. A finished queue leads to delivery checks and recovery until the session gate passes. Only an explicit pause, handoff or genuine external blocker justifies stopping early.
+
+Existing runs can resume with `/maxxfactory-continue`. Reconcile stale owner waits with the decision log and retain unresolved approvals.

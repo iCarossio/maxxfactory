@@ -9,6 +9,8 @@
   handoff show
         the last prompt written, with its age (read by /maxxfactory-continue).
 
+2026-12-21: pass on unresolved owner decisions only. Resume through verified session closure.
+
 Rule (2026-11-29): a coordinator changes (another session, account, harness or model) only on a state the next one
 can take without asking anything. What a script can see is checked here; what only the leaving coordinator knows is
 written down or the handoff is refused.
@@ -160,6 +162,8 @@ def prompt_text(repo, st, carried, notes, linear):
                  os.path.join(home, 'skills', 'maxxfactory-continue', 'SKILL.md'), os.path.join(home, 'skills', 'maxxfactory-run', 'SKILL.md')))
     L.append('3. Read "Carried over" below before you act on a ticket it names: it is the only place where that knowledge exists.')
     L.append('4. Ask no setup question again and re-decide nothing that the decision log records. `%s` holds the scripts.' % HERE)
+    L.append('5. Resolve routine choices yourself. Continue after the last ticket until delivery and '
+             'bin/gate session --confirmed pass. Raise only new critical blockers.')
     L.append('')
     L.append('## State at the handoff')
     L.append('')
@@ -173,7 +177,7 @@ def prompt_text(repo, st, carried, notes, linear):
         L.append('- The pipeline clock is running. Never start a second one (`bin/bgrun ls`). If it belongs to the '
                  'previous session it can die when that session closes: `/maxxfactory-continue` step 5 restarts it, '
                  'and the runs that died with it are dispatched again from their worktrees.')
-    else:
+    elif inflight or queue:
         L.append('- The pipeline clock is not running: `/maxxfactory-continue` step 5 starts it.')
     if jobs:
         L.append('- Background jobs of the previous session still alive: %s. Their result reaches nobody once that '
@@ -192,8 +196,7 @@ def prompt_text(repo, st, carried, notes, linear):
     for n in notes:
         L.append('- %s' % n)
     L.append('')
-    od = lib.pdir(repo, 'owner-decisions.md')
-    asks = [l.strip() for l in open(od).read().splitlines() if l.strip()] if os.path.exists(od) else []
+    asks = lib.open_owner_decisions(repo)
     waits = rs.get('owner') or {}
     if asks or waits:
         L.append('## Open with the owner')

@@ -67,7 +67,8 @@ on the direct, express and full lanes (state.json `lanes`).
 ACCELERATE lines (after the REPLAN lines) name what would shorten the run now, each with its command: automation
 left off (auto_merge, auto_start, stacked starts), approved tickets not merged, tickets held outside the clock,
 tickets past round 5, and ready tickets not started, the ones with most work behind them first. `ASK OWNER:` lines
-are the decisions only the owner can take; the coordinator asks them in its next message.
+list direct owner waits only. Since 2026-12-21, schedule drift and long reviews are for the coordinator
+to resolve within the approved scope. A repeated wait is status, never a request to ask again.
 Proposed milestones (state.json `proposed_milestones`, set by `bin/milestone add` before approval) are added on a
 what-if schedule and printed with "(proposed) ... (awaiting approval)"; such a reading writes no history and no slip.
 ETA_STATE=<file> reads that state instead (a what-if schedule: `bin/milestone add --dry-run`); no history is written.
@@ -517,7 +518,7 @@ if not SKIP_HISTORY:
             replan.append(f"the ETA moved {SLIP_MOVED:+.0f} h in the last {SLIP_SPAN:.0f} h ({SLIP_RATE:.2f} h per hour): "
                           + ('; '.join(causes) if causes else 'tickets take longer than planned')
                           + ((f'. The schedule is not trusted: the date shown is forecast from the measured rate ({BURNED} ticket(s) '
-                              f'done in those hours, {N_LEFT} left). Cut scope, split or escalate the late tickets, or ask the owner')
+                              f'done in those hours, {N_LEFT} left). Preserve scope and replan the bottleneck')
                              if not CONVERGING else ''))
 if not SKIP_HISTORY and (not hist or (now - dt.datetime.fromisoformat(hist[-1]['at'])).total_seconds() > 300):
     try:
@@ -608,9 +609,8 @@ if not WHAT_IF and not WITH_MCP and (inflight or queue):
                   key=lambda t: -int(inflight[t].get('round') or 1))
     if late:
         accelerate.append(f"{len(late)} past round 5 ({', '.join('%s r%s' % (t, inflight[t].get('round')) for t in late[:6])}): more rounds of the same "
-                          "rarely converge. Per ticket: split what is still failing into its own ticket, give it to a higher tier, "
-                          "or settle the disputed finding yourself (a decision)")
-        ask_owner.append(f"{', '.join(late[:6])} {'is' if len(late) == 1 else 'are'} past round 5: keep going, cut the acceptance criterion that does not converge, or drop the ticket?")
+                          "rarely converge. Preserve acceptance criteria. Change approach, get an independent review "
+                          "or settle the disputed finding with evidence")
     held = [t for t in sched_inflight if off_clock(t)]
     if held:
         accelerate.append(f"{len(held)} in flight outside the clock ({', '.join('%s %s' % (t, inflight[t].get('stage', '?')) for t in held[:6])}): "
@@ -650,8 +650,6 @@ if not WHAT_IF and not WITH_MCP and (inflight or queue):
     for t, why in list(owner.items())[:8]:
         if t in (S.get('owner_wait') or {}) or t in (S.get('blocked') or []):
             ask_owner.append(f"{t} waits on you: {why}")
-    if not CONVERGING:
-        ask_owner.append("the date keeps moving: which of the remaining scope can be cut or moved after the release?")
 
 
 def no_eta():
@@ -756,7 +754,7 @@ if RUN:
     if RUN['state'] == 'DONE':
         print('DELIVERY: verify with bin/gate delivery before closing the project')
         # 2026-12-20: the offline status never certifies that a session can close.
-        print('SESSION: tickets finished. Check bin/gate session before closing this session.')
+        print('SESSION: tickets finished. Continue delivery and checks until bin/gate session --confirmed passes.')
 if rows:
     w = max(len(r['name']) for r in rows)
     for r in rows:

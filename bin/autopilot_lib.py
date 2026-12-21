@@ -2389,6 +2389,18 @@ def unfiled_tickets(st):
     return [t for t in list(inflight) + queue if t not in claimed]
 
 
+def open_owner_decisions(repo):
+    """2026-12-21: ignore only explicitly closed rows in legacy decision logs.
+    Free text, ambiguous records and unknown status codes still require reconciliation.
+    """
+    try:
+        with open(pdir(repo, 'owner-decisions.md')) as f:
+            return [line.strip() for line in f if line.strip() and not re.match(
+                r'^\s*- \d{4}-\d{2}-\d{2} \| (?:RESOLVED|DONE) \(D-\d+\) \| .+', line)]
+    except FileNotFoundError:
+        return []
+
+
 def owner_waits(st):
     """{ticket: what the owner must do} for every open ticket that cannot move without the owner: listed in
     state.json `owner_wait` ({ticket: reason}) or `blocked`, or queued behind such a ticket."""

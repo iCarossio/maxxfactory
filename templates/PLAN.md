@@ -26,7 +26,7 @@ Look criteria checked on realistic data, at desktop and phone widths: <one line 
 
 ## Model tiers per phase
 
-Confirmed by the owner at intake (verbatim), from `bin/run-model pool <role>`:
+Use the existing profile or standard defaults. Record exceptions separately. Populate from `bin/run-model pool <role>`:
 
 | Phase | Tier | Models and accounts now (capacity, credit left) | Excluded / last resort |
 |---|---|---|---|
@@ -108,7 +108,7 @@ The agents do the maximum themselves, so the owner is asked for access, not for 
 | H2 | <e.g. sign-off on the landing page design> | human: a judgement only the owner can make | <landing-polish> | reply in the session | decision `D-<n>` | deferred: "Monday"; fallback: ship behind a flag; holds back `landing-launch` |
 
 ## Pre-authorized actions
-Every action the run takes outside the repo, or that the harness would otherwise stop to ask about: approved here once by the owner, added to the allowed commands of the machine with `bin/permit` on their consent, then run by the coordinator itself under the stated condition. Never listed: paying for credits or a plan, deleting data, a repository or a production resource.
+Every action the run takes outside the repo, or that the harness would otherwise stop to ask about: approved here once by the owner, added to settings only where needed and authorized (`bin/permit check --session`), then run by the coordinator itself under the stated condition. Never listed: paying for credits or a plan, deleting data, a repository or a production resource.
 
 | # | Action | Command or MCP tool (the rule) | When, and on what condition | Approved |
 |---|---|---|---|---|
@@ -116,7 +116,9 @@ Every action the run takes outside the repo, or that the harness would otherwise
 | A2 | <e.g. switch DNS to the new host> | `mcp__cloudflare__execute` | <after A1 is verified on production> | <owner, date> |
 
 ## Open human decisions
-- <decision, safe default shipped meanwhile, who decides>
+- <critical decision or required sign-off, why no safe default exists, recommended action, owner and affected tickets>
+
+Resolve routine choices immediately and log material changes. Verify destination, readiness, CI, merge and publication grants during planning. Record the approved settings scope separately when needed.
 
 ## Decision log
 Every change of plan after the first draft, with its source: an answer of the user, a pre-mortem reason, a plan or code
