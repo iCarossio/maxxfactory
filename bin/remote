@@ -38,10 +38,10 @@ Everything is driven from this machine (the one with a desktop and a clipboard).
   remote stop <repo> [-H ALIAS]          # stop the run where it runs: the pipeline and every bgrun job, and on a remote
                                          # the tmux session of its coordinator. The run keeps its machine
   remote move <repo> --to ALIAS|local [--force]
-                                         # stop the run, collect the worktrees no ticket needs (bin/gc), hand its lock
-                                         # to the target, copy the repo, its .maxxfactory and its
+                                         # stop the run, leave finished clean worktrees and recovery archives in place,
+                                         # copy and verify the repo, its .maxxfactory and its
                                          # <repo>-wt there (same path under the home; NO_COPY and the project's `pipeline.move_exclude` are not copied),
-                                         # repair the worktrees and rewrite home paths (state.json, ticket files, in-flight briefs, findings, .env). A repo that is a linked worktree
+                                         # repair worktrees, verify setup before handing over the lock and rewrite home paths (state.json, ticket files, in-flight briefs, findings, .env). A repo that is a linked worktree
                                          # takes along the objects, its branches and its worktree records of the
                                          # repository it belongs to. Refused when the target copy holds
                                          # the run, or exists and was not left by a previous move (--force)
@@ -72,7 +72,7 @@ prints nothing for more than a few seconds says so first. The maxxfactory copy t
 Nothing here assumes one owner's setup: the home of the run account is read from the server (never `/home/<name>`), its
 shell is its own login shell (never zsh by name), and a session started there gets its flags from the adapter.
 """
-import functools, json, os, re, shlex, shutil, subprocess, sys, time
+import functools, hashlib, json, os, re, shlex, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import autopilot_lib as lib
@@ -85,7 +85,8 @@ HOME = os.path.expanduser('~')
 # dependencies and the caches and build output a tool rebuilds, by directory name. Only names no project tracks in git.
 # A project adds its own rsync patterns in state.json `pipeline.move_exclude` (test artifacts, local data, old logs).
 # What is left out is never deleted on either side (rsync protects excluded names from --delete).
-NO_COPY = ('node_modules', '.venv', '__pycache__', '.next', '.next-*', '.nuxt', '.turbo', '.svelte-kit', '.parcel-cache',
+RECOVERY = ('.maxxfactory/gc', '.autopilot/gc')
+NO_COPY = RECOVERY + ('node_modules', '.venv', '__pycache__', '.next', '.next-*', '.nuxt', '.turbo', '.svelte-kit', '.parcel-cache',
            '.pytest_cache', '.ruff_cache', '.mypy_cache', '.tox')
 APT = ('git tmux jq ripgrep curl ca-certificates build-essential python3 python3-venv rsync unzip nodejs npm '
        'docker.io gh')
@@ -149,14 +150,14 @@ def rel_home(path):
     return path[len(HOME) + 1:]
 
 
-def rsync(src, h, user, dest_rel, delete=False, reverse=False, exclude=()):
+def rsync(src, h, user, dest_rel, delete=False, reverse=False, exclude=(), checksum=False):
     """A directory copied with rsync, both ways (macOS ships openrsync: no --mkpath, so parents are made first)."""
     remote = '%s@%s:%s' % (user, h, dest_rel)
     if reverse:
         os.makedirs(src, exist_ok=True)
     else:
         ssh(h, 'mkdir -p ~/%s' % shlex.quote(dest_rel), user=user)
-    argv = ['rsync', '-a'] + (['--delete'] if delete else []) + sum([['--exclude', x] for x in tuple(NO_COPY) + tuple(exclude)], [])
+    argv = ['rsync', '-ac' if checksum else '-a'] + (['--delete'] if delete else []) + sum([['--exclude', x] for x in tuple(NO_COPY) + tuple(exclude)], [])
     argv += [remote.rstrip('/') + '/', src.rstrip('/') + '/'] if reverse else [src.rstrip('/') + '/', remote.rstrip('/') + '/']
     if subprocess.run(argv).returncode:
         die('rsync failed: ' + ' '.join(argv))
@@ -675,7 +676,7 @@ def session_name(rel):
 
 
 def remote_state(h, user, rel):
-    p = ssh(h, 'cat ~/%s/.maxxfactory/state.json 2>/dev/null' % rel, user=user, check=False, capture=True)
+    p = ssh(h, 'cd %s && (cat .maxxfactory/state.json || cat .autopilot/state.json) 2>/dev/null' % End.p(rel), user=user, check=False, capture=True)
     try:
         return json.loads(p.stdout)
     except ValueError:
@@ -689,19 +690,29 @@ def remote_id(h, user):
 
 def where(repo, h, hc):
     rel = rel_home(repo); user = hc['user']
-    st_here = lib.load_state(repo) if os.path.isdir(lib.pdir(repo)) else None
+    pending_here = os.path.lexists(lib.move_marker(repo))
+    st_here = lib.load_state(repo) if not pending_here and os.path.isdir(lib.pdir(repo)) else None
     st_there = remote_state(h, user, rel)
     rid = remote_id(h, user)
     owner = lib.run_host(st_here or {}) or lib.run_host(st_there or {})
-    running_there = ssh(h, 'cd ~/%s 2>/dev/null && ~/%s/bin/bgrun ls 2>/dev/null | grep -c ": running" ; tmux has-session -t =%s 2>/dev/null && echo tmux'
-                        % (rel, rel_home(lib.HOME), shlex.quote(session_name(rel))), user=user, check=False, capture=True).stdout.split()
+    running_there = ssh(h, 'if [ -e %s ]; then echo pending; else cd %s 2>/dev/null && %s ls 2>/dev/null | grep -c ": running"; fi; '
+                        'tmux has-session -t =%s 2>/dev/null && echo tmux'
+                        % (End.p(rel + '.maxxfactory-move-pending'), End.p(rel), End.p(rel_home(lib.HOME) + '/bin/bgrun'),
+                           shlex.quote(session_name(rel))), user=user, check=False, capture=True).stdout.split()
+    pending_there = 'pending' in running_there
+    if pending_there:
+        running_there.remove('pending')
     return {'rel': rel, 'here': lib.host_id(), 'there': rid, 'owner': owner, 'state_here': st_here, 'state_there': st_there,
+            'pending_here': pending_here, 'pending_there': pending_there,
             'clock_here': bool(st_here) and lib.clock_alive(repo), 'jobs_there': running_there}
 
 
 def cmd_where(a):
     repo = os.path.realpath(a[0]) if a else die('usage: remote where <repo>')
     h, hc = host_of(a[1:]); w = where(repo, h, hc)
+    if w['pending_here'] or w['pending_there']:
+        print('incomplete transfer: retry remote move %s --to %s' %
+              (shlex.quote(repo), 'local -H ' + shlex.quote(h) if w['pending_here'] else shlex.quote(h)))
     print('run belongs to: %s' % (w['owner'] or 'no machine yet (the first `pipeline run` takes it)'))
     print('here (%s): %s, pipeline %s' % (w['here'], 'copy present' if w['state_here'] else 'no copy', 'RUNNING' if w['clock_here'] else 'stopped'))
     jobs = [x for x in w['jobs_there'] if x not in ('0', '')]
@@ -771,11 +782,11 @@ def main_repo_rel(end, rel):
     return common[len(home) + 1:-len('/.git')]
 
 
-def carry_main_repo(src, dst, rel, main_rel, branches, h, user, reverse):
+def carry_main_repo(src, dst, rel, main_rel, branches, h, user, reverse, tickets):
     """The part of the main repository a worktree project needs, added to the one on the target (created empty when
     there is none): every object, the branches of the project, the records of its worktrees. Nothing else there is
     replaced or deleted: other projects may share that repository."""
-    wt_glob = End.p(rel + '-wt') + '/*/'
+    wt_glob = ' '.join(End.p(rel + '-wt/' + n) for n in tickets)
     script = ('cd %s || exit 1; for d in . %s; do [ -e "$d/.git" ] || continue; g=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null) || continue; '
               'echo "W $(basename "$g")"; r=$(git -C "$d" symbolic-ref -q HEAD) && echo "R $r $(git -C "$d" rev-parse HEAD)"; done; '
               'for b in %s; do s=$(git rev-parse -q --verify "refs/heads/$b") && echo "R refs/heads/$b $s"; done; true'
@@ -817,12 +828,12 @@ def carry_tracked(src, dst, rel, patterns):
     """Rule (2026-12-04): what is left out of a copy is what a tool rebuilds, never a file git tracks. A pattern such
     as `dist` also matched tracked directories of that name and the files were missing on the target. The tracked
     files under a name that is left out are sent after the copy (tar through the same connection)."""
-    files = [f for f in src.sh('git -C %s ls-files -z 2>/dev/null; true' % End.p(rel)).split('\0') if f and excluded(f, patterns)]
+    files = [f for f in src.sh('git -C %s ls-files -z' % End.p(rel)).split('\0') if f and excluded(f, patterns) and not excluded(f, RECOVERY)]
     if not files:
         return 0
     lst = '.maxxfactory-move-list.%d' % os.getpid()
     src.sh('cd %s && cat > %s' % (End.p(rel), lst), stdin='\0'.join(files) + '\0')
-    pack = 'cd %s && python3 -c %s < %s | tar -cf - --null -T -; rm -f %s' % (End.p(rel), shlex.quote(
+    pack = 'set -o pipefail; cd %s && python3 -c %s < %s | tar -cf - --null -T -; rc=$?; rm -f %s; exit $rc' % (End.p(rel), shlex.quote(
         'import os,sys\nfor f in sys.stdin.buffer.read().split(b"\\0"):\n    f and os.path.lexists(f) and sys.stdout.buffer.write(f + b"\\0")'), lst, lst)
     a = subprocess.Popen(src.argv(pack), stdout=subprocess.PIPE)
     b = subprocess.run(dst.argv('mkdir -p %s && tar -xf - -C %s' % (End.p(rel), End.p(rel))), stdin=a.stdout)
@@ -830,6 +841,93 @@ def carry_tracked(src, dst, rel, patterns):
     if a.wait() or b.returncode:
         die('the tracked files under a name that is not copied could not be sent for ~/%s' % rel)
     return len(files)
+
+
+def checkout_signature(directory):
+    """Compare Git identity, staged content and unstaged changes, including intentional deletions."""
+    def git(*args):
+        return subprocess.check_output(['git', '-C', directory, *args])
+    if os.path.realpath(os.fsdecode(git('rev-parse', '--show-toplevel').rstrip())) != os.path.realpath(directory):
+        die('missing checkout at ' + directory)
+    digest = hashlib.sha256()
+    for data in (git('rev-parse', '--verify', 'HEAD'), git('rev-parse', '--abbrev-ref', 'HEAD'),
+                 git('ls-files', '--stage', '-z'), git('ls-files', '--deleted', '-z'),
+                 git('diff', '--no-ext-diff', '--no-textconv', '--binary', '--no-color', '--')):
+        digest.update(data)
+        digest.update(b'\0')
+    return digest.hexdigest()
+
+
+def move_exclusions(st):
+    return [x for x in ((st.get('pipeline') or {}).get('move_exclude') or [])
+            if isinstance(x, str) and x.strip() and x not in NO_COPY]
+
+
+def move_signature(repo, names):
+    st = lib.load_state(repo)
+    if not st:
+        die('missing or empty project state at ' + repo)
+    paths = [repo] + [os.path.join(lib.worktrees_dir(repo), n) for n in names]
+    inputs = {}
+    patterns = list(NO_COPY) + move_exclusions(st)
+    for f in live_files(repo, paths[1:], st):
+        rel = os.path.relpath(f, repo)
+        if os.path.basename(f) == '.env' or excluded(rel, patterns):
+            continue
+        with open(f, 'rb') as stream:
+            inputs[rel] = hashlib.sha256(stream.read()).hexdigest()
+    return {'inputs': inputs, 'state': hashlib.sha256(json.dumps(st, sort_keys=True).encode()).hexdigest(),
+            'checkouts': [checkout_signature(d) for d in paths]}
+
+
+def cmd_snapshot(a):
+    """2026-12-21: select worktrees without running GC or changing any checkout."""
+    repo = os.path.realpath(a[0])
+    if os.path.lexists(lib.move_marker(repo)):
+        die('cannot copy an incomplete arrival')
+    if lib.clock_alive(repo) or lib.live_bg_jobs(repo):
+        die('source is still running')
+    st = lib.load_state(repo)
+    wt = lib.worktrees_dir(repo)
+    active = {str(i) for k in ('inflight', 'queue', 'blocked') for i in st.get(k) or []}
+    done = set(st.get('done') or []) - active
+    names, skipped = [], []
+    common = os.path.realpath(os.path.join(repo, lib.git(repo, 'rev-parse', '--git-common-dir').stdout.strip()))
+    for name in sorted(os.listdir(wt)) if os.path.isdir(wt) else []:
+        d = os.path.join(wt, name)
+        if not os.path.exists(os.path.join(d, '.git')):
+            continue
+        if os.path.islink(d):
+            die('cannot move a symlinked worktree: ' + d)
+        gitdir = lib.git(d, 'rev-parse', '--git-common-dir')
+        if gitdir.returncode:
+            die('cannot read worktree: ' + d)
+        if os.path.realpath(os.path.join(d, gitdir.stdout.strip())) != common:
+            continue
+        if name in done and lib.git(d, 'branch', '--show-current').stdout.strip() in [
+                pre + name for pre in lib.TICKET_BRANCH_PREFIXES]:
+            status = lib.git(d, 'status', '--porcelain')
+            head = lib.git(d, 'rev-parse', '--verify', 'HEAD')
+            if not status.returncode and not status.stdout and not head.returncode and not lib.git(
+                    repo, 'merge-base', '--is-ancestor', head.stdout.strip(), 'HEAD').returncode:
+                skipped.append(name)
+                continue
+        names.append(name)
+    print(json.dumps(dict(move_signature(repo, names), names=names, skipped=skipped)))
+
+
+def cmd_accept(a):
+    """Complete an already verified handoff. A failed final write keeps the destination blocked."""
+    repo, source = a
+    marker = lib.move_marker(repo)
+    if open(marker).read().strip() != source:
+        die('move marker does not match the source')
+    def accept(st):
+        if not st or lib.run_host(st) not in (None, source, lib.host_id()):
+            die('unexpected run owner during handoff')
+        st['run_host'] = {'host': lib.host_id(), 'since': time.strftime('%Y-%m-%dT%H:%M:%S')}
+    lib.update_state(repo, accept)
+    os.unlink(marker)
 
 
 def cmd_move(a):
@@ -844,65 +942,75 @@ def cmd_move(a):
     rel, mf = w['rel'], rel_home(lib.HOME)
     src_is_here = to != 'local'
     target_id = w['there'] if src_is_here else w['here']
-    if w['owner'] == target_id:
-        die('the run already belongs to %s: remote start' % target_id)
-    if src_is_here and not w['state_here']:
-        die('no project here: %s has no .maxxfactory/state.json' % repo)
-    if not src_is_here and not w['state_there']:
-        die('no project at ~/%s on %s' % (rel, h))
-    tgt_state = w['state_there'] if src_is_here else w['state_here']
-    if tgt_state and lib.run_host(tgt_state) == target_id:
-        die('the copy on %s holds the run: stop it there first' % target_id)
-    if tgt_state and not (tgt_state.get('run_host') or {}).get('moved_from') and '--force' not in a:
-        die('a copy of the project already exists on %s and was not left by a move: it would be replaced (--force)' % target_id)
     here, there = End(), End(h, user)
     src, dst = (here, there) if src_is_here else (there, here)
-    main_rel = main_repo_rel(src, rel)  # before anything stops: a layout that cannot move is refused first
-    if src_is_here:
-        sync_runtime(h, user)
-    print('== stop on %s' % (w['here'] if src_is_here else h), flush=True)
+    source_id = w['here'] if src_is_here else w['there']
+    src_state = w['state_here'] if src_is_here else w['state_there']
+    tgt_state = w['state_there'] if src_is_here else w['state_here']
+    if not src_state:
+        die('no project at ~/%s on %s' % (rel, source_id))
+    marker = End.p(rel + '.maxxfactory-move-pending')
+    pending = dst.sh('if [ -e %s ]; then cat %s; fi' % (marker, marker)).strip()
+    if pending and pending != source_id:
+        die('an unfinished move from another source owns this destination')
+    released = lib.run_host(src_state) == target_id
+    if released and not (pending and isinstance(src_state.get('run_host'), dict) and
+                         src_state['run_host'].get('moved_from') == source_id):
+        die('the run already belongs to %s: remote start' % target_id)
+    if not released and lib.run_host(src_state) not in (None, source_id):
+        die('the source does not own this run')
+    if not pending and tgt_state and lib.run_host(tgt_state) == target_id:
+        die('the copy on %s holds the run: stop it there first' % target_id)
+    previous = (tgt_state or {}).get('run_host')
+    if not pending and '--force' not in a and not (isinstance(previous, dict) and previous.get('moved_from')) and (
+            tgt_state or dst.sh('if [ -d %s ]; then ls -A %s | head -1; fi' % (End.p(rel), End.p(rel))).strip()):
+        die('a copy of the project already exists on %s and was not left by a move: it would be replaced (--force)' % target_id)
+    main_rel = main_repo_rel(src, rel)
+    sync_runtime(h, user)
+    print('== stop on %s' % source_id)
     if src_is_here:
         stop_here(repo)
     else:
         stop_there(h, hc, rel)
-    # Rule (2026-12-04): nothing useless is sent. The worktrees and branches no ticket needs any more are collected
-    # on the source first (`bin/gc`: leftover work is saved as a patch, a worktree that holds work is never removed).
-    print('== clean on %s (bin/gc: worktrees of done tickets and empty ones)' % (w['here'] if src_is_here else h), flush=True)
-    if src_is_here:
-        subprocess.run([os.path.join(lib.HERE, 'gc')], cwd=repo)
-    else:
-        ssh(h, 'cd ~/%s && ~/%s/bin/gc' % (rel, mf), user=user, check=False)
-    if src_is_here:
-        r = subprocess.run([os.path.join(lib.HERE, 'state'), 'host', 'release', target_id], cwd=repo)
-    else:
-        r = ssh(h, 'cd ~/%s && ~/%s/bin/state host release %s' % (rel, mf, shlex.quote(target_id)), user=user, check=False)
-    if r.returncode:
-        die('the lock was not released: nothing copied')
-    src_state = (w['state_here'] if src_is_here else w['state_there']) or {}
-    extra = [x for x in ((src_state.get('pipeline') or {}).get('move_exclude') or []) if isinstance(x, str) and x.strip()]
+    tool = End.p(mf + '/bin/remote')
+    project = End.p(rel)
+    print('== check the source and select worktrees (no cleanup)')
+    snapshot = json.loads(src.sh('%s _snapshot %s' % (tool, project)))
+    names = snapshot['names']
+    src_state = lib.load_state(repo) if src_is_here else remote_state(h, user, rel)
+    if not src_state or hashlib.sha256(json.dumps(src_state, sort_keys=True).encode()).hexdigest() != snapshot['state']:
+        die('source state changed during preparation. Retry remote move')
+    if snapshot['skipped']:
+        print('   finished checkouts left in place: ' + ', '.join(snapshot['skipped']))
+    if not pending:
+        dst.sh('mkdir -p %s && (set -C; echo %s > %s)' %
+               (End.p(os.path.dirname(rel)), shlex.quote(source_id), marker))
+    extra = move_exclusions(src_state)
     print('== copy to %s (rsync prints nothing until a directory is done: minutes for a repo of several GB)'
           % (h if src_is_here else w['here']), flush=True)
-    print('   not copied: %s (files git tracks under those names are sent all the same)' % ', '.join(list(NO_COPY) + extra), flush=True)
+    print('   not copied: %s (tracked source files under excluded names still travel)' % ', '.join(list(NO_COPY) + extra))
+    sent = 0
+    for suffix in [''] + ['-wt/' + n for n in names]:
+        print('   ~/%s ...' % (rel + suffix))
+        rsync(repo + suffix, h, user, rel + suffix, delete=True, reverse=not src_is_here, exclude=extra, checksum=bool(pending))
+        sent += carry_tracked(src, dst, rel + suffix, list(NO_COPY) + extra)
+    if sent:
+        print('   %d tracked file(s) under a name that is not copied: sent' % sent)
+    # Shared Git records become visible only after every project file transfer has succeeded.
     if main_rel:
         ids = [str(i) for k in ('inflight', 'queue', 'blocked') for i in (src_state.get(k) or [])]
         branches = [src_state.get('branch') or ''] + [pre + i for i in ids for pre in lib.TICKET_BRANCH_PREFIXES]
-        carry_main_repo(src, dst, rel, main_rel, [b for b in branches if b], h, user, reverse=not src_is_here)
-    for suffix in ('', '-wt'):
-        if src_is_here:
-            if os.path.isdir(repo + suffix):
-                print('   %s ...' % (repo + suffix), flush=True)
-                rsync(repo + suffix, h, user, rel + suffix, delete=True, exclude=extra)
-        elif ssh(h, 'test -d ~/%s%s' % (rel, suffix), user=user, check=False).returncode == 0:
-            print('   %s:~/%s ...' % (h, rel + suffix), flush=True)
-            rsync(repo + suffix, h, user, rel + suffix, delete=True, reverse=True, exclude=extra)
-    wts = [x for x in src.sh('cd %s 2>/dev/null && for d in */; do [ -e "$d/.git" ] && echo "${d%%/}"; done; true' % End.p(rel + '-wt')).splitlines() if x]
-    sent = sum(carry_tracked(src, dst, r, list(NO_COPY) + extra) for r in [rel] + [rel + '-wt/' + x for x in wts])
-    if sent:
-        print('   %d tracked file(s) under a name that is not copied: sent' % sent, flush=True)
-    if src_is_here:
-        ssh(h, '~/%s/bin/remote _arrive ~/%s%s' % (mf, rel, ' --main ~/' + main_rel if main_rel else ''), user=user)
-    else:
-        subprocess.run([os.path.join(lib.HERE, 'remote'), '_arrive', repo] + (['--main', os.path.join(HOME, main_rel)] if main_rel else []), check=True)
+        carry_main_repo(src, dst, rel, main_rel, [b for b in branches if b], h, user, reverse=not src_is_here, tickets=names)
+    print('== repair and verify the checkouts and state, then run setup')
+    arrival = '%s _arrive %s --verify' % (tool, project)
+    if main_rel:
+        arrival += ' --main ' + End.p(main_rel)
+    print(dst.sh(arrival, stdin=json.dumps(snapshot)).rstrip())
+    if json.loads(src.sh('%s _snapshot %s' % (tool, project))) != snapshot:
+        die('source changed during the transfer. Retry remote move')
+    if not released:
+        src.sh('cd %s && %s host release %s' % (project, End.p(mf + '/bin/state'), shlex.quote(target_id)))
+    dst.sh('%s _accept %s %s' % (tool, project, shlex.quote(source_id)))
     print('moved. The run belongs to %s. Start it: remote start %s%s' % (target_id, repo, '' if src_is_here else ' --local'))
 
 
@@ -953,35 +1061,46 @@ def rewrite_home_files(files, home=None):
 
 
 def cmd_arrive(a):
-    """On the target, after the copy: home paths rewritten (state and the files the run reads), worktrees repaired,
-    the lock taken."""
+    """Repair links and verify the source snapshot before rewriting paths or handing over ownership."""
     repo = os.path.realpath(os.path.expanduser(a[0]))
-    lib.update_state(repo, lambda st: st.update(lib.rewrite_home(dict(st))))
+    snapshot = json.load(sys.stdin) if '--verify' in a else None
     wt = lib.worktrees_dir(repo)
-    dirs = [os.path.join(wt, d) for d in sorted(os.listdir(wt))] if os.path.isdir(wt) else []
-    dirs = [d for d in dirs if os.path.isdir(d)]  # a marker file next to the worktrees is not one
-    changed = rewrite_home_files(live_files(repo, dirs, lib.load_state(repo)))
-    print('home paths rewritten in %d file(s) the run reads (tickets, in-flight briefs and findings, .env)' % len(changed), flush=True)
+    names = snapshot['names'] if snapshot else (sorted(os.listdir(wt)) if os.path.isdir(wt) else [])
+    dirs = [os.path.join(wt, n) for n in names]
+    if not snapshot:
+        dirs = [d for d in dirs if os.path.isdir(d)]
     main = os.path.realpath(os.path.expanduser(opt(a, '--main'))) if opt(a, '--main') else None
-    if main:  # the project repo is a linked worktree: both ends of each link name this machine's paths again
+    if main:
         for d in [repo] + dirs:
             f = os.path.join(d, '.git')
             if not os.path.isfile(f):
-                continue
+                die('missing worktree link: ' + f)
             name = os.path.basename(open(f).read().strip().split('gitdir:', 1)[-1].strip().rstrip('/'))
             admin = os.path.join(main, '.git', 'worktrees', name)
-            if name and os.path.isdir(admin):
-                open(f, 'w').write('gitdir: %s\n' % admin)
-                open(os.path.join(admin, 'gitdir'), 'w').write(f + '\n')
-    subprocess.run(['git', '-C', repo, 'worktree', 'repair'] + [d for d in dirs if os.path.exists(os.path.join(d, '.git'))])
-    err = lib.claim_run_host(repo)
-    if err:
-        die(err)
+            if name in ('', '.', '..') or not os.path.isdir(admin):
+                die('missing worktree record: ' + admin)
+            open(f, 'w').write('gitdir: %s\n' % admin)
+            open(os.path.join(admin, 'gitdir'), 'w').write(f + '\n')
+    repair = ['git', '-C', repo, 'worktree', 'repair'] + [d for d in dirs if os.path.exists(os.path.join(d, '.git'))]
+    if subprocess.run(repair).returncode:
+        die('Git worktree repair failed. Retry remote move')
+    if snapshot:
+        for key, value in move_signature(repo, names).items():
+            if snapshot[key] != value:
+                die('incomplete move: %s differ from the source. Retry remote move' % key)
+    lib.update_state(repo, lambda st: st.update(lib.rewrite_home(dict(st))))
+    changed = rewrite_home_files(live_files(repo, dirs, lib.load_state(repo)))
+    print('home paths rewritten in %d file(s) the run reads (tickets, in-flight briefs and findings, .env)' % len(changed))
     setup = (lib.load_state(repo).get('pipeline') or {}).get('setup')
     if setup:
         for d in [repo] + dirs:
-            print('setup in %s' % d, flush=True)
-            subprocess.run(setup, shell=True, cwd=d)
+            print('setup in %s' % d)
+            if subprocess.run(setup, shell=True, cwd=d).returncode:
+                die('setup failed in %s. Fix setup and retry remote move' % d)
+    if not snapshot:
+        err = lib.claim_run_host(repo)
+        if err:
+            die(err)
     print('arrived: %s (dependencies, caches and build output were not copied%s)' % (repo, '; `setup` ran' if setup else ': install the dependencies before the checks run'))
 
 
@@ -1047,6 +1166,14 @@ def cmd_coordinate(a):
 
 def cmd_start(a):
     repo = os.path.realpath(a[0]) if a else die('usage: remote start <repo> [-H ALIAS|--local] [--account DIR] [--cli claude|codex] [--model ID]')
+    if '--local' not in a:
+        h, hc = host_of(a[1:]); w = where(repo, h, hc)
+        if w.get('pending_there'):
+            die('incomplete transfer on %s: retry remote move before starting' % h)
+        if not w['state_there']:
+            die('missing remote run state: complete remote move first')
+        if w['owner'] and w['owner'] != w['there']:
+            die('the run belongs to %s, not %s: remote move %s --to %s' % (w['owner'], w['there'], repo, h))
     ad, model, acc = coordinator_options(a[1:], repo)
     args = ['coordinate', '--cli', ad['name']]
     if model:
@@ -1057,11 +1184,10 @@ def cmd_start(a):
         why = lib.run_host_problem(repo)
         if why:
             die(why)
+        if not lib.load_state(repo):
+            die('missing local run state: complete remote move first')
         print('In a terminal: cd %s && %s' % (shlex.quote(repo), shlex.join([os.path.realpath(__file__), *args])))
         return
-    h, hc = host_of(a[1:]); w = where(repo, h, hc)
-    if w['owner'] and w['owner'] != w['there']:
-        die('the run belongs to %s, not %s: remote move %s --to %s' % (w['owner'], w['there'], repo, h))
     if acc and ssh(h, 'test -d %s' % account_value(acc), user=hc['user'], check=False, capture=True).returncode:
         die('no login directory %s on %s: log that account in there first (remote login -H %s)' % (acc, h, h))
     sync_runtime(h, hc['user'])
@@ -1071,6 +1197,10 @@ def cmd_start(a):
         show_link(h, hc, s, remember=True)
         print('existing session %s left untouched. Attach to check the coordinator: remote attach --session %s' % (s, s))
         return
+    project = End.p(w['rel'])
+    if ssh(h, 'test ! -e %s && git -C %s rev-parse --verify HEAD >/dev/null' %
+           (End.p(w['rel'] + '.maxxfactory-move-pending'), project), user=hc['user'], check=False).returncode:
+        die('incomplete destination checkout: retry remote move before starting')
     launch = 'exec ~/%s/bin/remote %s' % (shlex.quote(rel_home(lib.HOME)), shlex.join(args))
     shell = 'exec "${SHELL:-bash}" -lic ' + shlex.quote(launch)
     pane_id = ssh(h, 'tmux new -d -P -F "#{pane_id}" -s %s -n coordinator -c ~/%s %s'
@@ -1154,7 +1284,7 @@ def main(a):
         print(__doc__); sys.exit(0 if a else 1)
     cmds = {'status': cmd_status, 'none': cmd_none, 'add': cmd_add, 'setup': cmd_setup, 'login': cmd_login, 'doctor': cmd_doctor, 'env': cmd_env,
             'attach': cmd_attach, 'link': cmd_link, 'where': cmd_where, 'stop': cmd_stop, 'move': cmd_move, 'start': cmd_start, 'coordinate': cmd_coordinate,
-            '_arrive': cmd_arrive}
+            '_arrive': cmd_arrive, '_snapshot': cmd_snapshot, '_accept': cmd_accept}
     if a[0] not in cmds:
         print(__doc__); sys.exit(1)
     cmds[a[0]](a[1:])

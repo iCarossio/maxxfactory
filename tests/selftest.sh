@@ -2118,8 +2118,15 @@ print(os.path.exists(fp), 'the test that hung' in open(fp + '.dead1').read(), m.
 EOF2
 check "a full check that died is started again and the log of the dead run is kept" "$(cd $DF && AUTOPILOT_HOST=me-box python3 $SCR/deadfinal.py $H/bin 2>&1 | tail -1)" "False True 1"
 E2E=$(bash $H/tests/remote_move_e2e.sh $H 2>&1)
-check "remote move, repo that is a linked worktree: git works on the target, commits and uncommitted work arrive, tracked files under a name that is not copied arrive, build output and dependencies stay, the worktree of a done ticket is collected first, home paths rewritten in the ticket file, the in-flight findings and the worktree .env but not in a done ticket's log" "$(echo "$E2E" | grep '^there:')" "there: status=1 branch=maxxfactory/proj t1=t1 dirty=Ma.txt tracked_dist=tracked built_dist=left deps=left host=far-box wtlist=3 done_wt=collected paths=111/0 log_kept=1"
-check "remote move back: the commits made there return, the main repository and what was never copied are untouched here" "$(echo "$E2E" | grep '^here:\|rc=' | tr '\n' ' ')" "fwd rc=0 back rc=0 here: t1=t2 dirty=Ma.txt main_ok=init/0 built_dist=built deps=x host=me-box wtlist=3 "
+check "remote move delays shared Git updates until all files transfer" "$(echo "$E2E" | grep '^no premature')" "no premature Git records"
+check "a disconnect during final acceptance leaves a retryable destination" "$(echo "$E2E" | grep '^last step')" "last step interrupted"
+check "remote where reports a pending move and remote start refuses the unverified copy" "$(echo "$E2E" | grep -E '^(retry reported|start blocked)$' | tr '\n' ' ')" "retry reported start blocked "
+check "remote move leaves both archive layouts private, skips cleanup and retries after interruption" "$(echo "$E2E" | grep '^forward archives')" "forward archives private and done checkout retained"
+check "remote move back preserves destination archives without shipping the other machine’s archives" "$(echo "$E2E" | grep '^return archives')" "return archives private"
+check "remote move never releases a failed transfer or incomplete checkout, ticket inputs or state" "$(echo "$E2E" | grep '^blocked ' | tr '\n' ' ')" "blocked transfer blocked checkout blocked inputs blocked state blocked setup "
+check "even a forced run claim cannot start a partial transfer" "$(echo "$E2E" | grep '^claim blocked')" "claim blocked"
+check "remote move, repo that is a linked worktree: git works on the target, commits and uncommitted work arrive, tracked files under a name that is not copied arrive, build output and dependencies stay, a clean merged done ticket stays behind, home paths rewritten in the ticket file, the in-flight findings and the worktree .env but not in a done ticket's log" "$(echo "$E2E" | grep '^there:')" "there: status=1 branch=maxxfactory/proj t1=t1 dirty=Ma.txt tracked_dist=tracked built_dist=left deps=left host=far-box wtlist=3 done_wt=skipped paths=111/0 log_kept=1"
+check "remote move back: the commits made there return, the main repository and what was never copied are untouched here" "$(echo "$E2E" | grep '^here:\|rc=' | tr '\n' ' ')" "fwd rc=0 back rc=0 here: t1=t2 dirty=Ma.txt main_ok=init/0 built_dist=built deps=x host=me-box wtlist=4 "
 RC=$SCR/rcfg; mkdir -p $RC
 RS() { AUTOPILOT_CONFIG_DIR=$RC USER=runner $H/bin/remote "$@" 2>&1; }
 check "remote status: a server is proposed until the owner answers; none and add record the answer" "$(RS status >/dev/null; echo $?) $(RS none | grep -c '^recorded') $(RS status | grep -c '^declined') $(RS add box >/dev/null; RS status) $(RS none | grep -c 'nothing recorded')" "3 1 1 configured: box as runner (default box) 1"
@@ -2162,6 +2169,9 @@ mkdir -p $ARF/.maxxfactory/jobs $ARF-wt; touch $ARF-wt/.marker; echo '{"project"
 sleep 300 & STRAY=$!
 echo "{\"name\": \"old\", \"pid\": $STRAY, \"log\": \"$SCR/none.log\", \"idle\": 900, \"started\": \"2020-01-01T00:00:00\", \"status\": \"running\"}" > $ARF/.maxxfactory/jobs/old.json
 echo "{\"name\": \"far\", \"pid\": $STRAY, \"log\": \"$SCR/none.log\", \"idle\": 900, \"started\": \"2099-01-01T00:00:00\", \"status\": \"running\", \"host\": \"far-box\"}" > $ARF/.maxxfactory/jobs/far.json
+mkdir -p "$SCR/repair-fail"
+printf '#!/bin/sh\nexit 1\n' > "$SCR/repair-fail/git"; chmod +x "$SCR/repair-fail/git"
+check "remote arrival refuses a failed Git repair before claiming ownership" "$(PATH="$SCR/repair-fail:$PATH" $H/bin/remote _arrive "$ARF" 2>&1 | grep -c 'repair failed') $(grep -c run_host "$ARF/.maxxfactory/state.json")" "1 0"
 check "remote _arrive: a file next to the worktrees is not a worktree (setup runs in directories only)" "$(AUTOPILOT_HOST=me-box $H/bin/remote _arrive $ARF 2>&1 | grep -c '^arrived\|Traceback')" "1"
 check "bgrun: a record whose pid now belongs to another process, or that another machine wrote, is never signalled and lists as stale" "$(cd $ARF && $H/bin/bgrun stop all | grep -c 'not running') $(kill -0 $STRAY 2>/dev/null && echo alive || echo killed) $(cd $ARF && $H/bin/bgrun ls | grep -c ': stale')" "2 alive 2"
 kill $STRAY 2>/dev/null
@@ -2244,7 +2254,7 @@ def ssh(h, cmd, **kw):
     calls.append(cmd)
     reply = 'coordinator 1 0' if 'list-windows' in cmd else '0' if 'display-message' in cmd else '%12' if 'tmux new' in cmd else 'Trust this folder?'
     return subprocess.CompletedProcess([],int('has-session' in cmd),reply)
-with patch.dict(fn.__globals__,host_of=lambda a: ('host',{'user':'run'}),where=lambda *a: {'rel':'project','owner':None},
+with patch.dict(fn.__globals__,host_of=lambda a: ('host',{'user':'run'}),where=lambda *a: {'rel':'project','owner':None,'state_there':{'project':'P'}},
                 rel_home=lambda path:'runtime',sync_runtime=lambda *a:None,ssh=ssh), patch('time.sleep'), patch.dict(fn.__globals__,print=lambda *a,**kw: calls.append(str(a[0]))):
     fn(['/project','--cli','codex','--model','gpt-6.1-sol'])
     launch=next(c for c in calls if 'tmux new ' in c)

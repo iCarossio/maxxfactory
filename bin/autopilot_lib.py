@@ -171,6 +171,11 @@ def run_host(st):
     return rh.get('host') if isinstance(rh, dict) else (rh or None)
 
 
+def move_marker(repo):
+    """Keep an unfinished arrival outside the rsync tree so --delete cannot remove its start guard."""
+    return os.path.realpath(repo) + '.maxxfactory-move-pending'
+
+
 def run_host_problem(repo, st=None):
     """Why this machine may not drive the project's run (None = it may).
 
@@ -180,6 +185,8 @@ def run_host_problem(repo, st=None):
     A project that never recorded one (older projects) is taken by the first machine that runs it. The lock moves
     only with an explicit stop on one machine and start on the other (`bin/remote move`), or `bin/state host claim
     --force` after the owner has checked the other machine runs nothing."""
+    if os.path.lexists(move_marker(repo)):
+        return 'incomplete transfer on this machine: retry the original remote move before starting'
     st = load_state(repo) if st is None else st
     h = run_host(st)
     if h and h != host_id():
@@ -191,6 +198,8 @@ def run_host_problem(repo, st=None):
 
 def claim_run_host(repo, force=False):
     """Take the project's run for this machine. Refused when another machine holds it, unless `force`."""
+    if os.path.lexists(move_marker(repo)):
+        return run_host_problem(repo)
     out = {}
 
     def fn(st):
