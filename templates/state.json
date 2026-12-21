@@ -33,6 +33,7 @@
   "done": [],
   "blocked": [],
   "owner_wait": {},
+  "owner_actions": {},
   "attempts": {},
   "notes": [],
   "tickets_since_discovery": 0,

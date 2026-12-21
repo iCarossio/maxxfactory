@@ -767,6 +767,33 @@ check "run state: everything done -> RUN: DONE, no ETA anywhere" "$(RE | head -1
 RST '"queue": ["C", "D"], "inflight": {}, "done": ["A"], "owner_wait": {"C": "DNS switch"}, "blockers": {"D": ["C"]}'
 check "run state: only owner work left (and what is queued behind it) -> WAITING ON OWNER, no ETA" "$(RE | head -1) $(RE | grep -c 'ETA [A-Z]') $(RE | grep -c 'no ETA: waiting on owner  (+2 waiting on owner)')" "RUN: WAITING ON OWNER | DNS switch (C, D). Nothing else can run 0 1"
 check "run state: a ticket waiting on the owner is no idle lane" "$(RE | grep -c 'REPLAN: 0 in flight')" "0"
+owner_decision() { AUTOPILOT_REPO="$RS" "$H/bin/decision" "$@"; }
+check "owner actions group direct waits, never count a downstream ticket again" "$(owner_decision actions | tr '\n' '|')" "Work in progress. 1 blocker waiting for you.|Blocker 1: DNS switch (C)|"
+owner_decision request theme --kind optional --action 'Choose the accent' --default 'keep blue' --checked 'design notes' --why 'optional preference' >/dev/null
+owner_decision request access --kind access --action 'Reconnect the account' --checked 'login expired' --why 'interactive authentication' >/dev/null
+owner_decision request permit --kind approval --action 'Approve publication' --checked 'no matching grant' --why 'new external action' >/dev/null
+check "one optional decision and three numbered blockers are visible even before a plan exists" "$(owner_decision actions | tr '\n' '|')" "Work in progress. 1 optional decision and 3 blockers waiting for you.|Optional decision 1: Choose the accent (default: keep blue)|Blocker 1: Reconnect the account|Blocker 2: Approve publication|Blocker 3: DNS switch (C)|"
+check "owner status and ETA use the same untruncated list" "$(AUTOPILOT_REPO="$RS" "$H/bin/pipeline" status | sed -n '2,6p')" "$(owner_decision actions)"
+check "owner intake refuses missing evidence, safe defaults on blockers, optional holds and technical decisions" "$(owner_decision request a --kind approval --action test --why x >/dev/null 2>&1; echo $?; for k in approval optional technical; do owner_decision request b --kind "$k" --action test --checked evidence --why test --default safe --ticket C >/dev/null 2>&1; echo $?; done | tr '\n' ' ')" $'2\n1 1 2 '
+owner_decision resolve access >/dev/null; owner_decision resolve permit >/dev/null
+check "resolved requests disappear and a still-open optional choice never holds the ticket clock" "$(RE --json | python3 -c "import json,sys;d=json.load(sys.stdin);print(d['owner_actions']['blockers'],len(d['owner_actions']['optional_decisions']),d['owner_wait'])")" "['DNS switch (C)'] 1 {'C': 'DNS switch', 'D': 'DNS switch'}"
+RST '"queue": ["C","D","E","F"], "owner_wait": {"C":"Confirm date","D":"Confirm date","E":"no owner action: upstream build"}, "blockers":{"F":["D"]}'
+echo '- 2026-01-01 | OPEN | Confirm date' > "$RS/.autopilot/owner-decisions.md"
+echo '- 2026-01-02 | RESOLVED (D-1) | previous' >> "$RS/.autopilot/owner-decisions.md"
+echo 'Fix failing baseline checks' >> "$RS/.autopilot/owner-decisions.md"
+check "a shared ask appears once, legacy notes require reconciliation, external waits stay off the owner list" "$(owner_decision actions --json | python3 -c "import sys,json;d=json.load(sys.stdin);print(d['blockers'],d['review_count'])")" "['Confirm date (C, D)'] 1"
+rm "$RS/.autopilot/owner-decisions.md"
+RST '"queue":["C","D"],"blockers":{"D":["C"]}'
+owner_decision request signoff --kind judgment --action 'Sign off design' --checked 'artifact changed' --why 'visual acceptance' --ticket C >/dev/null
+check "active clocks see a new request without a restart" "$(AUTOPILOT_REPO="$RS" "$H/bin/state" get owner_wait.C)" '"Sign off design"'
+check "a structured blocker holds its ticket and dependents until resolved" "$(RE --json | python3 -c "import sys,json;print(json.load(sys.stdin)['run']['state'])") $(owner_decision resolve signoff)" "WAITING ON OWNER Nothing waiting for you."
+check "no new generic hold replaces an independent ticket requirement" "$(RST '"queue":["C"], "owner_wait":{"C":"Original hold"}'; owner_decision request grant --kind approval --action Approve --checked plan --why consent --ticket C >/dev/null; owner_decision resolve grant | tail -1)" "Blocker 1: Original hold (C)"
+RST '"queue": [], "done":["C"], "proposed_milestones":{"x":{"name":"Next phase"}}'
+check "proposed work is optional and appears after the last ticket" "$(owner_decision actions | tail -1)" "Optional decision 1: Approve or decline Next phase (default: keep current scope)"
+RST '"queue": [], "done":["C"]'
+printf '%s\n' '{"kind":"login","message":"Sign in again","acked_at":"earlier"}' '{"kind":"login","message":"expired","resolved_at":"today"}' '{"kind":"pipeline_stuck","message":"retry"}' > "$RS/.autopilot/alerts.jsonl"
+check "only unresolved login alerts require the owner even after notification" "$(owner_decision actions | tail -1)" "Blocker 1: Sign in again"
+rm "$RS/.autopilot/alerts.jsonl"
 RST '"queue": ["D"], "inflight": {"HX-1": {"stage": "hold"}}, "done": ["A"], "blockers": {"D": ["HX-1"]}'
 check "run state: a hand-driven ticket with no job and no model run -> STUCK, no ETA" "$(RE | head -1 | cut -c1-70) $(RE | grep -c 'ETA [A-Z~]') $(RE | grep -c 'no ETA: stuck')" "RUN: STUCK | HX-1 hold: driven by hand, and no job or model run exists 0 1"
 sleep 300 & SLP=$!
@@ -809,6 +836,13 @@ OUT=$(session_gate)
 check "session: external work needs explicit coordinator confirmation" "$? $(echo "$OUT" | grep -c '^Work in progress.*confirmed')" "2 1"
 OUT=$(session_gate --confirmed)
 check "session: completed verified run says explicitly that the session can close" "$? $(echo "$OUT" | tail -1)" "0 Work complete. You can safely close this session."
+AUTOPILOT_REPO="$DR" "$H/bin/decision" request choice --kind optional --action 'Pick a format' --default 'keep original' --checked 'plan' --why 'optional' >/dev/null
+OUT=$(session_gate --confirmed)
+check "an optional choice can remain visible at successful closure" "$? $(echo "$OUT" | grep -c '^Optional decision 1:') $(echo "$OUT" | tail -1)" "0 1 Work complete. You can safely close this session."
+AUTOPILOT_REPO="$DR" "$H/bin/decision" request access --kind access --action 'Reconnect account' --checked 'access scan' --why 'interactive login' >/dev/null
+OUT=$(session_gate --confirmed)
+check "a critical project request blocks closure with its action after DONE" "$? $(echo "$OUT" | grep -c '^Blocker 1: Reconnect account')" "1 1"
+DS '"target":"review"'
 touch "$DR/unsaved"
 OUT=$(session_gate --confirmed)
 check "session: handoff gaps prevent a safe verdict" "$? $(echo "$OUT" | grep -c '^BLOCK repo')" "1 1"
@@ -1932,7 +1966,7 @@ check "status reports the owner dependency without asking again" "$(echo "$OUT" 
 G() { printf '%s' "$1" | $H/bin/eta-guard 2>$SCR/guard.err; echo $?; }
 check "eta-guard: worker sessions with either runtime marker skip coordinator reporting" "$(AUTOPILOT_MODEL_RUN=1 G '{"cwd":"'$E2'","last_assistant_message":"STATUS: done"}') $(MAXXFACTORY_MODEL_RUN=1 G '{"cwd":"'$E2'","last_assistant_message":"STATUS: done"}')" "0 0"
 check "eta-guard: a run is active and the message has no ETA -> sent back with the bars" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Four tickets are running.\"}") $(grep -c 'shows no ETA' $SCR/guard.err) $(grep -c '^RUN: \|[█░]' $SCR/guard.err | awk '{print ($1 >= 2)}') $(grep -c '^ACCELERATE: ' $SCR/guard.err | awk '{print ($1 >= 1)}')" "2 1 1 1"
-check "eta-guard: a message with the bar and its ETA passes; a continuation asked by a stop hook is never blocked again" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Status\\n[███░░] 60%  3 done  |  ETA Mon 10:00 EST (±20 min)\\nOptimizations: none found\"}") $(G "{\"cwd\": \"$E2\", \"stop_hook_active\": true, \"last_assistant_message\": \"x\"}") $(G "not json")" "0 0 0"
+check "eta-guard: a message with the bar and its ETA passes; a continuation asked by a stop hook is never blocked again" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"Work in progress. 1 blocker waiting for you.\\nBlocker 1: sign the copy (Q3)\\n[███░░] 60%  3 done  |  ETA Mon 10:00 EST (±20 min)\\nOptimizations: none found\"}") $(G "{\"cwd\": \"$E2\", \"stop_hook_active\": true, \"last_assistant_message\": \"x\"}") $(G "not json")" "0 0 0"
 E2S '"queue": ["Q1", "Q2"], "inflight": {"L": {"stage": "implement", "round": 1, "wt": "/nonexistent"}}, "milestones": [{"id": "m0", "name": "Zero done", "issues": ["d1"]}, {"id": "m1", "name": "First open", "issues": ["L", "Q1"]}, {"id": "m2", "name": "Second open", "issues": ["Q2"]}]'
 check "eta-guard: every milestone that is not finished must have its bar; the nearest one and the total are not enough; done ones may be left out" "$(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\\nOptimizations: none found\"}") $(grep -c 'leaves out the bar of 1 milestone(s) that are not finished (Second open)' $SCR/guard.err) $(G "{\"cwd\": \"$E2\", \"last_assistant_message\": \"First open  [██░░] 40%  |  ETA Mon 10:00 EST\\nSecond open [░░░░] 0%  |  ETA Tue 09:00 EST\\nAll [███░] 60%  |  ETA Tue 10:00 EST\\nOptimizations: none found\"}")" "2 1 0"
 E2S '"queue": [], "inflight": {}'
@@ -1949,7 +1983,9 @@ rm "$E2/.autopilot/jobs/checks.json"
 E2S '"queue":["Q"],"inflight":{}'
 check "eta-guard: recover a stopped coordinator with a queued ticket" "$(guard_message coord 'Work in progress.') $(grep -c 'Continue the run' "$SCR/guard.err")" "2 1"
 E2S '"queue":["Q"],"owner_wait":{"Q":"login"}'
-check "eta-guard: an owner-only dependency allows waiting" "$(guard_message coord 'External blocker: login')" "0"
+check "eta-guard: challenge a second unrecorded technical choice" "$(guard_message coord 'Work in progress. 1 blocker waiting for you.\nBlocker 1: login (Q)\nDECISION NEEDED: choose which file to edit') $(grep -c 'Remove unrecorded asks' "$SCR/guard.err")" "2 1"
+check "eta-guard: a bare blocker needs the action list even without an ETA" "$(guard_message coord 'External blocker: login') $(grep -c '^Blocker 1: login (Q)' "$SCR/guard.err")" "2 1"
+check "eta-guard: an owner-only dependency with visible actions allows waiting" "$(guard_message coord 'Work in progress. 1 blocker waiting for you.\nBlocker 1: login (Q)\nExternal blocker: login')" "0"
 E2S '"queue":[],"inflight":{"L":{"stage":"triage"}}'
 check "eta-guard: even complete progress bars cannot end execution early" "$(guard_message coord '[██░░] ETA tomorrow. Optimizations checked.')" "2"
 rm "$E2/.autopilot/model-policy.json"
@@ -1979,7 +2015,7 @@ CARRY=(--carry T1 "finding 3 is wrong, see out/T1-review-5.md" --carry H1 "manua
 OUT=$(HOX prompt "${CARRY[@]}")
 check "handoff prompt: a project in Linear needs the url of the handoff comment" "$(echo "$OUT" | grep -c '^BLOCK linear: \|^rc=1') $(test -e $HO/.maxxfactory/handoff.md && echo written || echo none)" "2 none"
 OUT=$(HOX prompt "${CARRY[@]}" --note "the lint check flakes once in five" --linear https://linear.example/c1)
-check "handoff prompt: the next coordinator gets the entry point, the verdict, every carried text, the notes, the owner's open items and the Linear comment" "$(echo "$OUT" | grep -c '^# Handoff: Demo\|Invoke the skill .maxxfactory-continue.\|^RUN: \|^- \*\*T1\*\* (T1 is in triage: review not converging): finding 3 is wrong, see out/T1-review-5.md\|^- \*\*H1\*\* .*: manual pass half done\|^- \*\*repo\*\* .*scratch file\|^- \*\*Z9\*\* .*: a spike, keep\|^- the lint check flakes once in five\|^- waits on the owner: sign the copy (Q1)\|^- Linear handoff comment: https://linear.example/c1\|^rc=0')" "11"
+check "handoff prompt: the next coordinator gets the entry point, the verdict, every carried text, the notes, the owner's open items and the Linear comment" "$(echo "$OUT" | grep -c '^# Handoff: Demo\|Invoke the skill .maxxfactory-continue.\|^RUN: \|^- \*\*T1\*\* (T1 is in triage: review not converging): finding 3 is wrong, see out/T1-review-5.md\|^- \*\*H1\*\* .*: manual pass half done\|^- \*\*repo\*\* .*scratch file\|^- \*\*Z9\*\* .*: a spike, keep\|^- the lint check flakes once in five\|^Blocker 1: sign the copy (Q1)\|^- Linear handoff comment: https://linear.example/c1\|^rc=0')" "11"
 check "handoff prompt: written to the project, recorded in the state, shown again by show" "$(cmp -s <(echo "$OUT" | sed -n '/^# Handoff/,/^(written to/p' | sed '$d' | sed '$d') $HO/.maxxfactory/handoff.md && echo same) $(J $HO/.maxxfactory/state.json "sorted(d['handoff']['carried']), d['handoff']['linear'], d['handoff']['notes']") $(HOX show | grep -c '^handoff written 0 min ago\|^# Handoff: Demo\|^rc=0')" "same ['H1', 'T1', 'Z9', 'repo'] https://linear.example/c1 1 3"
 check "handoff: nothing is merged, removed, committed or stopped by the script" "$(cat $HO/b) $(cat $SCR/ho-wt/Z9/w.txt) $(git -C $HO log --oneline | wc -l | tr -d ' ') $(J $HO/.maxxfactory/state.json "sorted(d['inflight'])")" "y w 1 ['A1', 'H1', 'T1']"
 check "handoff prompt --linear none: said in the prompt" "$(HOX prompt "${CARRY[@]}" --linear none | grep -c 'No Linear handoff comment was posted\|^rc=0')" "2"
@@ -2118,6 +2154,7 @@ print(os.path.exists(fp), 'the test that hung' in open(fp + '.dead1').read(), m.
 EOF2
 check "a full check that died is started again and the log of the dead run is kept" "$(cd $DF && AUTOPILOT_HOST=me-box python3 $SCR/deadfinal.py $H/bin 2>&1 | tail -1)" "False True 1"
 E2E=$(bash $H/tests/remote_move_e2e.sh $H 2>&1)
+check "runtime sync preserves server edits across repeated moves" "$(echo "$E2E" | grep '^server edit retained')" "server edit retained"
 check "remote move delays shared Git updates until all files transfer" "$(echo "$E2E" | grep '^no premature')" "no premature Git records"
 check "a disconnect during final acceptance leaves a retryable destination" "$(echo "$E2E" | grep '^last step')" "last step interrupted"
 check "remote where reports a pending move and remote start refuses the unverified copy" "$(echo "$E2E" | grep -E '^(retry reported|start blocked)$' | tr '\n' ' ')" "retry reported start blocked "
@@ -2182,7 +2219,7 @@ m = importlib.util.module_from_spec(importlib.util.spec_from_loader('remote_mod'
 print(' '.join(m.check_tools({'checks': ['just check', 'cd web && npm test'], 'pipeline': {'setup': '[ -f .env ] || cp a b; CI=1 uv sync -q && ./scripts/x.sh'}})))
 EOF2
 )" "just npm uv"
-check "remote: login, doctor and move announce their silent steps; move and start sync the runtime" "$(grep -c 'no output meanwhile' $H/bin/remote) $(grep -c 'rsync prints nothing until' $H/bin/remote) $(grep -c 'sync_runtime(h, ' $H/bin/remote) $(grep -c "print('WAITING: " $H/bin/remote)" "2 1 3 1"
+check "remote: login, doctor and move announce their silent steps; move and start sync the runtime" "$(grep -c 'no output meanwhile' $H/bin/remote) $(grep -c 'rsync prints nothing until' $H/bin/remote) $(grep -c 'sync_runtime(h, ' $H/bin/remote) $(grep -c "print('WAITING: " $H/bin/remote)" "2 1 4 1"
 check "interactive coordinator keeps both CLI terminals readable and writable, including model and login selection" "$(python3 - "$H" "$SCR" <<'PY'
 import os, pty, select, subprocess, sys, tempfile
 runtime, scratch = sys.argv[1:]

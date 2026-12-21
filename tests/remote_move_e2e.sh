@@ -29,6 +29,8 @@ chmod +x $MV/fbin/tmux $MV/fbin/ssh $MV/fbin/rsync
 mkdir -p $HA/mf $HA/cfg; (cd $H && tar -cf - --exclude .git --exclude __pycache__ bin harnesses templates prompts 2>/dev/null) | tar -xf - -C $HA/mf
 echo '{"hosts": {"box": {"user": "runner"}}, "default": "box"}' > $HA/cfg/remote.json
 G="git -c user.email=t@t -c user.name=t"
+git -C "$HA/mf" init -q -b main
+git -C "$HA/mf" add -A && $G -C "$HA/mf" commit -qm runtime
 mkdir -p $HA/code/main && cd $HA/code/main && git init -q -b main . && mkdir -p web/dist && echo tracked > web/dist/keep.js && echo src > a.txt && printf 'node_modules\n.env\n.maxxfactory/gc/\n.autopilot/gc/\n' > .gitignore && $G add -A && $G commit -q -m init
 git worktree add -q $HA/code/main-wt/proj -b maxxfactory/proj && git worktree add -q $HA/code/main-wt/proj-wt/T-1 -b maxxfactory/T-1 && git worktree add -q $HA/code/main-wt/proj-wt/T-0 -b maxxfactory/T-0
 cd $HA/code/main-wt/proj-wt/T-1 && echo work > t1.txt && $G add -A && $G commit -q -m t1 && echo dirty >> a.txt && mkdir -p node_modules && echo x > node_modules/dep.js
@@ -57,6 +59,7 @@ for mode in transfer checkout inputs state setup; do
     fi
     if [ "$mode" = transfer ]; then
         [ ! -e "$HB/code/main/.git" ] && echo 'no premature Git records'
+        echo '# server edit' >> "$HB/mf/bin/pipeline"
         mkdir -p "$BP/.maxxfactory/gc"; touch "$BP/.maxxfactory/gc/remote"
         (cd "$BP" && HOME="$HB" AUTOPILOT_HOST=far-box "$HB/mf/bin/state" host claim --force) > "$MV/claim.log" 2>&1
         grep -q 'incomplete transfer' "$MV/claim.log" && echo 'claim blocked'
@@ -84,6 +87,7 @@ if [ ! -e "$P/.maxxfactory/gc/remote" ] && [ -f "$P/.maxxfactory/gc/local" ] &&
     [ -f "$P/.autopilot/gc/old" ] && [ -f "$P-wt/T-1/.maxxfactory/gc/local" ]; then
     echo 'return archives private'
 fi
+grep -qx '# server edit' "$HB/mf/bin/pipeline" && echo 'server edit retained'
 echo "here: t1=$(git -C $P-wt/T-1 log --format=%s -1 2>&1) dirty=$(git -C $P-wt/T-1 status --porcelain 2>&1 | tr -d ' \n') main_ok=$(git -C $HA/code/main log --format=%s -1 2>&1)/$(git -C $HA/code/main status --porcelain | wc -l | tr -d ' ') built_dist=$(cat $P/dist/out.js 2>&1) deps=$(cat $P-wt/T-1/node_modules/dep.js 2>&1) host=$(python3 -c "import json;print(json.load(open('$P/.maxxfactory/state.json'))['run_host']['host'])" 2>&1) wtlist=$(git -C $P worktree list | grep -c "$HA")"
 [ -n "$VERBOSE" ] && { for f in transfer checkout inputs state setup claim; do tail -4 "$MV/$f.log"; done; echo ---fwd; tail -15 $MV/fwd.log; echo ---back; tail -15 $MV/back.log; }
 exit 0

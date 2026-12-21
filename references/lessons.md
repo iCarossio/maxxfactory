@@ -490,3 +490,11 @@ A new run took a long time to transfer. After an interruption, a branch and Git 
 The move ran repository-wide cleanup, then copied the recovery files that cleanup had just created. It released ownership before copying and ignored Git repair and setup failures.
 
 Moves now leave cleanup to the collector. They skip clean, merged ticket checkouts marked done and exclude current and legacy recovery storage in both directions. A pending marker outside the copy blocks startup. The move compares Git identity, index, working changes, state and live inputs, checks repair and setup, then transfers ownership. Retrying the same move verifies file checksums and finishes the handoff.
+
+## Actionable requests were buried in status or mixed with agent work (2026-12-21)
+
+A coordinator listed routine repairs, timing assumptions and runtime maintenance alongside a possible missing permission. Direct waits were scattered across ticket state, alerts and informal notes. Some reports omitted them entirely. A repeated runtime sync could also overwrite an edit on the execution host.
+
+The coordinator now investigates and handles safe technical choices itself. Independent review can challenge its choice. A new critical request needs evidence of the checks made and the reason a human must act. The shared action list groups direct dependencies, includes login actions and separates optional choices with defaults. It ignores inherited waits and tracker synchronization tasks. Unstructured old notes still require reconciliation before closure. A project update shows the current numbered list even when the ticket clock has finished.
+
+Setup, move and start protect local edits in a server runtime checkout and fast-forward published changes. Project-specific edits stay on that machine unless independently authorized for the shared runtime.

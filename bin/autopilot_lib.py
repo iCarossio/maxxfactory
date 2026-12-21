@@ -2410,15 +2410,108 @@ def open_owner_decisions(repo):
         return []
 
 
+def owner_requests(st):
+    """2026-12-21: only outstanding requests. A ticket-scoped request expires with its last open ticket."""
+    inflight, queue = open_tickets(st)
+    active = set(inflight) | set(queue)
+    for key, entry in (st.get('owner_actions') or {}).items():
+        tickets = entry.get('tickets') or []
+        if not tickets or active.intersection(tickets):
+            yield key, entry
+
+
+def human_wait(reason):
+    # Older coordinators also put external dependencies here to keep them out of the clock.
+    return not re.match(r'^\s*no owner action\b', reason, re.I)
+
+
+def direct_waits(st):
+    inflight, queue = open_tickets(st)
+    active = set(inflight) | set(queue)
+    direct = {t: str(r) for t, r in (st.get('owner_wait') or {}).items() if t in active}
+    for _, entry in owner_requests(st):
+        if entry['kind'] != 'optional':
+            for t in entry.get('tickets', []):
+                if t in active:
+                    direct.setdefault(t, entry['action'])
+    for t in st.get('blocked') or []:
+        if t in active:
+            direct.setdefault(t, 'blocked')
+    return direct
+
+
+def owner_actions(repo, st):
+    """2026-12-21: one item per action, independent of how many tickets depend on it.
+    Tracker sync, review churn and coordinator work are never human decisions.
+    """
+    optional, blockers = {}, {}
+
+    def add(items, text, ticket=None):
+        text = ' '.join(text.split())
+        if text:
+            tickets = items.setdefault(text, [])
+            if ticket and ticket not in tickets:
+                tickets.append(ticket)
+
+    inflight, queue = open_tickets(st)
+    open_ids = set(inflight) | set(queue)
+    for _, entry in owner_requests(st):
+        if entry['kind'] == 'optional':
+            add(optional, entry['action'] + ' (default: ' + entry['default'] + ')')
+        else:
+            add(blockers, entry['action'])
+            for ticket in entry.get('tickets', []):
+                if ticket in open_ids:
+                    add(blockers, entry['action'], ticket)
+    active = {m['id'] for m in st.get('milestones') or [] if 'id' in m}
+    active.update(x.get('id') for m in st.get('milestones') or [] for x in m.get('additions') or [])
+    for mid, proposal in (st.get('proposed_milestones') or {}).items():
+        if mid not in active:
+            add(optional, 'Approve or decline ' + (proposal.get('name') or mid) + ' (default: keep current scope)')
+    for t, reason in direct_waits(st).items():
+        if human_wait(reason):
+            add(blockers, reason if reason != 'blocked' else 'Review the recorded hold on ' + t, t)
+    # Free-form legacy notes include agent work and settled facts. Keep them in the
+    # closure check, but require reconciliation before presenting them as human tasks.
+    review = []
+    for line in open_owner_decisions(repo):
+        match = re.fullmatch(r'- \d{4}-\d{2}-\d{2} \| (?:OPEN|BLOCKER) \| (.+)', line)
+        if match and human_wait(match[1]):
+            add(blockers, match[1])
+        else:
+            review.append(line)
+    # Acknowledging a warning records notification. Only a verified login resolves it.
+    for alert in alerts(repo, include_acked=True):
+        if alert.get('kind') == 'login' and not alert.get('resolved_at'):
+            add(blockers, alert['message'])
+    return {'optional_decisions': list(optional), 'review_count': len(review),
+            'blockers': [text + (' (' + ', '.join(ts) + ')' if ts else '') for text, ts in blockers.items()]}
+
+
+def review_notice(actions):
+    if actions.get('review_count'):
+        return ('Coordinator review pending for %d legacy record(s) in owner-decisions.md. '
+                'Reconcile them before reporting.' % actions['review_count'])
+    return ''
+
+
+def action_lines(actions, progress=True):
+    counts, lines = [], []
+    for key, label in [('optional_decisions', 'Optional decision'), ('blockers', 'Blocker')]:
+        items = actions[key]
+        if items:
+            counts.append('%d %s%s' % (len(items), label.lower(), '' if len(items) == 1 else 's'))
+            lines.extend('%s %d: %s' % (label, i, text) for i, text in enumerate(items, 1))
+    if not counts:
+        return []
+    return [('Work in progress. ' if progress else '') + ' and '.join(counts) + ' waiting for you.'] + lines
+
+
 def owner_waits(st):
     """{ticket: what the owner must do} for every open ticket that cannot move without the owner: listed in
     state.json `owner_wait` ({ticket: reason}) or `blocked`, or queued behind such a ticket."""
-    inflight, queue = open_tickets(st)
-    open_set = set(inflight) | set(queue)
-    direct = {t: str(r) for t, r in (st.get('owner_wait') or {}).items() if t in open_set}
-    for t in st.get('blocked') or []:
-        if t in open_set:
-            direct.setdefault(t, 'blocked')
+    _, queue = open_tickets(st)
+    direct = direct_waits(st)
     out, blockers = dict(direct), st.get('blockers') or {}
     changed = True
     while changed:
@@ -2484,8 +2577,13 @@ def run_state(repo, st=None, procs=None):
     if ready and not live:
         stuck.append('%d ticket%s ready and not started (%s)' % (len(ready), '' if len(ready) == 1 else 's',
                                                                  ', '.join(ready[:5]) + (', ...' if len(ready) > 5 else '')))
+    external = [t for t, r in owner.items() if not human_wait(r)]
+    if external:
+        stuck.append('waiting on external work: ' + ', '.join(external))
     by_reason = {}
     for t, r in owner.items():
+        if t in external:
+            continue
         by_reason.setdefault(r, []).append(t)
     owner_txt = '; '.join('%s (%s)' % (r, ', '.join(ts)) for r, ts in by_reason.items())
     n_open = len(inflight) + len(queue)
@@ -2499,21 +2597,21 @@ def run_state(repo, st=None, procs=None):
         why = ', '.join(live[:6]) + (', ...' if len(live) > 6 else '')
         if stuck:
             why += ' | needs the coordinator: ' + '; '.join(stuck[:3])
-        if owner:
+        if owner_txt:
             why += ' | waiting on owner: ' + owner_txt
-    elif len(owner) == n_open:
+    elif len(owner) == n_open and not external:
         state = 'WAITING ON OWNER'
         why = owner_txt + '. Nothing else can run'
     elif stopped:
         state = 'STOPPED'
         why = '%d ticket%s ready, the pipeline is not running: /maxxfactory-run starts it, /maxxfactory-continue resumes it' % (
             len(ready), '' if len(ready) == 1 else 's')
-        if owner:
+        if owner_txt:
             why += ' | waiting on owner: ' + owner_txt
     else:
         state = 'STUCK'
         why = '; '.join(stuck[:4]) if stuck else 'tickets are left but none is in flight or ready: check `blockers`'
-        if owner:
+        if owner_txt:
             why += ' | waiting on owner: ' + owner_txt
     return {'state': state, 'why': why, 'live': live, 'owner': owner, 'stuck': stuck, 'ready': ready,
             'line': 'RUN: %s | %s' % (state, why)}

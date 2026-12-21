@@ -116,7 +116,9 @@ Every action the run takes outside the repo, or that the harness would otherwise
 | A2 | <e.g. switch DNS to the new host> | `mcp__cloudflare__execute` | <after A1 is verified on production> | <owner, date> |
 
 ## Open human decisions
-- <critical decision or required sign-off, why no safe default exists, recommended action, owner and affected tickets>
+- <critical decision or required sign-off, exact action, evidence already checked, why only the owner can act and affected tickets>
+
+Use `bin/decision request` for genuine human dependencies. Show `bin/decision actions` before each project update. Optional preferences carry a default and never hold the plan or current work.
 
 Resolve routine choices immediately and log material changes. Verify destination, readiness, CI, merge and publication grants during planning. Record the approved settings scope separately when needed.
 

@@ -13,6 +13,8 @@ You organize planning. Prefer a Tier 1 coordinating session that delegates the s
 
 ## 0. Phase model gate
 
+0a. Refresh `bin/decision actions` and use the owner-decision scan in `/maxxfactory-run`. Show the numbered list first. A proposed extension never holds approved work.
+
 Follow `references/model-phases.md` in the shared runtime repository: remain a Tier 1 coordinator and delegate drafting to Tier 0 with `bin/run-model run plan`, or check this planning session with `bin/phase-policy check --phase planning --model <current-model> --record`. Record the actual planner for independent adversarial reviews. Tier 1 planning or review needs explicit scoped owner approval. Before returning to implementation coordination, run the coordinate gate; a Tier 0 planning session must stop for a model switch or explicit Tier 0 coordination approval.
 
 ## Which lane (triage before anything else)

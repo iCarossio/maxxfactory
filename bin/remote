@@ -303,8 +303,7 @@ def cmd_setup(a):
     ssh(h, 'true', user=user)  # the run account answers with your keys
     ad, reg = lib.adapters(), lib.load_reg(warn=False)
     mf_rel = rel_home(lib.HOME)
-    print('== %s: maxxfactory -> ~/%s' % (h, mf_rel), flush=True)
-    rsync(lib.HOME, h, user, mf_rel)
+    sync_runtime(h, user)
     print('== %s: shell' % h, flush=True)
     copy_shell(h, user)
     prof = ('export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.opencode/bin:$PATH"\n'
@@ -454,9 +453,32 @@ def check_tools(st):
 
 
 def sync_runtime(h, user):
-    """This maxxfactory checkout copied over the one there (nothing deleted there)."""
-    print('== maxxfactory -> %s:~/%s' % (h, rel_home(lib.HOME)), flush=True)
-    rsync(lib.HOME, h, user, rel_home(lib.HOME))
+    """2026-12-21: preserve local runtime edits across setup, moves and starts.
+    Update an existing Git checkout by fast-forward, never by replacing its index.
+    """
+    rel = rel_home(lib.HOME)
+    print('== maxxfactory -> %s:~/%s' % (h, rel), flush=True)
+    dest = End.p(rel)
+    target = ssh(h, 'if [ -e %s/.git ]; then git -C %s rev-parse --verify HEAD; fi' % (dest, dest),
+                 user=user, capture=True).stdout.strip()
+    protect = []
+    if target:
+        here = lib.git(lib.HOME, 'rev-parse', '--verify', 'HEAD')
+        commit = here.stdout.strip()
+        if here.returncode or not re.fullmatch('[0-9a-f]{40,64}', target):
+            die('cannot verify runtime revisions. Preserve the server checkout')
+        if target != commit:
+            if lib.git(lib.HOME, 'merge-base', '--is-ancestor', target, commit).returncode:
+                die('server runtime has independent commits. Reconcile the runtime before syncing')
+            ssh(h, 'cd %s && git fetch --no-tags origin %s && git merge --ff-only %s' %
+                (dest, commit, commit), user=user)
+        changes = ssh(h, 'cd %s && git diff --no-renames --name-only -z HEAD && git ls-files --others --exclude-standard -z' %
+                      dest, user=user, capture=True).stdout
+        protect = ['/' + name for name in changes.split('\0') if name]
+        if protect:
+            print('   keeping local server edits: ' + ', '.join(protect[:8]))
+        protect.append('/.git')
+    rsync(lib.HOME, h, user, rel, exclude=protect)
 
 
 def runtime_drift(h, user):

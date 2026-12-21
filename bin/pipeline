@@ -6,7 +6,7 @@ unblocked tickets). Otherwise it never pushes, never touches the shared stack (D
 checkout) and never starts a live gate: it only runs model rounds through run-model, the project checks in the
 ticket's worktree, and bin/review.
 
-2026-12-21: status reports owner waits in the verdict once. DONE ends the ticket wait and starts
+2026-12-21: status shows every numbered owner action after the verdict and any disk hold. DONE ends the ticket wait and starts
 session verification. Continue through delivery, checks and bin/gate session --confirmed.
 
   pipeline run [--interval S] [--once]           # the loop; start it under bin/bgrun (one `tick` line per pass)
@@ -1750,7 +1750,7 @@ def detail(t, v):
 def cmd_status():
     st = lib.load_state(M)
     inf = st.get('inflight', {})
-    p = subprocess.run([tool('eta')], cwd=M, env=env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    p = subprocess.run([tool('eta'), '--no-actions'], cwd=M, env=env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     eta = p.stdout.splitlines()
     # The verdict first, on its own: RUNNING, DONE, STUCK or WAITING ON OWNER is the one thing the owner must never
     # have to work out from the bars.
@@ -1760,6 +1760,11 @@ def cmd_status():
     h = space_hold()
     if h:
         print(h['line'])
+    actions = lib.owner_actions(M, st)
+    panel = lib.action_lines(actions)
+    if lib.review_notice(actions):
+        panel.append(lib.review_notice(actions))
+    print('\n'.join(panel) if panel else 'Nothing waiting for you.')
     for x in slow_lines(st, cfg(st)):
         print(x)
     print()

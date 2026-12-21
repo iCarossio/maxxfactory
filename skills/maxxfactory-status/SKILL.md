@@ -1,6 +1,6 @@
 ---
 name: maxxfactory-status
-description: Show every model configured in the maxxfactory roster with its subscription and the share of quota already consumed, per window (short-term 5h/session, weekly, monthly) and when each window resets, for every supported harness (Claude Code, Codex, pi, opencode, Grok, Antigravity, Vibe). Use when the user asks "/maxxfactory-status", "which models are configured", "how much quota is used per model", "when does it reset", "what subscription is each model on".
+description: Show current project owner actions on request. Show every model configured in the maxxfactory roster with its subscription and the share of quota already consumed, per window (short-term 5h/session, weekly, monthly) and when each window resets, for every supported harness (Claude Code, Codex, pi, opencode, Grok, Antigravity, Vibe). Use when the user asks "/maxxfactory-status", "which models are configured", "how much quota is used per model", "when does it reset", "what subscription is each model on".
 ---
 
 # Autopilot: status
@@ -16,6 +16,8 @@ description: Show every model configured in the maxxfactory roster with its subs
 Accounts of the same CLI and models of the same account share their windows (every OpenCode Go model reads the same allowance; Claude has per-family weekly windows, shown under `also:`).
 
 ## How to report
+
+For a project, first run `bin/decision actions` on its execution host and apply the owner-decision scan in `/maxxfactory-run`. Give the numbered lines before the quota table. If the owner only asks what needs their attention, give the actions directly and skip the quota probes.
 
 For a VPS request include the SSH attach command from `bin/remote link` as in `/maxxfactory-continue` step 0.
 

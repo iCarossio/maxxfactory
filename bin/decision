@@ -6,6 +6,10 @@ No decision stays unsourced: `add` refuses an entry without a known source kind 
 
   decision add --change "<before -> after>" --source <kind>:<reference> --by <owner name | roster key>
                [--why "<one sentence>"] [--affects "K1, PM-3, ENG-12"] [--linear pending|pre-linear|<url>]
+  decision actions [--json]              # current numbered choices and blockers, even before PLAN.md exists
+  decision request KEY --kind access|approval|judgment|optional --action TEXT --checked EVIDENCE --why REASON
+               [--ticket ID ...] [--default TEXT]  # optional choices require a default, never hold tickets
+  decision resolve KEY                    # after verifying the result and logging any material change
   decision list                          # every entry
   decision pending                       # entries not yet mirrored in Linear (exit 1 if any)
   decision synced <D-n> <url>            # mark an entry mirrored in Linear (comment / project update / issue url)
@@ -140,6 +144,72 @@ def cmd_synced(a, path):
     write(path, '\n'.join(out) + '\n'); print('ok')
 
 
+def request(a, repo):
+    """2026-12-21: the coordinator must check authority and alternatives before escalating."""
+    if not os.path.isfile(lib.state_path(repo)):
+        sys.exit('decision: initialize the project state first')
+    def edit(st):
+        why = lib.run_host_problem(repo, st)
+        if why:
+            sys.exit('decision: ' + why)
+        requests = st.setdefault('owner_actions', {})
+        if a.cmd == 'resolve':
+            if a.key not in requests:
+                sys.exit('decision: unknown request ' + a.key)
+            old = requests.pop(a.key)
+            waits = st.get('owner_wait') or {}
+            for ticket in old.get('mirrored', []):
+                if waits.get(ticket) != old['action']:
+                    continue
+                del waits[ticket]
+                for other in requests.values():
+                    if ticket in other.get('tickets', []) and other['kind'] != 'optional':
+                        waits[ticket] = other['action']
+                        other.setdefault('mirrored', []).append(ticket)
+                        break
+            return
+        if not all(v.strip() for v in (a.key, a.action, a.why, a.checked)):
+            sys.exit('decision: give the action, checks already made and why only the owner can act')
+        if a.kind == 'optional' and (not (a.default or '').strip() or a.ticket):
+            sys.exit('decision: an optional choice needs a default and cannot hold a ticket')
+        if a.kind != 'optional' and a.default is not None:
+            sys.exit('decision: take an authorized default yourself. A blocker has no safe default')
+        if not lib.human_wait(a.action):
+            sys.exit('decision: handle external dependencies yourself')
+        if a.key in requests:
+            sys.exit('decision: request already recorded. Resolve it before replacing it')
+        inflight, queue = lib.open_tickets(st)
+        for t in a.ticket:
+            if t not in inflight and t not in queue:
+                sys.exit('decision: no open ticket ' + t)
+        requests[a.key] = {'kind': a.kind, 'action': a.action.strip(), 'why': a.why.strip(),
+                           'checked': a.checked.strip(), 'default': a.default, 'tickets': a.ticket,
+                           'at': lib.now().isoformat()}
+        # An already-running clock still reads owner_wait. Never replace an unrelated hold.
+        for ticket in a.ticket:
+            waits = st.setdefault('owner_wait', {})
+            if ticket not in waits:
+                waits[ticket] = requests[a.key]['action']
+                requests[a.key].setdefault('mirrored', []).append(ticket)
+    lib.update_state(repo, edit)
+
+
+def show_actions(repo, as_json):
+    st = lib.load_state(repo)
+    if lib.run_host_problem(repo, st):
+        sys.exit('decision: read actions on the machine that owns the run')
+    actions = lib.owner_actions(repo, st)
+    lines = lib.action_lines(actions)
+    if lib.review_notice(actions):
+        lines.append(lib.review_notice(actions))
+    if not lines:
+        lines = ['Nothing waiting for you.']
+    if as_json:
+        print(json.dumps(dict(actions, summary=lines[0], requests=dict(lib.owner_requests(st)))))
+    else:
+        print('\n'.join(lines))
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'): print(__doc__); sys.exit(0 if len(sys.argv) > 1 else 1)
     p = argparse.ArgumentParser(prog='decision'); sub = p.add_subparsers(dest='cmd')
@@ -148,8 +218,23 @@ def main():
     ad.add_argument('--linear')
     sub.add_parser('list'); sub.add_parser('pending'); sub.add_parser('check')
     sy = sub.add_parser('synced'); sy.add_argument('id'); sy.add_argument('url')
+    sub.add_parser('actions').add_argument('--json', action='store_true')
+    req = sub.add_parser('request')
+    req.add_argument('key')
+    req.add_argument('--kind', required=True, choices=['access', 'approval', 'judgment', 'optional'])
+    for flag in ('--action', '--checked', '--why'):
+        req.add_argument(flag, required=True)
+    req.add_argument('--ticket', action='append', default=[])
+    req.add_argument('--default')
+    sub.add_parser('resolve').add_argument('key')
     a = p.parse_args()
-    repo = repo_dir(); path = plan_path(repo)
+    repo = repo_dir()
+    if a.cmd == 'actions':
+        return show_actions(repo, a.json)
+    if a.cmd in ('request', 'resolve'):
+        request(a, repo)
+        return show_actions(repo, False)
+    path = plan_path(repo)
     if a.cmd == 'add': cmd_add(a, repo, path)
     elif a.cmd == 'list': cmd_list(repo, path)
     elif a.cmd in ('pending', 'check'): sys.exit(1 if cmd_list(repo, path, only_pending=True) else 0)

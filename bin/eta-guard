@@ -12,7 +12,9 @@ Why (2026-11-29): the rule "every update shows the bars and the ETA" was prose i
 session dropped it for whole stretches, so the owner had to ask for the date. Prose is lost at the first compaction;
 a hook is not.
 
-2026-12-21: a recorded execution coordinator also gets one continuation when it stops during
+2026-12-21: require the current numbered owner actions, even when only a human can proceed.
+The list is status and never authorizes extra notification or waiting on an optional answer.
+A recorded execution coordinator also gets one continuation when it stops during
 work or after the final ticket without a closure statement. A named external blocker, explicit pause
 or handoff lets it stop. Workers and stop-hook continuations stay exempt. This offline reminder
 never certifies delivery. Only gate session --confirmed can authorize a completion statement.
@@ -148,6 +150,29 @@ def hook():
         return 0
     st = lib.load_state(repo)
     msg = str(ev.get('last_assistant_message') or '')
+    panel, review = [], ''
+    on_host = not lib.run_host_problem(repo, st)
+    if on_host:
+        closed = 'Work complete. You can safely close this session.' in msg
+        actions = lib.owner_actions(repo, st)
+        panel = lib.action_lines(actions, progress=not closed)
+        review = lib.review_notice(actions)
+        if review:
+            sys.stderr.write(review + '\n')
+    visible = [line.strip().replace('**', '') for line in msg.splitlines() if line.strip() and not line.startswith('```')]
+    expected = [line.replace('**', '') for line in panel]
+    missing_actions = bool(panel and visible[:len(panel)] != expected)
+    # Reject stale or invented requests even if the rest of the report looks complete.
+    extra = on_host and any(re.match(r'^(?:Optional decision \d+|Blocker \d+|DECISION NEEDED|ASK OWNER):', line, re.I)
+                            for line in visible[len(panel):])
+    if extra:
+        sys.stderr.write('Remove unrecorded asks. Handle routine decisions yourself, challenge uncertain ones with an '
+                         'eligible reviewer, and check existing grants. Use bin/decision request only when human action '
+                         'remains necessary. Refresh bin/decision actions.\n')
+    if missing_actions:
+        sys.stderr.write('Start the update with the current owner actions. Keep working on independent tasks. '
+                         'Do not ask again or wait on optional choices.\n' + '\n'.join(panel) + '\n')
+    needs_revision = missing_actions or extra or bool(review)
     resume = continuation(repo, st, ev, msg)
     if resume:
         sys.stderr.write(resume + ' If no authorized path remains, name the specific external blocker. '
@@ -155,17 +180,17 @@ def hook():
         return 2
     inflight, queue = lib.open_tickets(st)
     if not (inflight or queue) or not (inflight or lib.clock_alive(repo)):
-        return 0
+        return 2 if needs_revision else 0
     missing = missing_milestones(msg, repo) if has_eta(msg) else None
     # 2026-11-29: every message of a run also proposes what would make it faster (or says that nothing was found).
     silent = missing == [] and not re.search(r'optimi[sz]ation|ACCELERATE', str(msg or ''), re.I)
     if missing == [] and not silent:
-        return 0
-    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta')], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
+        return 2 if needs_revision else 0
+    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta'), '--no-actions'], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
                        capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
     lines = [x for x in p.stdout.splitlines() if x.strip() and not x.startswith('ASK OWNER: ')]
     if p.returncode or not lines:
-        return 0
+        return 2 if needs_revision else 0
     what = ('proposes no optimization: add a section "Optimizations" that says what you do about each ACCELERATE line '
             'below, plus what you see yourself (lanes, order, parallel starts, scope), or that you checked and found none'
             if silent else 'shows no ETA' if missing is None else

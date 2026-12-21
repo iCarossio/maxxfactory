@@ -184,7 +184,7 @@ def prompt_text(repo, st, carried, notes, linear):
                  'session closes: read their logs in `.maxxfactory/out/`, or start them again under `bin/bgrun`.' % ', '.join(jobs))
     L.append('')
     L.append('```')
-    L.append(status or rs['line'])
+    L.append(status or '\n'.join([rs['line']] + lib.action_lines(lib.owner_actions(repo, st))))
     L.append('```')
     L.append('')
     L.append('## Carried over (known only to the previous coordinator)')
@@ -196,17 +196,9 @@ def prompt_text(repo, st, carried, notes, linear):
     for n in notes:
         L.append('- %s' % n)
     L.append('')
-    asks = lib.open_owner_decisions(repo)
-    waits = rs.get('owner') or {}
-    if asks or waits:
-        L.append('## Open with the owner')
-        L.append('')
-        L += ['- %s' % l.lstrip('- ') for l in asks]
-        by = {}
-        for t, r in waits.items():
-            by.setdefault(r, []).append(t)
-        L += ['- waits on the owner: %s (%s)' % (r, ', '.join(ts)) for r, ts in by.items()]
-        L.append('')
+    # Status already includes the numbered snapshot. A resumed coordinator refreshes it.
+    L.append('Read `bin/decision actions` for current owner actions. Reconcile stale entries before reporting.')
+    L.append('')
     al = lib.alerts(repo)
     if al:
         L.append('## Alerts the owner has not been told about')

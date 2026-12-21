@@ -23,7 +23,7 @@ Goal: a roster at `~/.config/maxxfactory/models.json` (`$AUTOPILOT_CONFIG_DIR` o
 
 ## Steps
 
-0. **Batch setup.** Inventory the machine, existing grants and accounts before asking. Combine essential logins, subscription facts and settings consent in one request. Use documented defaults for routine choices. Treat optional setup as informational and skip it unless requested. Follow the owner-decision scan in `/maxxfactory-run`.
+0. **Batch setup.** Use the owner-decision scan and numbered list in `/maxxfactory-run`. If a project exists, refresh `bin/decision actions` on its execution host. Inventory the machine, existing grants and accounts before asking. Combine essential logins, subscription facts and settings consent in one request. Use documented defaults for routine choices. Treat optional setup as informational and skip it unless requested. Follow the owner-decision scan in `/maxxfactory-run`.
 
 0a. **Model phases.** Establish Tier 0 planning/review and Tier 1 coordination as defaults (`references/model-phases.md` in the shared runtime repository). Report this session’s actual tier; setup is not permission to keep an expensive planning model for execution. At each planning/run entry use `bin/phase-policy check` for that phase. Include `bin/phase-policy install` when runtime hooks are authorized. A different phase tier needs explicit project/session/model approval, never standing technical auto-approval.
 

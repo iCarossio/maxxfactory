@@ -39,7 +39,8 @@ otherwise the ETA reads `done`, `no ETA: stuck` or `no ETA: waiting on owner`. T
 every date and counted as `(+N waiting on owner)`. A ticket in flight outside the clock (stage hold, plan, ...) with no
 `est` makes the date a guess, printed `ETA ~... (±N, guess)`, and a REPLAN line names the ticket.
 
-  eta [-v] [--json] [--from-mcp FILE]
+  eta [-v] [--json] [--from-mcp FILE] [--no-actions]
+                       --no-actions: omit the numbered list in text when the caller already renders it
                        --json: one JSON object (overall + per milestone + replan + alerts) instead of the text lines
                        --from-mcp: schedule from a Linear MCP snapshot instead of the stale queue in state.json.
                        FILE is a list_issues result ({"issues": [...], "hasNextPage": false}) or a bare list.
@@ -67,7 +68,7 @@ on the direct, express and full lanes (state.json `lanes`).
 ACCELERATE lines (after the REPLAN lines) name what would shorten the run now, each with its command: automation
 left off (auto_merge, auto_start, stacked starts), approved tickets not merged, tickets held outside the clock,
 tickets past round 5, and ready tickets not started, the ones with most work behind them first. `ASK OWNER:` lines
-list direct owner waits only. Since 2026-12-21, schedule drift and long reviews are for the coordinator
+list direct owner waits only. The numbered owner_actions list includes every open action, even after DONE. Since 2026-12-21, schedule drift and long reviews are for the coordinator
 to resolve within the approved scope. A repeated wait is status, never a request to ask again.
 Proposed milestones (state.json `proposed_milestones`, set by `bin/milestone add` before approval) are added on a
 what-if schedule and printed with "(proposed) ... (awaiting approval)"; such a reading writes no history and no slip.
@@ -298,6 +299,10 @@ def find_repo():
     sys.exit('eta: no .maxxfactory/state.json found (set AUTOPILOT_REPO)')
 
 
+if sys.argv[1:] in (['-h'], ['--help']):
+    print(__doc__)
+    sys.exit(0)
+
 M = find_repo()
 S = json.load(open(os.environ.get('ETA_STATE') or lib.pdir(M, 'state.json')))
 S_REAL = S  # the state on disk: the RUN verdict never reads a what-if schedule
@@ -350,9 +355,11 @@ WHAT_IF = bool(os.environ.get('ETA_STATE'))
 RUN = None if WHAT_IF else lib.run_state(M, S if WITH_MCP else S_REAL)
 # Tickets only the owner can unblock (state.json `owner_wait`, `blocked`, and what is queued behind them) are never
 # scheduled: a date for work that waits on a human is a lie, and it kept an ETA alive on a run nobody could finish.
-owner = lib.owner_waits(S)
-sched_inflight = [t for t in inflight if t not in owner]
-sched_queue = [t for t in queue if t not in owner]
+waits = lib.owner_waits(S)
+owner = {t: r for t, r in waits.items() if lib.human_wait(r)}
+actions = lib.owner_actions(M, S_REAL) if not WHAT_IF else {'optional_decisions': [], 'blockers': []}
+sched_inflight = [t for t in inflight if t not in waits]
+sched_queue = [t for t in queue if t not in waits]
 
 # Measured fallback: minutes of wall time per size unit on one lane, over the recent active window.
 log = subprocess.run(['git', '-C', M, 'log', '--format=%ct %s', S['branch']], capture_output=True, text=True).stdout
@@ -647,8 +654,8 @@ if not WHAT_IF and not WITH_MCP and (inflight or queue):
         accelerate.append(f"{len(ready)} ready and not started, most work behind them first: "
                           + ', '.join('%s (%d behind)' % (t, len(reach(t))) for t in ready[:6])
                           + ": start them in that order (bin/pipeline wt + start, or pipeline.auto_start)")
-    for t, why in list(owner.items())[:8]:
-        if t in (S.get('owner_wait') or {}) or t in (S.get('blocked') or []):
+    for t, why in lib.direct_waits(S).items():
+        if lib.human_wait(why):
             ask_owner.append(f"{t} waits on you: {why}")
 
 
@@ -713,7 +720,7 @@ if milestones:
         elif open_:
             when = eta_text(m_at, m_end, n_own, mid in proposed_ids)
         else:
-            when = 'waiting on owner'
+            when = 'waiting on owner' if n_own else 'no ETA: external dependency'
         rows.append({'id': mid, 'name': name, 'linear_id': lid, 'pct': round(pct, 4), 'total': len(items), 'done': len(d),
                      'inflight': len(f), 'todo': len(q), 'status': 'open' if f or q else 'done',
                      'minutes': round(m_end), 'spread_min': spread(m_end) if open_ else 0,
@@ -737,7 +744,7 @@ if '--json' in sys.argv:
            'todo': len(queue), 'milestones': [dict(r, end=r['end'] and r['end'].isoformat()) for r in rows],
            'replan': replan, 'accelerate': accelerate, 'ask_owner': ask_owner, 'when': overall_when,
            'schedule_end': SCHED_END.isoformat(), 'slip_rate': round(SLIP_RATE, 3), 'converging': CONVERGING, 'run': RUN and {k: RUN[k] for k in ('state', 'why', 'line')},
-           'owner_wait': owner}
+           'owner_wait': owner, 'owner_actions': actions}
     if WITH_MCP:
         out['mcp'] = MCP_NOTE
     print(json.dumps(out, indent=1))
@@ -750,6 +757,9 @@ for x in spotlight:
     print(x)
 if RUN:
     print(RUN['line'])
+    if '--no-actions' not in sys.argv:
+        for line in lib.action_lines(actions):
+            print(line)
     # The ticket clock and delivery are separate. Status stays offline (2026-12-19).
     if RUN['state'] == 'DONE':
         print('DELIVERY: verify with bin/gate delivery before closing the project')

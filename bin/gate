@@ -440,7 +440,7 @@ def session_status(confirmed):
             if line.startswith('BLOCK '):
                 print(line)
         return 1 if p.returncode == 1 else 2, 'Resolve the gaps from bin/handoff check.'
-    if lib.open_owner_decisions(repo):
+    if lib.open_owner_decisions(repo) or any(entry['kind'] != 'optional' for _, entry in lib.owner_requests(st)):
         return 1, 'Owner decisions remain open. Reconcile with the decision log and clear settled items.'
     if lib.clock_alive(repo, strict=True):
         return 1, 'The pipeline clock is still running. Stop the finished clock and recheck.'
@@ -460,6 +460,10 @@ def main(a):
             if a[1:] not in ([], ['--confirmed']):
                 raise ValueError('usage: gate session [--confirmed]')
             rc, reason = session_status(bool(a[1:]))
+            repo = lib.find_repo(required=False)
+            if repo and not lib.run_host_problem(repo):
+                for line in lib.action_lines(lib.owner_actions(repo, lib.load_state(repo)), progress=False):
+                    print(line)
         except (ValueError, TypeError, AttributeError, OverflowError, OSError, subprocess.TimeoutExpired) as exc:
             rc, reason = 2, 'Cannot verify session safety: %s' % exc
         print(('' if rc == 0 else 'Work in progress. ') + reason)
