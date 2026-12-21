@@ -1,9 +1,9 @@
 ---
 name: maxxfactory-handoff
-description: Hand a running autopilot project over to another coordinator session (another session, account, harness or model) without losing anything. Puts the run in a state the next coordinator can take without asking a question (decisions synced, approvals merged, branch pushed, nothing in progress in git, every ticket held by hand, in triage or stuck either settled or written down, no stray worktree), posts the Linear handoff comment, then prints the handoff prompt to paste into the next session and saves it in .maxxfactory/handoff.md. The pipeline keeps running meanwhile. Use when the user says "/maxxfactory-handoff", "hand off the run", "handoff prompt", "pass this to another session / master / coordinator", "I am switching session, account or model", or when this session is about to run out of context or quota.
+description: Hand a running MaxxFactory project over to another coordinator session (another session, account, harness or model) without losing anything. Puts the run in a state the next coordinator can take without asking a question (decisions synced, approvals merged, branch pushed, nothing in progress in git, every ticket held by hand, in triage or stuck either settled or written down, no stray worktree), posts the Linear handoff comment, then prints the handoff prompt to paste into the next session and saves it in .maxxfactory/handoff.md. The pipeline keeps running meanwhile. Use when the user says "/maxxfactory-handoff", "hand off the run", "handoff prompt", "pass this to another session / master / coordinator", "I am switching session, account or model", or when this session is about to run out of context or quota.
 ---
 
-# Autopilot: handoff
+# MaxxFactory: handoff
 
 **Caveman, always.** Your first action, before any other tool call: invoke the `caveman` skill (`/caveman`), and keep it for the whole session. Every Agent-tool prompt you write starts with "Invoke the `caveman` skill first and answer terse." Persisted text stays plain prose: the handoff prompt, the Linear comment and every `--carry` text are written for a reader with no context.
 

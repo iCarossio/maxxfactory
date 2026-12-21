@@ -10,8 +10,8 @@ Each KPI is measurable at the deadline with the command or number in the "How me
 
 | # | KPI | Target | How measured (command / query / count) | Owner |
 |---|---|---|---|---|
-| K1 | <e.g. parity with the old site> | <e.g. 100% of 420 pages pass the visual diff> | `npm run parity -- --all` -> 0 failures | autopilot |
-| K2 | <e.g. performance> | <p95 < 200 ms on /api/search> | `k6 run perf/search.js` | autopilot |
+| K1 | <e.g. parity with the old site> | <e.g. 100% of 420 pages pass the visual diff> | `npm run parity -- --all` -> 0 failures | maxxfactory |
+| K2 | <e.g. performance> | <p95 < 200 ms on /api/search> | `k6 run perf/search.js` | maxxfactory |
 | K3 | <e.g. delivery> | <all P1 tickets Done by date> | Linear project view | owner |
 
 ## Design bar

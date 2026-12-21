@@ -1,7 +1,7 @@
 #!/bin/bash
 # rebase-wt <worktree> [branch] : bring a worktree's ticket work onto the current project branch head.
 # branch: the project branch (default: the branch of the main checkout, the first entry of `git worktree list`).
-# - the uncommitted work (untracked files included) is committed on the ticket branch as `autopilot-wip ...`, every
+# - the uncommitted work (untracked files included) is committed on the ticket branch as `maxxfactory-wip ...`, every
 #   ticket commit is rebased onto the project branch (a plain fast-forward when the ticket has none), then the wip
 #   commit is turned back into uncommitted work.
 #   On a conflict the rebase is LEFT IN PROGRESS so that a merge round can resolve it (`git add`,
@@ -19,15 +19,23 @@
 # On conflicts it prints `CONFLICT ...` and the files and exits 3.
 set -e
 W=$1; [ -d "$W" ] || { echo "rebase-wt: no such worktree $W"; exit 1; }
+MF_RUNTIME_BIN="$(cd "$(dirname "$0")" && pwd)"
 cd "$W"
 GITDIR=$(git rev-parse --git-common-dir)
-LOCK="$GITDIR/autopilot-rebase.lock"
+LOCK="$GITDIR/maxxfactory-rebase.lock"
 for i in $(seq 1 600); do mkdir "$LOCK" 2>/dev/null && break; sleep 1; [ "$i" = 600 ] && { echo "rebase-wt: lock held for 10 min: $LOCK"; exit 1; }; done
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT
 # The first entry of `git worktree list` is the main checkout, which sits on the project branch.
 # Prefer the project branch recorded in state.json (main checkout = parent of the common git dir): the project may
 # live in a secondary worktree.
-STATE_BRANCH=$(r=${AUTOPILOT_REPO:-}; [ -z "$r" ] && r=$(dirname "$(cd "$GITDIR" && pwd)"); f="$r/.maxxfactory/state.json"; [ -f "$f" ] || f="$r/.autopilot/state.json"; [ -f "$f" ] && python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('branch',''))" "$f" 2>/dev/null || true)
+STATE_BRANCH=$(python3 - "$MF_RUNTIME_BIN" "$GITDIR" <<'PY_BRANCH'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import maxxfactory_lib as lib
+root = os.environ.get('MAXXFACTORY_REPO') or os.path.dirname(os.path.realpath(sys.argv[2]))
+print(lib.load_state(root).get('branch', ''))
+PY_BRANCH
+)
 BRANCH=${2:-${STATE_BRANCH:-$(git worktree list --porcelain | awk '/^branch /{print $2; exit}' | sed 's#refs/heads/##')}}
 TAG="rebase-wt-$(basename "$W")-$$-$(date +%s)"
 unmerged() { git diff --name-only --diff-filter=U; }
@@ -36,9 +44,9 @@ if in_rebase; then
   echo "CONFLICT (a rebase onto $BRANCH is in progress in $W: resolve, git add, GIT_EDITOR=true git rebase --continue)"; unmerged; exit 3
 fi
 if [ -n "$(unmerged)" ]; then echo "CONFLICT (unresolved files in $W: resolve them, then git add them)"; unmerged; exit 3; fi
-WIP="autopilot-wip $TAG"
+WIP="maxxfactory-wip $TAG"
 if [ -n "$(git status --porcelain)" ]; then
-  ID=(); git config user.email >/dev/null || ID=(-c user.name=autopilot -c user.email=autopilot@localhost)
+  ID=(); git config user.email >/dev/null || ID=(-c user.name=maxxfactory -c user.email=maxxfactory@localhost)
   git add -A; git "${ID[@]}" commit -q --no-verify -m "$WIP"
 fi
 STACK=""

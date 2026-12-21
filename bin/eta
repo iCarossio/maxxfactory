@@ -77,7 +77,7 @@ ETA_STATE=<file> reads that state instead (a what-if schedule: `bin/milestone ad
 import datetime as dt, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 IDENT = re.compile(r'^[A-Z][A-Z0-9]*-\d+[a-z]?\d?$')
 
@@ -289,14 +289,14 @@ def apply_mcp(S, doc):
 
 
 def find_repo():
-    if os.environ.get('AUTOPILOT_REPO'):
-        return os.environ['AUTOPILOT_REPO']
+    if os.environ.get('MAXXFACTORY_REPO'):
+        return os.environ['MAXXFACTORY_REPO']
     d = os.getcwd()
     while d != '/':
         if os.path.exists(lib.pdir(d, 'state.json')):
             return d
         d = os.path.dirname(d)
-    sys.exit('eta: no .maxxfactory/state.json found (set AUTOPILOT_REPO)')
+    sys.exit('eta: no .maxxfactory/state.json found (set MAXXFACTORY_REPO)')
 
 
 if sys.argv[1:] in (['-h'], ['--help']):
@@ -315,7 +315,7 @@ if S.get('proposed_milestones') and not os.environ.get('ETA_STATE'):
         _wi = _f.name
     _r = subprocess.run([os.path.join(os.path.dirname(os.path.realpath(__file__)), 'milestone'), 'whatif', '--out', _wi],
                         cwd=M, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                        env=dict(os.environ, AUTOPILOT_REPO=M))
+                        env=dict(os.environ, MAXXFACTORY_REPO=M))
     if _r.returncode == 0:
         S = json.load(open(_wi))
         WITH_PROPOSALS = True

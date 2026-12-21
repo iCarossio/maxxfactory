@@ -15,14 +15,14 @@ concurrently (implementers, implementer_ids). Never edit state.json with a plain
   state host claim [--force]              # take the run for this machine; --force only once the other machine runs nothing
   state host release <MACHINE>            # hand the run to another machine (bin/remote move does it): refused
                                           # while the pipeline or a bgrun job of this project runs here
-  state migrate                           # move a project started before 2026-11-23 from .autopilot/ to .maxxfactory/
-                                          # (.autopilot is left as a link); refused while the pipeline or a bgrun job runs
-Repo: nearest .maxxfactory/state.json above the current directory, or $AUTOPILOT_REPO.
+  state migrate                           # move earlier run state into .maxxfactory/ and retain a link
+                                          # refused while the pipeline or a background job runs
+Repo: nearest .maxxfactory/state.json above the current directory, or $MAXXFACTORY_REPO.
 """
 import json, os, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 
 def walk(st, dotted, create=False):

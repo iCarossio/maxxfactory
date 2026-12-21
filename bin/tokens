@@ -16,14 +16,14 @@ glyphs; claude, opencode, ... have their own hues). The total on the period, and
 
 Sources: the `tokens` spec of each adapter (harnesses/<cli>.json): codex_sessions, claude_projects, opencode_db,
 pi_sessions, grok_sessions, agy_brain, gemini_chats, or none (the CLI keeps no local count: the report says so). Nothing is run,
-no quota is spent. Parsed files are cached in $AUTOPILOT_CONFIG_DIR/tokens-cache.json by size and mtime.
+no quota is spent. Parsed files are cached in $MAXXFACTORY_CONFIG_DIR/tokens-cache.json by size and mtime.
 Numbers: input = everything sent (cached included), cached = the part served from the prompt cache, output =
 everything generated (reasoning included), total = input + output. They are what the CLI logged, not an invoice.
 """
 import datetime as dt, glob, html, json, os, re, sqlite3, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 CACHE = os.path.join(lib.CONFIG_DIR, 'tokens-cache.json')
 # One hue per harness, in a fixed order (never cycled): the first eight slots of the validated categorical palette.

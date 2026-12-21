@@ -39,13 +39,13 @@ failed step (rerun resumes).
 import argparse, datetime as dt, importlib.machinery, importlib.util, json, os, re, subprocess, sys, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 BIN = lib.HERE
 IDENT = re.compile(r'^[A-Z][A-Z0-9]*-\d+$')
 LABEL = 'idea'
 HEAD = '## Idea backlog (unscheduled)'
-INTRO = ('Ideas collected from the owner. Not in the autopilot queue and not in any ETA. One or several become a '
+INTRO = ('Ideas collected from the owner. Not in the MaxxFactory queue and not in any ETA. One or several become a '
          'milestone through `/maxxfactory-idea promote` then `bin/milestone add` (pre-mortem and adversarial review) when '
          'the owner schedules them. Linear: milestone "{name}", label `idea`, state Backlog.')
 TODO = 'TODO'
@@ -56,7 +56,7 @@ def die(msg, code=1):
 
 
 def env(repo):
-    e = dict(os.environ, AUTOPILOT_REPO=repo)
+    e = dict(os.environ, MAXXFACTORY_REPO=repo)
     key_file = lib.load_state(repo).get('linear_key_file')
     if not e.get('LINEAR_API_KEY') and key_file and os.path.exists(os.path.expanduser(key_file)):
         e['LINEAR_API_KEY'] = open(os.path.expanduser(key_file)).read().strip()
@@ -93,7 +93,7 @@ def cell(s):
 
 
 def plan_path(repo):
-    p = os.environ.get('AUTOPILOT_PLAN') or os.path.join(repo, 'PLAN.md')
+    p = os.environ.get('MAXXFACTORY_PLAN') or os.path.join(repo, 'PLAN.md')
     if not os.path.exists(p): die(f'{p} not found: the idea backlog and its decision go there')
     return p
 
@@ -177,7 +177,7 @@ def ensure_home(repo, st, lin, ck):
 
 def describe(words, note, related, today):
     quote = '\n'.join('> ' + l if l.strip() else '>' for l in words.strip().splitlines())
-    parts = [f'Owner idea ({today}), not scheduled: not in the autopilot queue and in no ETA.', '', quote]
+    parts = [f'Owner idea ({today}), not scheduled: not in the MaxxFactory queue and in no ETA.', '', quote]
     if note: parts += ['', note.strip()]
     if related: parts += ['', 'Related: ' + ', '.join(related)]
     parts += ['', 'Promote with `/maxxfactory-idea promote` (writes a `bin/milestone add` spec: pre-mortem and adversarial '

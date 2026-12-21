@@ -7,7 +7,7 @@ import json
 import os
 import shlex
 
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 
 def identity(reg, name):
@@ -22,7 +22,7 @@ def identity(reg, name):
 
 
 def session_id():
-    value = (os.getenv('AUTOPILOT_SESSION_ID') or os.getenv('CLAUDE_SESSION_ID')
+    value = (os.getenv('MAXXFACTORY_SESSION_ID') or os.getenv('CLAUDE_SESSION_ID')
              or os.getenv('CODEX_THREAD_ID'))
     if value:
         return value
@@ -65,7 +65,7 @@ def read(repo):
 def context(repo, model=None, session=None):
     sid = session or session_id()
     model = (model or os.getenv('CLAUDE_MODEL') or os.getenv('CODEX_MODEL')
-             or os.getenv('AUTOPILOT_SESSION_MODEL'))
+             or os.getenv('MAXXFACTORY_SESSION_MODEL'))
     if not model and sid:
         model = read(repo).get('sessions', {}).get(sid, {}).get('model')
     # A previous coordinator's model is not evidence about a new live session.

@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 
@@ -33,7 +33,7 @@ def main():
     if args.action == 'session':
         sid = policy.session_id()
         if not sid:
-            parser.error('session unknown; pass the actual harness session ID with --session and in AUTOPILOT_SESSION_ID')
+            parser.error('session unknown; pass the actual harness session ID with --session and in MAXXFACTORY_SESSION_ID')
         print(sid)
         return 0
     if args.action == 'hook':

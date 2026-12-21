@@ -11,7 +11,7 @@ script lives in; `--all` reads every tracked file instead; `--msg FILE` also rea
   path       any absolute home path (/Users/<name>/..., /home/<name>/...); write ~/..., <repo>, <repo>-wt
   email      any e-mail address that is not a placeholder (example.com, noreply)
   ticket     a tracker identifier (ABC-123) outside the placeholder prefix ENG-; write ENG-1, <ISSUE> (not in tests/)
-  term       a line of $AUTOPILOT_CONFIG_DIR/private-terms.txt (company, product, repo, customer, people, tracker
+  term       a line of $MAXXFACTORY_CONFIG_DIR/private-terms.txt (company, product, repo, customer, people, tracker
              team keys; one per line, `#` comments). That file stays on the machine and is never committed. Add the
              names of a project there before recording a lesson learnt on it.
 The author lines of LICENSE and .claude-plugin/plugin.json are public by choice and skipped. A finding is fixed by
@@ -20,7 +20,7 @@ generalizing the text, never by weakening this script. A real false positive: en
 import os, re, socket, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 REPO = os.environ.get('LEAK_REPO') or os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # LEAK_REPO: tests
 SKIP = ('LICENSE', '.claude-plugin/plugin.json')

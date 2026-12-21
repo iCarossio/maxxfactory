@@ -4,7 +4,7 @@ Default policy (2026-12-19): Tier 0 drafts plans and performs adversarial planni
 
 ## Entry and handoff
 
-At every plan, plan-more, run, continue, replacement and context resume, identify the actual current model, rather than every model on its account. Run `bin/phase-policy session` for the session ID. If the harness does not expose a session ID and its CLI process cannot be identified, use its actual ID in `AUTOPILOT_SESSION_ID` on subsequent commands. Never use a project-wide constant. Record the current roster key or exact model ID:
+At every plan, plan-more, run, continue, replacement and context resume, identify the actual current model, rather than every model on its account. Run `bin/phase-policy session` for the session ID. If the harness does not expose a session ID and its CLI process cannot be identified, use its actual ID in `MAXXFACTORY_SESSION_ID` on subsequent commands. Never use a project-wide constant. Record the current roster key or exact model ID:
 
 ```sh
 bin/phase-policy check --phase planning --model <current-model> --record

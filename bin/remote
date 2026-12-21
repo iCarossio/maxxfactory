@@ -75,7 +75,7 @@ shell is its own login shell (never zsh by name), and a session started there ge
 import functools, hashlib, json, os, re, shlex, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 print = functools.partial(print, flush=True)  # ordered with the output of ssh and rsync
@@ -85,8 +85,11 @@ HOME = os.path.expanduser('~')
 # dependencies and the caches and build output a tool rebuilds, by directory name. Only names no project tracks in git.
 # A project adds its own rsync patterns in state.json `pipeline.move_exclude` (test artifacts, local data, old logs).
 # What is left out is never deleted on either side (rsync protects excluded names from --delete).
-RECOVERY = ('.maxxfactory/gc', '.autopilot/gc')
-NO_COPY = RECOVERY + ('node_modules', '.venv', '__pycache__', '.next', '.next-*', '.nuxt', '.turbo', '.svelte-kit', '.parcel-cache',
+# Never transfer recovery archives from current or previously named state directories.
+RECOVERY = ('.maxxfactory/gc',) + (('.' + lib.PREVIOUS + '/gc',) if lib.PREVIOUS else ())
+# Exclude untracked recovery trees even before migration. An unrelated tracked
+# file matched by the wildcard is still restored by carry_tracked.
+NO_COPY = RECOVERY + ('.*/gc', 'node_modules', '.venv', '__pycache__', '.next', '.next-*', '.nuxt', '.turbo', '.svelte-kit', '.parcel-cache',
            '.pytest_cache', '.ruff_cache', '.mypy_cache', '.tox')
 APT = ('git tmux jq ripgrep curl ca-certificates build-essential python3 python3-venv rsync unzip nodejs npm '
        'docker.io gh')
@@ -307,7 +310,7 @@ def cmd_setup(a):
     print('== %s: shell' % h, flush=True)
     copy_shell(h, user)
     prof = ('export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.opencode/bin:$PATH"\n'
-            'export AUTOPILOT_CONFIG_DIR="$HOME/%s"\n' % rel_home(lib.CONFIG_DIR))
+            'export MAXXFACTORY_CONFIG_DIR="$HOME/%s"\n' % rel_home(lib.CONFIG_DIR))
     ssh(h, 'mkdir -p ~/.npm-global && npm config set prefix ~/.npm-global && '
            'touch ~/.zshenv ~/.zshrc ~/.profile ~/.bashrc && for f in ~/.zshenv ~/.zshrc ~/.profile ~/.bashrc; do grep -q "# maxxfactory" "$f" || '
            'printf "%%s\\n" "# maxxfactory" %s >> "$f"; done' % ' '.join(shlex.quote(x) for x in prof.splitlines()), user=user)
@@ -558,7 +561,7 @@ def cmd_doctor(a):
           % (len(diff), ', '.join(diff[:4]), ', ...' if len(diff) > 4 else '')))
     repo = os.path.realpath(opt(a, '--repo')) if opt(a, '--repo') else lib.find_repo(required=False)
     rel = rel_home(repo) if repo else None
-    has_copy = bool(rel) and ssh(h, 'test -d ~/%s/.maxxfactory -o -d ~/%s/.autopilot' % (rel, rel), user=user, check=False).returncode == 0
+    has_copy = bool(rel) and ssh(h, 'test -d %s' % End.p(rel + '/.maxxfactory'), user=user, check=False).returncode == 0
     if repo and has_copy:
         tools = check_tools(lib.load_state(repo))
         gone = [t for t in tools if ssh(h, 'command -v %s' % shlex.quote(t), user=user, check=False, capture=True).returncode]
@@ -698,7 +701,8 @@ def session_name(rel):
 
 
 def remote_state(h, user, rel):
-    p = ssh(h, 'cd %s && (cat .maxxfactory/state.json || cat .autopilot/state.json) 2>/dev/null' % End.p(rel), user=user, check=False, capture=True)
+    p = ssh(h, 'cd %s && (cat .maxxfactory/state.json || MAXXFACTORY_REPO="$PWD" %s get) 2>/dev/null' %
+            (End.p(rel), End.p(rel_home(lib.HOME) + '/bin/state')), user=user, check=False, capture=True)
     try:
         return json.loads(p.stdout)
     except ValueError:
@@ -706,7 +710,7 @@ def remote_state(h, user, rel):
 
 
 def remote_id(h, user):
-    return ssh(h, 'python3 -c "import socket,os;print((os.environ.get(\'AUTOPILOT_HOST\') or socket.gethostname().split(\'.\')[0]).strip())"',
+    return ssh(h, 'python3 -c "import socket,os;print((os.environ.get(\'MAXXFACTORY_HOST\') or socket.gethostname().split(\'.\')[0]).strip())"',
                user=user, capture=True).stdout.strip()
 
 
@@ -1165,15 +1169,15 @@ def cmd_coordinate(a):
         if not os.path.isdir(directory):
             die('coordinator login directory is missing')
         env[ad['account_env']] = directory
-    env['AUTOPILOT_COORDINATOR'] = ad['name']
+    env['MAXXFACTORY_COORDINATOR'] = ad['name']
     env.pop('CLAUDE_MODEL', None); env.pop('CODEX_MODEL', None)
-    env['AUTOPILOT_SESSION_MODEL'] = model
+    env['MAXXFACTORY_SESSION_MODEL'] = model
     # The foreground CLI adds its own session ID where supported; this remains a
     # unique launch identity for harnesses that do not export one.
-    env['AUTOPILOT_SESSION_ID'] = 'launch-' + str(os.getpid()) + '-' + str(time.time_ns())
-    env.pop('AUTOPILOT_FULL_ACCESS_SESSION', None)
+    env['MAXXFACTORY_SESSION_ID'] = 'launch-' + str(os.getpid()) + '-' + str(time.time_ns())
+    env.pop('MAXXFACTORY_FULL_ACCESS_SESSION', None)
     if ad['name'] == 'claude' and '--dangerously-skip-permissions' in interactive_args(ad):
-        env['AUTOPILOT_FULL_ACCESS_SESSION'] = env['AUTOPILOT_SESSION_ID']
+        env['MAXXFACTORY_FULL_ACCESS_SESSION'] = env['MAXXFACTORY_SESSION_ID']
     prompt = '/maxxfactory-continue'
     if ad['name'] == 'codex':
         skill = os.path.join(lib.HOME, 'skills', 'maxxfactory-continue', 'SKILL.md')

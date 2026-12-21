@@ -33,7 +33,7 @@ command -v expect >/dev/null || { echo "claude-reset: expect is not installed"; 
 TMP=$(mktemp -d)
 # A fixed empty folder, trusted once (the TUI refuses to start in an untrusted folder; a new temp dir each run would
 # pile up trust entries in .claude.json).
-WD="$(python3 -c "import sys; sys.path.insert(0, '$HERE'); import autopilot_lib as l; print(l.CONFIG_DIR)")/tui"; mkdir -p "$WD"
+WD="$(python3 -c "import sys; sys.path.insert(0, '$HERE'); import maxxfactory_lib as l; print(l.CONFIG_DIR)")/tui"; mkdir -p "$WD"
 
 # $1 = keys to send once the options are on screen ("" = only read them), $2 = transcript file
 tui() {

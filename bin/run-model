@@ -46,7 +46,7 @@ Hard rules enforced here:
 - a plan review (role plan_review / premortem / milestone_review, or a brief `<ISSUE>-plan-...`) is a review of the
   planner's work: the planner's vendor and identity are excluded (state.json `planner` (legacy `coordinator`), or --exclude-vendor);
 - the coordinator's own account (detected from this process: adapter `coordinator_env` + `account_env`, or
-  $AUTOPILOT_COORDINATOR; else state.json `coordinator_account` recorded at setup) is used only when
+  $MAXXFACTORY_COORDINATOR; else state.json `coordinator_account` recorded at setup) is used only when
   nothing else can run, and only while its quota keeps `coordinator_reserve` (default 30% of the 5-hour window, 20% of
   the weekly one); below it the run is refused (`coordinator_reserve`) and a CRITICAL alert is raised.
 
@@ -59,12 +59,12 @@ Quota:
 - a vendor down on every account (or plan_review/premortem without an eligible model) after that is a CRITICAL alert:
   `CRITICAL:` on stderr, `.maxxfactory/alerts.jsonl`, a Linear project update; the coordinator tells the owner at once.
 
-Roster, accounts and health: $AUTOPILOT_CONFIG_DIR/models.json. CLI invocation: harnesses/<cli>.json adapters.
+Roster, accounts and health: $MAXXFACTORY_CONFIG_DIR/models.json. CLI invocation: harnesses/<cli>.json adapters.
 """
 import datetime as dt, glob, json, os, re, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 QUOTA = re.compile(r'rate.?limit|quota|insufficient|out of credits|credit balance|balance exhausted|spend limit|payment required|\b402\b|usage limit|\b429\b|too many requests|'
@@ -177,7 +177,7 @@ def run_one(r, key, role, brief, out, cwd, timeout=None, m=None, probe=False):
         os.remove(out)  # a stale file from a previous model would be judged as this run's output
     cmd, env, output_mode = cmd_for(m, a, prompt, out, cwd)
     env.pop('CLAUDE_MODEL', None); env.pop('CODEX_MODEL', None)
-    env['AUTOPILOT_SESSION_MODEL'] = m['model']
+    env['MAXXFACTORY_SESSION_MODEL'] = m['model']
     qrx = quota_rx(a)
     text, code = supervise(cmd, cwd, timeout, r['timeouts_seconds'].get('idle', 900), out + '.log', env, qrx, a)
     if output_mode != 'file' or not os.path.exists(out) or os.path.getsize(out) == 0:
@@ -200,7 +200,7 @@ def run_one(r, key, role, brief, out, cwd, timeout=None, m=None, probe=False):
         status = 'harness_prompt'
     # a run that exits 0 without its required final block is a failure too (model rambled or gave up)
     tail = body[-4000:]
-    if status == 'ok' and 'AUTOPILOT_OK' not in body and (
+    if status == 'ok' and 'MAXXFACTORY_OK' not in body and (
             (role == 'implement' and '-diag-' not in os.path.basename(brief)
              and not re.search(r'STATUS\W{0,6}(done|partial|blocked)', tail, re.I))
             or (role == 'implement' and '-diag-' in os.path.basename(brief) and '"verdict"' not in body)
@@ -258,7 +258,7 @@ def supervise(cmd, cwd, timeout, idle, logpath, env, qrx=None, a=None):
     log = open(logpath, 'w')
     try:
         p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                             env={**env, 'CI': '1', 'NO_COLOR': '1', 'TERM': 'dumb', 'PYTHONDONTWRITEBYTECODE': '1', 'AUTOPILOT_MODEL_RUN': '1', 'MAXXFACTORY_MODEL_RUN': '1'})
+                             env={**env, 'CI': '1', 'NO_COLOR': '1', 'TERM': 'dumb', 'PYTHONDONTWRITEBYTECODE': '1', 'MAXXFACTORY_MODEL_RUN': '1'})
     except FileNotFoundError:
         log.close()
         return f'{cmd[0]} not installed', 'missing'
@@ -291,11 +291,11 @@ def supervise(cmd, cwd, timeout, idle, logpath, env, qrx=None, a=None):
 
 
 def repo_for(brief, cwd):
-    """The project of a run: $AUTOPILOT_REPO (validated), else the nearest .maxxfactory/state.json above the brief or cwd."""
-    if os.environ.get('AUTOPILOT_REPO'):
-        if not os.path.exists(lib.state_path(os.environ['AUTOPILOT_REPO'])):
-            sys.exit('run-model: AUTOPILOT_REPO=%s has no .maxxfactory/state.json' % os.environ['AUTOPILOT_REPO'])
-        return os.path.abspath(os.environ['AUTOPILOT_REPO'])
+    """The project of a run: $MAXXFACTORY_REPO (validated), else the nearest .maxxfactory/state.json above the brief or cwd."""
+    if os.environ.get('MAXXFACTORY_REPO'):
+        if not os.path.exists(lib.state_path(os.environ['MAXXFACTORY_REPO'])):
+            sys.exit('run-model: MAXXFACTORY_REPO=%s has no .maxxfactory/state.json' % os.environ['MAXXFACTORY_REPO'])
+        return os.path.abspath(os.environ['MAXXFACTORY_REPO'])
     for start in (os.path.dirname(os.path.abspath(brief)), os.path.abspath(cwd)):
         d = start
         while d != '/':
@@ -357,7 +357,7 @@ def coordinator_guard(r, ad, key):
 def account_cap(r, ad, key):
     """(ok, why) for an account the owner keeps partly for other work: models.json `account_caps`
     {"<cli>/<account>": {"weekly": 80, "5h": 90, "source": "<owner words>"}} gives the highest percentage of each window
-    the autopilot may use. Read now; an unreadable quota fails closed. Accounts without a cap always pass."""
+    MaxxFactory may use. Read now; an unreadable quota fails closed. Accounts without a cap always pass."""
     m = r['models'][key]; a = ad[m['cli']]
     cap = (r.get('account_caps') or {}).get(lib.account_key(m, a))
     if not cap:
@@ -526,9 +526,9 @@ def cmd_run(args):
 def smoke(r, key):
     import tempfile
     d = tempfile.mkdtemp(); b = os.path.join(d, 'brief.md'); o = os.path.join(d, 'out.md')
-    open(b, 'w').write('Reply with exactly: AUTOPILOT_OK')
+    open(b, 'w').write('Reply with exactly: MAXXFACTORY_OK')
     res = run_one(r, key, 'review', b, o, d, timeout=r['timeouts_seconds'].get('smoke', 120))
-    res['passed'] = res['status'] == 'ok' and 'AUTOPILOT_OK' in open(o, errors='ignore').read()
+    res['passed'] = res['status'] == 'ok' and 'MAXXFACTORY_OK' in open(o, errors='ignore').read()
     return res
 
 
@@ -613,9 +613,9 @@ def probe_smoke(r, key, model_id):
     import tempfile
     m = dict(r['models'][key], model=model_id)
     d = tempfile.mkdtemp(); b = os.path.join(d, 'brief.md'); o = os.path.join(d, 'out.md')
-    open(b, 'w').write('Reply with exactly: AUTOPILOT_OK')
+    open(b, 'w').write('Reply with exactly: MAXXFACTORY_OK')
     res = run_one(r, key, 'review', b, o, d, timeout=r['timeouts_seconds'].get('smoke', 120), m=m, probe=True)
-    return res['status'] == 'ok' and 'AUTOPILOT_OK' in open(o, errors='ignore').read()
+    return res['status'] == 'ok' and 'MAXXFACTORY_OK' in open(o, errors='ignore').read()
 
 
 def discover(apply, allow_fast=False):
@@ -1014,7 +1014,7 @@ def mark_stale(r, ad, entry):
 
 def auto_reset_enabled(r, cli='codex'):
     """models.json `<cli>_auto_reset` (codex_auto_reset, claude_auto_reset), on by default."""
-    return r.get('%s_auto_reset' % cli, True) and os.environ.get('AUTOPILOT_NO_AUTORESET') != '1'
+    return r.get('%s_auto_reset' % cli, True) and os.environ.get('MAXXFACTORY_NO_AUTORESET') != '1'
 
 
 def claim_reset(entry, ad):
@@ -1048,7 +1048,7 @@ def claim_reset(entry, ad):
     argv = [x.replace('{bin}', lib.HERE).replace('{account}', entry['account']) for x in spec['argv']]
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=spec.get('timeout', 240), stdin=subprocess.DEVNULL,
-                           env={**os.environ, 'AUTOPILOT_NO_AUTORESET': '1'})
+                           env={**os.environ, 'MAXXFACTORY_NO_AUTORESET': '1'})
         code, text = p.returncode, (p.stdout or '') + (p.stderr or '')
     except (OSError, subprocess.TimeoutExpired) as e:
         code, text = -1, str(e)
@@ -1227,7 +1227,7 @@ def cmd_usage(args):
         if ws: seen['%s/%s' % (entry['cli'], entry['account'])] = {'used': max(ws), 'at': now().isoformat()}
     if seen: lib.update_reg(lambda rr: rr.setdefault('usage_seen', {}).update(seen))
     upgrades = None
-    if apply and os.environ.get('AUTOPILOT_NO_DISCOVER') != '1' and r.get('last_discovery') != str(now().date()):
+    if apply and os.environ.get('MAXXFACTORY_NO_DISCOVER') != '1' and r.get('last_discovery') != str(now().date()):
         upgrades = discover(True)  # latest version always: once a day from the heartbeat's `usage --apply`
         for x in upgrades.get('applied', []):
             print('run-model: upgraded %s -> %s (%s)' % (x['from'], x['to'], ', '.join(x['keys'])), file=sys.stderr)
@@ -1334,7 +1334,7 @@ if __name__ == '__main__':
         r = lib.load_reg(); m = r['models'].get(a[1]) or sys.exit(f'unknown key {a[1]}'); print(lib.vendor_of(m))
     elif a[0] == 'whoami':
         ca = lib.detect_coordinator()
-        if not ca: sys.exit('run-model whoami: coordinator not detected (no adapter coordinator_env set in this process; AUTOPILOT_COORDINATOR=<cli>[/<account>])')
+        if not ca: sys.exit('run-model whoami: coordinator not detected (no adapter coordinator_env set in this process; MAXXFACTORY_COORDINATOR=<cli>[/<account>])')
         r = lib.load_reg(warn=False); ad = lib.adapters()
         out = {'cli': ca[0], 'account': ca[1], 'keys': [k for k, m in r['models'].items() if ad.get(m['cli']) and lib.on_coordinator_account(r, m, ad[m['cli']], ca)],
                'detected_at': now().isoformat()}

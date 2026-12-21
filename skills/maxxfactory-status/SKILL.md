@@ -3,7 +3,7 @@ name: maxxfactory-status
 description: Show current project owner actions on request. Show every model configured in the maxxfactory roster with its subscription and the share of quota already consumed, per window (short-term 5h/session, weekly, monthly) and when each window resets, for every supported harness (Claude Code, Codex, pi, opencode, Grok, Antigravity, Vibe). Use when the user asks "/maxxfactory-status", "which models are configured", "how much quota is used per model", "when does it reset", "what subscription is each model on".
 ---
 
-# Autopilot: status
+# MaxxFactory: status
 
 **Caveman, always.** Your first action: invoke the `caveman` skill and keep it for the whole session (again after a resume or compaction). If it is not installed, follow its rules anyway: answer first, no ceremony, commands, paths, numbers and errors verbatim.
 

@@ -31,14 +31,14 @@ without a watchdog.
 import json, os, signal, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 POLL = 5
 
 
 def find_repo():
-    if os.environ.get('AUTOPILOT_REPO'):
-        return os.environ['AUTOPILOT_REPO']
+    if os.environ.get('MAXXFACTORY_REPO'):
+        return os.environ['MAXXFACTORY_REPO']
     d = os.getcwd()
     while d != '/':
         if os.path.exists(lib.pdir(d, 'state.json')):

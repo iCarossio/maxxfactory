@@ -18,7 +18,7 @@ import tempfile
 import time
 import uuid
 
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 GENERATED = {'node_modules', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
              '.next', '.nuxt', '.turbo', '.astro', '.vite', '.svelte-kit', '.parcel-cache'}
@@ -411,7 +411,7 @@ def collect(repo, dry=False, now=None, explicit=False, archive_orphans=False, ar
     for folder in scratch:
         path = os.path.abspath(os.path.join(repo, os.path.expanduser(folder)))
         real = os.path.realpath(path)
-        if not real.startswith(repo + '/') or pathlib.Path(os.path.relpath(real, repo)).parts[0] in ('.git', '.maxxfactory', '.autopilot'):
+        if not real.startswith(repo + '/') or lib.reserved_dir(repo, pathlib.Path(os.path.relpath(real, repo)).parts[0]):
             raise ValueError('scratch must be inside the checkout, outside Git and runtime state')
         tracked = lib.git(repo, 'ls-files', '-z', '--', os.path.relpath(path, repo))
         if tracked.returncode or tracked.stdout:
@@ -463,7 +463,7 @@ def collect(repo, dry=False, now=None, explicit=False, archive_orphans=False, ar
                 continue
             try:
                 proof = subprocess.run([sys.executable, os.path.join(lib.HERE, 'gate'), 'delivery'], cwd=wt,
-                    env=dict(os.environ, AUTOPILOT_REPO=wt, GIT_TERMINAL_PROMPT='0'), capture_output=True, text=True, timeout=120)
+                    env=dict(os.environ, MAXXFACTORY_REPO=wt, GIT_TERMINAL_PROMPT='0'), capture_output=True, text=True, timeout=120)
             except (OSError,subprocess.TimeoutExpired):
                 proof = None
             if proof is None or proof.returncode:

@@ -8,7 +8,7 @@ cat > $MV/fbin/ssh <<EOS
 #!/bin/bash
 while [ \$# -gt 2 ]; do case "\$1" in -o|-l|-L) shift 2;; -t) shift;; *) break;; esac; done
 if [[ "\$FAIL_MOVE" = accept && "\$2" == *" _accept "* ]]; then exit 255; fi
-shift; HOME=$HB AUTOPILOT_HOST=far-box exec bash -c "\$1"
+shift; HOME=$HB MAXXFACTORY_HOST=far-box exec bash -c "\$1"
 EOS
 cat > $MV/fbin/rsync <<EOS
 #!/bin/bash
@@ -31,7 +31,7 @@ echo '{"hosts": {"box": {"user": "runner"}}, "default": "box"}' > $HA/cfg/remote
 G="git -c user.email=t@t -c user.name=t"
 git -C "$HA/mf" init -q -b main
 git -C "$HA/mf" add -A && $G -C "$HA/mf" commit -qm runtime
-mkdir -p $HA/code/main && cd $HA/code/main && git init -q -b main . && mkdir -p web/dist && echo tracked > web/dist/keep.js && echo src > a.txt && printf 'node_modules\n.env\n.maxxfactory/gc/\n.autopilot/gc/\n' > .gitignore && $G add -A && $G commit -q -m init
+mkdir -p $HA/code/main && cd $HA/code/main && git init -q -b main . && mkdir -p web/dist && echo tracked > web/dist/keep.js && echo src > a.txt && printf 'node_modules\n.env\n.maxxfactory/gc/\n.previous/gc/\n' > .gitignore && $G add -A && $G commit -q -m init
 git worktree add -q $HA/code/main-wt/proj -b maxxfactory/proj && git worktree add -q $HA/code/main-wt/proj-wt/T-1 -b maxxfactory/T-1 && git worktree add -q $HA/code/main-wt/proj-wt/T-0 -b maxxfactory/T-0
 cd $HA/code/main-wt/proj-wt/T-1 && echo work > t1.txt && $G add -A && $G commit -q -m t1 && echo dirty >> a.txt && mkdir -p node_modules && echo x > node_modules/dep.js
 P=$HA/code/main-wt/proj; mkdir -p $P/.maxxfactory $P/dist; echo built > $P/dist/out.js
@@ -39,10 +39,10 @@ echo '{"run_host":{"host":"me-box"}, "project": "P", "branch": "maxxfactory/proj
 touch $P-wt/.marker; OU=olduser  # a server home that is not this one
 mkdir -p $P/.maxxfactory/tickets $P/.maxxfactory/out; echo "CHECKS_FAST: /home/$OU/code/proj/.maxxfactory/bin/affected-tests py" > $P/.maxxfactory/tickets/T-1.md
 echo "see /home/$OU/code/proj-wt/T-1/a.txt" > $P/.maxxfactory/out/T-1-findings-2.md; echo "ran /home/$OU/code/proj/x" > $P/.maxxfactory/out/T-0-impl-1.md.log; echo "KEY_FILE=/home/$OU/.config/k" > $P-wt/T-1/.env
-run() { HOME=$HA PATH=$MV/fbin:$PATH AUTOPILOT_CONFIG_DIR=$HA/cfg AUTOPILOT_HOST=me-box $HA/mf/bin/remote "$@"; }
+run() { HOME=$HA PATH=$MV/fbin:$PATH MAXXFACTORY_CONFIG_DIR=$HA/cfg MAXXFACTORY_HOST=me-box $HA/mf/bin/remote "$@"; }
 BP=$HB/code/main-wt/proj
-mkdir -p $P/.maxxfactory/gc $P/.autopilot/gc $P-wt/T-1/.maxxfactory/gc
-touch $P/.maxxfactory/gc/local $P/.autopilot/gc/old $P-wt/T-1/.maxxfactory/gc/local
+mkdir -p $P/.maxxfactory/gc $P/.previous/gc $P-wt/T-1/.maxxfactory/gc
+touch $P/.maxxfactory/gc/local $P/.previous/gc/old $P-wt/T-1/.maxxfactory/gc/local
 for mode in transfer checkout inputs state setup; do
     if [ "$mode" = setup ]; then touch "$HB/setup-failure"; fi
     FAIL_MOVE=$mode run move "$P" --to box > "$MV/$mode.log" 2>&1
@@ -61,7 +61,7 @@ for mode in transfer checkout inputs state setup; do
         [ ! -e "$HB/code/main/.git" ] && echo 'no premature Git records'
         echo '# server edit' >> "$HB/mf/bin/pipeline"
         mkdir -p "$BP/.maxxfactory/gc"; touch "$BP/.maxxfactory/gc/remote"
-        (cd "$BP" && HOME="$HB" AUTOPILOT_HOST=far-box "$HB/mf/bin/state" host claim --force) > "$MV/claim.log" 2>&1
+        (cd "$BP" && HOME="$HB" MAXXFACTORY_HOST=far-box "$HB/mf/bin/state" host claim --force) > "$MV/claim.log" 2>&1
         grep -q 'incomplete transfer' "$MV/claim.log" && echo 'claim blocked'
     fi
 done
@@ -75,7 +75,7 @@ if [ "$?" != 0 ] && [ -f "$BP.maxxfactory-move-pending" ] && grep -q moved_from 
 fi
 run move $P --to box > $MV/fwd.log 2>&1; echo "fwd rc=$?"
 if [ ! -e "$BP.maxxfactory-move-pending" ] && [ -f "$BP/.maxxfactory/gc/remote" ] &&
-    [ ! -e "$BP/.maxxfactory/gc/local" ] && [ ! -e "$BP/.autopilot/gc/old" ] &&
+    [ ! -e "$BP/.maxxfactory/gc/local" ] && [ ! -e "$BP/.previous/gc/old" ] &&
     [ ! -e "$BP-wt/T-1/.maxxfactory/gc/local" ] && [ -f "$P-wt/T-0/.git" ]; then
     echo 'forward archives private and done checkout retained'
 fi
@@ -84,7 +84,7 @@ echo "there: status=$(git -C $BP status --porcelain 2>&1 | wc -l | tr -d ' ') br
 (cd $BP-wt/T-1 && echo more > t2.txt && $G add t2.txt && $G commit -q -m t2)
 run move $P --to local > $MV/back.log 2>&1; echo "back rc=$?"
 if [ ! -e "$P/.maxxfactory/gc/remote" ] && [ -f "$P/.maxxfactory/gc/local" ] &&
-    [ -f "$P/.autopilot/gc/old" ] && [ -f "$P-wt/T-1/.maxxfactory/gc/local" ]; then
+    [ -f "$P/.previous/gc/old" ] && [ -f "$P-wt/T-1/.maxxfactory/gc/local" ]; then
     echo 'return archives private'
 fi
 grep -qx '# server edit' "$HB/mf/bin/pipeline" && echo 'server edit retained'

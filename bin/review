@@ -50,7 +50,7 @@ WT=<worktree>  the reviewers run there (default: the repo).
 import concurrent.futures as cf, json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 RM = os.path.join(lib.HERE, 'run-model')

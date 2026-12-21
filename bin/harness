@@ -2,7 +2,7 @@
 """harness: registry of model CLIs ("harnesses"), accounts and the model roster. Used by the maxxfactory-init skill.
 
   harness init [--import <models.json>] [--force] [--allow-fast]
-                                                       # create $AUTOPILOT_CONFIG_DIR/models.json from templates/models.json (or import an existing roster,
+                                                       # create $MAXXFACTORY_CONFIG_DIR/models.json from templates/models.json (or import an existing roster,
                                                        # its home paths rewritten to this machine's home);
                                                        # speed variants ('-fast' ids) are dropped unless the owner passes --allow-fast
   harness discover                                     # CLIs with a real executable on PATH (a shell alias/function does not count), adapters, accounts on disk
@@ -17,7 +17,7 @@
                                                        # machine); --unknown: also the accounts whose state the CLI cannot tell
   harness logins [--min-hours N] [--json]              # every account the run depends on (roster + coordinator): logged in or not, and when
                                                        # the login expires (CLIs that say it); exit 1 when one is logged out or expires within
-                                                       # N hours (default 48). `check` includes it. AUTOPILOT_LOGIN_CHECK=off skips it.
+                                                       # N hours (default 48). `check` includes it. MAXXFACTORY_LOGIN_CHECK=off skips it.
   harness migrate [--dry-run]                          # convert a pre-2026-11-09 roster: level + vendor per entry, roles, subscription, no pools
   harness add-model <key> --cli <cli> --model <id> [--level 0-4] [--vendor V] [--subscription paid|paid?|free|reserved]
                     [--plan NAME] [--family PATTERN] [--cost high|mid|cheap|free] [--no-implement] [--env K=V ...] [--note TEXT] [--allow-fast]
@@ -39,19 +39,19 @@
               [--account-env VAR --account-default PATH --account-detect GLOB] [--coordinator-env VAR[,VAR]] [--list-cmd 'args' --list-regex RX]
               [--usage-cmd 'args' --usage-regex RX --usage-groups window,used|remaining,reset_text|reset_iso] [--env K=V ...] [--doc TEXT]
               [--tokens-kind codex_sessions|claude_projects|opencode_db|pi_sessions|grok_sessions|agy_brain|gemini_chats --tokens-path PATH]
-                                                       # write a new adapter to $AUTOPILOT_CONFIG_DIR/harnesses/<name>.json; --tokens-* tells
+                                                       # write a new adapter to $MAXXFACTORY_CONFIG_DIR/harnesses/<name>.json; --tokens-* tells
                                                        # `bin/tokens` which local log format the CLI writes and where ($VAR of account_env allowed)
   harness pools                                        # role -> candidates (same as the first part of `check`)
   harness adapters                                     # adapters known (repo + user), with the run command of each
 
 There are no hand-ordered pools: a role's candidates are the roster entries of its tier (lib "tier policy"), drawn at
-run time weighted by the credit left on each account. Config: $AUTOPILOT_CONFIG_DIR (default ~/.config/maxxfactory).
+run time weighted by the credit left on each account. Config: $MAXXFACTORY_CONFIG_DIR (default ~/.config/maxxfactory).
 Nothing personal is ever written into the repo.
 """
 import datetime as dt, glob, json, os, re, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 COSTS = ('high', 'mid', 'cheap', 'free')
 KNOWN_CLIS = ['codex', 'claude', 'opencode', 'pi', 'grok', 'agy', 'vibe', 'gemini', 'aider', 'goose', 'amp', 'copilot', 'kiro', 'qwen', 'droid', 'crush']
@@ -376,7 +376,7 @@ def summary(r, ad):
         probs.append('review has %d Tier-2 vendor(s) (%s): a reviewer of another vendor than the implementer is preferred; one vendor works but an outage stops every review' % (len(vs), ', '.join(sorted(vs)) or 'none'))
     ca = lib.coordinator_account(r)
     if not ca:
-        probs.append('coordinator account not detected (run from the coordinator session, or AUTOPILOT_COORDINATOR=<cli>[/<account>]): it cannot be protected')
+        probs.append('coordinator account not detected (run from the coordinator session, or MAXXFACTORY_COORDINATOR=<cli>[/<account>]): it cannot be protected')
     else:
         if not any(m['cli'] == ca[0] and ad.get(m['cli']) and lib.account_of(m, ad[m['cli']]) == ca[1] for m in r['models'].values()):
             probs.append('coordinator account %s/%s has no roster entry (nothing to protect; fine if intended)' % ca)
@@ -520,11 +520,11 @@ def cmd_credits(args):
 
 def cmd_whoami(args):
     """The coordinator account detected for this process (adapter `coordinator_env` + `account_env`, or
-    $AUTOPILOT_COORDINATOR) and the roster keys on it: they become last resort, cheap roles only, quota-guarded."""
+    $MAXXFACTORY_COORDINATOR) and the roster keys on it: they become last resort, cheap roles only, quota-guarded."""
     r = lib.load_reg(warn=False); ad = lib.adapters()
     ca = lib.detect_coordinator(ad)
     if not ca:
-        print('coordinator not detected: no adapter `coordinator_env` variable is set in this process; set AUTOPILOT_COORDINATOR=<cli>[/<account>]'); sys.exit(1)
+        print('coordinator not detected: no adapter `coordinator_env` variable is set in this process; set MAXXFACTORY_COORDINATOR=<cli>[/<account>]'); sys.exit(1)
     ks = [k for k, m in r['models'].items() if ad.get(m['cli']) and lib.on_coordinator_account(r, m, ad[m['cli']], ca)]
     print(json.dumps({'cli': ca[0], 'account': ca[1], 'keys': ks}))
 

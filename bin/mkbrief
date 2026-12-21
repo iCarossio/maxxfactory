@@ -3,7 +3,7 @@
 
 Fills prompts/implement.md, prompts/review.md, prompts/plan-review.md (adversarial review of the ticket file itself) or
 prompts/diagnose.md (read-only root-cause diagnosis of one scope, `SCOPE=` env text) for one ticket.
-- Repo and state: the nearest `.maxxfactory/state.json` above the current directory (or $AUTOPILOT_REPO).
+- Repo and state: the nearest `.maxxfactory/state.json` above the current directory (or $MAXXFACTORY_REPO).
 - Working directory of the ticket: $WT (a worktree) or the repo itself.
 - ticket.md: first line `# Title`, then the body. A line `CHECKS: <cmd>` sets the checks (else state.json `checks`);
   `CHECKS_FAST: <cmd>` (else state.json `checks_fast`) is what implementers run each round (two-level checks).
@@ -11,12 +11,12 @@ prompts/diagnose.md (read-only root-cause diagnosis of one scope, `SCOPE=` env t
 - Review diff base: HEAD while the ticket is uncommitted (implementers never commit). When the worktree's branch is ahead
   of the project branch (a ticket committed by `finish`, then recovered with `rebase-wt`), the base is the merge-base with
   the project branch, so the review covers the committed ticket work plus the uncommitted fixes.
-Templates: repo `prompts/`, overridden by `$AUTOPILOT_CONFIG_DIR/prompts/<name>.md` when present.
+Templates: repo `prompts/`, overridden by `$MAXXFACTORY_CONFIG_DIR/prompts/<name>.md` when present.
 """
 import json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 HOME, CONFIG_DIR, find_repo = lib.HOME, lib.CONFIG_DIR, lib.find_repo
 

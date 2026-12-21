@@ -24,7 +24,7 @@ tickets.json:
   {"project": {"name": "...", "description": "one paragraph", "content": "markdown body (the plan)"},
    "milestones": [{"name": "M1 ...", "description": "..."}],
    "tickets": [{"slug": "scaffold", "title": "...", "description": "markdown", "milestone": "M1 ...",
-                "estimate": 2, "priority": 2, "touches": ["src/api/app.py"], "blocked_by": ["other-slug"], "labels": ["autopilot"]}]}
+                "estimate": 2, "priority": 2, "touches": ["src/api/app.py"], "blocked_by": ["other-slug"], "labels": ["maxxfactory"]}]}
   Refused before anything is created unless every ticket is atomic: estimate at most M, `touches` lists the files
   or modules it changes (max 8), and two tickets that can run in parallel never change the same file outside
   a shared test or docs path (a directory named tests, test, __tests__ or docs at any depth, or a file named
@@ -44,9 +44,9 @@ IDENT = re.compile(r'^[A-Z][A-Z0-9]*-\d+$')
 
 def gql(query, variables=None):
     key = os.environ.get('LINEAR_API_KEY')
-    if not key:  # the environment, then linear_key_file, then the project's .env (autopilot_lib.env_lookup)
+    if not key:  # the environment, then linear_key_file, then the project's .env (maxxfactory_lib.env_lookup)
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-        import autopilot_lib as lib
+        import maxxfactory_lib as lib
         key, where = lib.env_lookup('LINEAR_API_KEY')
         if not key: sys.exit('linear: LINEAR_API_KEY is not set (checked: %s)' % ', '.join(where))
     req = urllib.request.Request(API, data=json.dumps({'query': query, 'variables': variables or {}}).encode(),
@@ -323,8 +323,8 @@ def cmd_import(a):
     bad_d = [(tk['slug'], b) for tk in spec['tickets'] for b in tk.get('blocked_by', []) if b not in slugs and not IDENT.match(b)]
     if bad_d: sys.exit(f'linear import: unresolved blocked_by references: {bad_d}')
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-    import autopilot_lib  # ticket shape: the plan is where large tickets are prevented
-    shape = autopilot_lib.ticket_shape_errors(spec['tickets'])
+    import maxxfactory_lib  # ticket shape: the plan is where large tickets are prevented
+    shape = maxxfactory_lib.ticket_shape_errors(spec['tickets'])
     if shape: sys.exit('linear import: tickets are not atomic, split them before anything is created:\n  ' + '\n  '.join(shape))
     t = team(a[a.index('--team') + 1])
     created_path = path.rsplit('.', 1)[0] + '.created.json'

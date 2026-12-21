@@ -28,12 +28,12 @@ The other four are never carried: each is one command away from done. `--linear 
 access in this session; the prompt then says that no handoff comment exists.
 The clock is not stopped and no run is killed: tickets keep moving while the coordinator changes. Nothing is merged,
 pushed, committed or removed by this script.
-Repo: nearest .maxxfactory/state.json above the current directory, or $AUTOPILOT_REPO.
+Repo: nearest .maxxfactory/state.json above the current directory, or $MAXXFACTORY_REPO.
 """
 import datetime as dt, os, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 NEVER_CARRIED = ('decisions', 'git', 'merge', 'push', 'linear')
@@ -41,7 +41,7 @@ NEVER_CARRIED = ('decisions', 'git', 'merge', 'push', 'linear')
 
 def sh(repo, *argv):
     p = subprocess.run(list(argv), cwd=repo, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                       env=dict(os.environ, AUTOPILOT_REPO=repo))
+                       env=dict(os.environ, MAXXFACTORY_REPO=repo))
     return p.returncode, (p.stdout or '').strip(), (p.stderr or '').strip()
 
 
@@ -67,7 +67,7 @@ def gaps(repo, st):
     out = []
     pcfg = st.get('pipeline') or {}
     inflight, _ = lib.open_tickets(st)
-    plan = os.environ.get('AUTOPILOT_PLAN') or os.path.join(repo, 'PLAN.md')
+    plan = os.environ.get('MAXXFACTORY_PLAN') or os.path.join(repo, 'PLAN.md')
     if os.path.exists(plan):
         rc, o, e = sh(repo, os.path.join(HERE, 'decision'), 'check')
         if rc != 0:

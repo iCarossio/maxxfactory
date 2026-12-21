@@ -20,7 +20,7 @@ scratch directories explicitly. See /maxxfactory-clean for recovery instructions
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 
 def main(a):

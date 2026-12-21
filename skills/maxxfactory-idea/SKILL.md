@@ -1,15 +1,15 @@
 ---
 name: maxxfactory-idea
-description: Capture the owner's quick product ideas in a Linear project without planning them. Each idea becomes one issue in the project's "Ideas (unscheduled)" milestone (label idea, state Backlog) with the owner's words verbatim, a row in PLAN.md's idea backlog and a sourced decision. Ideas never enter the autopilot queue or any ETA; later one or several are promoted into a real milestone that goes through pre-mortem, plan review and approval. Use when the user says "idea:", "add an idea", "note this idea", "/maxxfactory-idea ...", lists ideas for later, or asks to list, adopt or promote ideas.
+description: Capture the owner's quick product ideas in a Linear project without planning them. Each idea becomes one issue in the project's "Ideas (unscheduled)" milestone (label idea, state Backlog) with the owner's words verbatim, a row in PLAN.md's idea backlog and a sourced decision. Ideas never enter the MaxxFactory queue or any ETA; later one or several are promoted into a real milestone that goes through pre-mortem, plan review and approval. Use when the user says "idea:", "add an idea", "note this idea", "/maxxfactory-idea ...", lists ideas for later, or asks to list, adopt or promote ideas.
 ---
 
-# Autopilot: idea
+# MaxxFactory: idea
 
 **Caveman, always.** Your first action, before any other tool call: invoke the `caveman` skill (`/caveman`), and keep it for the whole session, including after a resume or a context compaction (invoke it again then). If it is not installed, follow its rules anyway: answer first, no ceremony, commands, paths, numbers and errors verbatim. Every subagent you start talks caveman too: `run-model` adds the rule to every model prompt by itself, and every Agent-tool (subagent) prompt you write starts with "Invoke the `caveman` skill first and answer terse." Persisted text stays plain prose: code, comments, docs, commits, Linear, `PLAN.md`.
 
 An idea is not work. Capture it immediately, exactly as the owner said it, and get out of the way: no planning questions, no KPIs, no pre-mortem, no review, no estimate, no queue, no ETA. Planning happens only when the owner promotes ideas into a milestone.
 
-`bin/<x>` below means the `bin` directory next to this SKILL.md (`~/.claude/skills/maxxfactory-idea/bin/<x>` after `install.sh`). The project is found through the nearest `.maxxfactory/state.json` (or `$AUTOPILOT_REPO`); it needs `project_id` and `team` (a project created by `/maxxfactory-plan` or set up by `/maxxfactory-run`) and a `PLAN.md`.
+`bin/<x>` below means the `bin` directory next to this SKILL.md (`~/.claude/skills/maxxfactory-idea/bin/<x>` after `install.sh`). The project is found through the nearest `.maxxfactory/state.json` (or `$MAXXFACTORY_REPO`); it needs `project_id` and `team` (a project created by `/maxxfactory-plan` or set up by `/maxxfactory-run`) and a `PLAN.md`.
 
 | Script | Role |
 |---|---|

@@ -7,7 +7,7 @@ reviewers never start, stop or restart Docker (their brief says so).
   docker-up --check      # probe only, change nothing
 
 Runtimes: OrbStack (`orb`), colima, Docker Desktop (macOS), rootless Docker under systemd (`systemctl --user`).
-AUTOPILOT_DOCKER_RUNTIME=orbstack|colima|desktop|systemd forces one. DOCKER_UP_TIMEOUT (seconds, default 300) bounds
+MAXXFACTORY_DOCKER_RUNTIME=orbstack|colima|desktop|systemd forces one. DOCKER_UP_TIMEOUT (seconds, default 300) bounds
 the wait. Prints one line. Exit 0 the daemon answers, 1 it still does not, 2 no Docker or no known runtime,
 3 the daemon is hung and --restart was not given.
 
@@ -32,7 +32,7 @@ def daemon_ok():
 
 
 def detect():
-    forced = os.environ.get('AUTOPILOT_DOCKER_RUNTIME')
+    forced = os.environ.get('MAXXFACTORY_DOCKER_RUNTIME')
     if forced: return forced
     if shutil.which('orb'): return 'orbstack'
     if shutil.which('colima'): return 'colima'

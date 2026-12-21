@@ -72,7 +72,6 @@
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/tokens *)",
       "Bash(git worktree add *)",
       "Bash(git push origin maxxfactory/*)",
-      "Bash(git push origin autopilot/*)",
       "Bash(docker ps *)",
       "Bash(docker inspect *)",
       "Bash(caffeinate *)",

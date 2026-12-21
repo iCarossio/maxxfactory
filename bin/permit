@@ -37,7 +37,7 @@ a leading wildcard, `mcp__*`) is refused here, and so are `sudo` and `rm` rules.
 import glob, json, os, re, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 INTERP = r'(python\d?|node|bash|sh|zsh|ruby|perl|deno|bun|npx|uvx|env|eval|exec|xargs|timeout|time|nice|nohup|command|sudo|rm|rmdir)'
 BAD = [(r'^Bash\(\s*\*', 'starts with a wildcard'), (r'^Bash\(%s[ :]*\*?\)$' % INTERP, 'an interpreter or wrapper followed only by a wildcard'),
@@ -152,11 +152,11 @@ def write(path, fn):
 
 
 def settings_exemption():
-    cli = os.getenv('AUTOPILOT_COORDINATOR', '').split('/')[0]
+    cli = os.getenv('MAXXFACTORY_COORDINATOR', '').split('/')[0]
     if cli == 'codex' or (not cli and os.getenv('CODEX_THREAD_ID') and not os.getenv('CLAUDECODE')):
         return 'Codex does not use Claude settings'
-    sid = os.getenv('AUTOPILOT_SESSION_ID')
-    if cli == 'claude' and sid and os.getenv('AUTOPILOT_FULL_ACCESS_SESSION') == sid:
+    sid = os.getenv('MAXXFACTORY_SESSION_ID')
+    if cli == 'claude' and sid and os.getenv('MAXXFACTORY_FULL_ACCESS_SESSION') == sid:
         return 'Claude already launched with full tool access'
     return ''
 

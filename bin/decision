@@ -21,13 +21,13 @@ Source kinds:
   human-default:<open decision>          check:<command and result>   coordinator:<evidence: command, file, number>
 --linear defaults to `pre-linear` when state.json has no project_id yet (the plan skill puts the whole PLAN.md in the
 project content at creation), else `pending` until `synced`.
-Repo: $AUTOPILOT_REPO, else the nearest .maxxfactory/state.json, else the git root of the current directory. PLAN.md path:
-$AUTOPILOT_PLAN overrides.
+Repo: $MAXXFACTORY_REPO, else the nearest .maxxfactory/state.json, else the git root of the current directory. PLAN.md path:
+$MAXXFACTORY_PLAN overrides.
 """
 import argparse, datetime, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 KINDS = ('user', 'premortem', 'plan-review', 'review', 'replan', 'quota', 'human-default', 'check', 'coordinator')
 HEAD = '## Decision log'
@@ -41,11 +41,11 @@ def repo_dir():
     if r: return r
     g = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
     if g.returncode == 0: return g.stdout.strip()
-    sys.exit('decision: no repo (set AUTOPILOT_REPO)')
+    sys.exit('decision: no repo (set MAXXFACTORY_REPO)')
 
 
 def plan_path(repo):
-    p = os.environ.get('AUTOPILOT_PLAN') or os.path.join(repo, 'PLAN.md')
+    p = os.environ.get('MAXXFACTORY_PLAN') or os.path.join(repo, 'PLAN.md')
     if not os.path.exists(p): sys.exit(f'decision: {p} not found')
     return p
 

@@ -8,7 +8,7 @@ down and flake. The folder that holds a project's repo and its `<repo>-wt` workt
   spotlight check [DIR...]   # exit 0: none indexed (or not macOS); exit 1: one `SPOTLIGHT: <dir> indexed (<n> items)` line each
   spotlight fix [DIR...]     # check, then open System Settings > Spotlight > Search Privacy and print what to add
 
-Without DIR: the parent folder of the project's repo (nearest .maxxfactory/state.json, $AUTOPILOT_REPO, else the git top
+Without DIR: the parent folder of the project's repo (nearest .maxxfactory/state.json, $MAXXFACTORY_REPO, else the git top
 level of the current directory). Worktrees are always created in `<repo>-wt`, next to the repo, so that one folder
 covers the repo, its worktrees directory before it exists and after it was emptied, and every other project beside it.
 When the parent is the home directory or a volume root, the repo and its worktrees directory are checked instead (an
@@ -51,7 +51,7 @@ message says so. `sudo` asks for a password, so the owner runs the command in th
 import os, plistlib, shlex, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 PANE = 'x-apple.systempreferences:com.apple.Spotlight-Settings.extension'
 PLIST = '/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist'
@@ -74,7 +74,7 @@ def cache_dirs():
 
 def exclude(dirs):
     """Non-root: print the sudo command, exit 1. Root (or a test plist): write the exclusions, exit 0 when they hold."""
-    plist = os.environ.get('AUTOPILOT_SPOTLIGHT_PLIST')  # tests: a file of their own, no root, no mds restart
+    plist = os.environ.get('MAXXFACTORY_SPOTLIGHT_PLIST')  # tests: a file of their own, no root, no mds restart
     if not plist and os.geteuid() != 0:
         dirs = dirs or cache_dirs()
         if not dirs:
@@ -140,7 +140,7 @@ KILLALL = '/usr/bin/killall'
 
 
 def restart_cmd():
-    c = os.environ.get('AUTOPILOT_SPOTLIGHT_RESTART_CMD')  # tests: a fake command
+    c = os.environ.get('MAXXFACTORY_SPOTLIGHT_RESTART_CMD')  # tests: a fake command
     return shlex.split(c) if c else ['sudo', '-n', KILLALL, 'mds']
 
 
@@ -152,8 +152,8 @@ def allow_line():
 
 
 def allowed():
-    """True when `sudo -n` may run `killall mds` (the owner installed the rule). Tests: AUTOPILOT_SPOTLIGHT_ALLOWED."""
-    v = os.environ.get('AUTOPILOT_SPOTLIGHT_ALLOWED')
+    """True when `sudo -n` may run `killall mds` (the owner installed the rule). Tests: MAXXFACTORY_SPOTLIGHT_ALLOWED."""
+    v = os.environ.get('MAXXFACTORY_SPOTLIGHT_ALLOWED')
     if v is not None:
         return v == '1'
     try:
@@ -193,7 +193,7 @@ def load():
 def main(a):
     if not a or a[0] not in ('check', 'fix', 'caches', 'exclude', 'load', 'restart', 'allow-restart'):
         print(__doc__); sys.exit(2)
-    if sys.platform != 'darwin' and not os.environ.get('AUTOPILOT_MDFIND') and not os.environ.get('AUTOPILOT_SPOTLIGHT_PLIST'):
+    if sys.platform != 'darwin' and not os.environ.get('MAXXFACTORY_MDFIND') and not os.environ.get('MAXXFACTORY_SPOTLIGHT_PLIST'):
         print('spotlight: not macOS, nothing to check'); return 0
     if a[0] == 'allow-restart':
         if allowed():

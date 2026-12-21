@@ -16,21 +16,23 @@
 case "${1:-}" in -h|--help) echo 'finish <ISSUE> "<commit subject>" "<body>"'; exit 0;; esac
 set -e
 ID=$1; SUBJ=$2; BODY=$3
-# Project state: <repo>/.maxxfactory/state.json, or <repo>/.autopilot/state.json for a project started before 2026-11-23.
-sf() { if [ -f "$1/.maxxfactory/state.json" ]; then echo "$1/.maxxfactory/state.json"; elif [ -f "$1/.autopilot/state.json" ]; then echo "$1/.autopilot/state.json"; fi; }
-M=${AUTOPILOT_REPO:-$(d=$PWD; while [ "$d" != / ] && [ -z "$(sf "$d")" ]; do d=$(dirname "$d"); done; echo "$d")}
-SF=$(sf "$M"); [ -n "$SF" ] || { echo "finish: no .maxxfactory/state.json"; exit 1; }
-# 2026-12-19: direct finish calls obey the same coordinator cost gate as pipeline merge.
 MF_RUNTIME_BIN="$(cd "$(dirname "$0")" && pwd)"
-python3 - "$MF_RUNTIME_BIN" "$M" <<'PY_POLICY'
+# Resolve state once, including runs launched before a runtime update.
+# 2026-12-19: direct finish calls obey the same coordinator cost gate as pipeline merge.
+SF=$(python3 - "$MF_RUNTIME_BIN" <<'PY_POLICY'
 import sys
 sys.path.insert(0,sys.argv[1])
+import maxxfactory_lib as lib
 import model_policy
-why=model_policy.guard_coordinate(sys.argv[2])
+repo = lib.find_repo()
+why = model_policy.guard_coordinate(repo)
 if why:
     print('finish: '+why,file=sys.stderr)
     sys.exit(2)
+print(lib.state_path(repo))
 PY_POLICY
+)
+M=$(dirname "$(dirname "$SF")")
 
 IFS=$'\t' read -r BRANCH PUSH WTDEF < <(python3 - "$M" "$ID" "$SF" <<'PY'
 import json, os, sys
@@ -66,10 +68,10 @@ if [ -d "$WT" ]; then
   cd "$M"; git cherry-pick "$SOURCE" >/dev/null || { echo "CONFLICT $ID"; git diff --name-only --diff-filter=U; exit 3; }
   # Stop what the ticket's checks left running in the worktree (servers, browsers, test runners) before removing it:
   # a removed worktree must not leave processes behind (2026-11-20: 13 leaked next-server processes).
-  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l; print("reaped", len(l.reap_worktree(sys.argv[2])))' "$(cd "$(dirname "$0")" && pwd)" "$WT" || true
+  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import maxxfactory_lib as l; print("reaped", len(l.reap_worktree(sys.argv[2])))' "$(cd "$(dirname "$0")" && pwd)" "$WT" || true
   # A build or a test may leave read-only directories or immutable files: the removal is tried again once the owner
   # can delete them (lib.remove_worktree). The ticket is already on the project branch at this point.
-  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import autopilot_lib as l; g = l.remove_worktree(sys.argv[2], sys.argv[3]); sys.stderr.write(g.stderr or ""); sys.exit(g.returncode)' "$(cd "$(dirname "$0")" && pwd)" "$M" "$WT" \
+  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import maxxfactory_lib as l; g = l.remove_worktree(sys.argv[2], sys.argv[3]); sys.stderr.write(g.stderr or ""); sys.exit(g.returncode)' "$(cd "$(dirname "$0")" && pwd)" "$M" "$WT" \
     || echo "finish: $WT could not be removed (the ticket is committed; bin/gc collects it)"
   # Rule (2026-12-04): a removal failure must not stop the push below: the ticket is already committed, and a
   # stopped finish left it approved but unpushed and stuck.

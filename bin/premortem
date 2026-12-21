@@ -31,7 +31,7 @@ which); 2 = no usable result. --dry-run prints who would review and exits 0 (k f
 import concurrent.futures as cf, json, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 RM = os.path.join(lib.HERE, 'run-model')

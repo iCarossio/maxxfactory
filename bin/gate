@@ -40,7 +40,7 @@ logs/<mode>-<time>/ (one log per shard). Exit 0 pass, 1 a test failed, 2 not con
 import concurrent.futures as cf, fnmatch, json, os, re, shlex, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 DEFAULTS = {'list': '', 'run': '', 'setup': '', 'smoke': [], 'jobs': 'auto', 'load_cap': 0, 'min_shard_seconds': 30,
             'ticket_budget_minutes': 10, 'release_budget_minutes': 20}

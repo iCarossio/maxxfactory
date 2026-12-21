@@ -1,18 +1,41 @@
 """Shared rules of the maxxfactory runtime. Every bin/ script imports this so that identity, exclusions,
 config transactions, tree snapshots and verdict validation are enforced in exactly one place.
 
-Config: $AUTOPILOT_CONFIG_DIR (default ~/.config/maxxfactory): models.json (roster, accounts, pools, health),
-harnesses/ (adapter overrides), prompts/ (template overrides). Per project: <repo>/.maxxfactory/state.json (`.autopilot/` before 2026-11-23).
+Config: $MAXXFACTORY_CONFIG_DIR (default ~/.config/maxxfactory): models.json (roster, accounts, pools, health),
+harnesses/ (adapter overrides), prompts/ (template overrides). Per project: <repo>/.maxxfactory/state.json.
 Python 3.9+ (no match statements, no nested same-quote f-strings).
 """
+from pathlib import Path
 import contextlib, datetime as dt, fcntl, fnmatch, glob, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOME = os.path.dirname(HERE)
-_LEGACY_CONFIG_DIR = os.path.expanduser('~/.config/linear-autopilot')  # the project's former name
-CONFIG_DIR = os.path.expanduser(os.environ.get('AUTOPILOT_CONFIG_DIR') or (
-    _LEGACY_CONFIG_DIR if os.path.isdir(_LEGACY_CONFIG_DIR) and not os.path.exists(os.path.expanduser('~/.config/maxxfactory'))
-    else '~/.config/maxxfactory'))
+# 2026-12-21: new commands only emit MAXXFACTORY_* variables. Preserve a
+# coordinator already launched before an in-place upgrade, including its
+# account and session identity. Never adopt another application's settings.
+CONFIG_DIR = os.path.expanduser(os.environ.get('MAXXFACTORY_CONFIG_DIR') or '~/.config/maxxfactory')
+
+
+def inherit_session(env):
+    if env.get('MAXXFACTORY_SESSION_ID'):
+        return
+    for key, path in list(env.items()):
+        if not key.endswith('_CONFIG_DIR') or key == 'MAXXFACTORY_CONFIG_DIR':
+            continue
+        prefix = key[:-len('CONFIG_DIR')]
+        if not (env.get(prefix + 'COORDINATOR') and env.get(prefix + 'SESSION_ID')
+                and env.get(prefix + 'SESSION_MODEL') and os.path.islink(path)
+                and os.path.realpath(path) == os.path.realpath(CONFIG_DIR)):
+            continue
+        for field in ('COORDINATOR', 'SESSION_ID', 'SESSION_MODEL', 'REPO', 'PLAN', 'MODEL_RUN'):
+            if prefix + field in env:
+                env.setdefault('MAXXFACTORY_' + field, env[prefix + field])
+        if env.get(prefix + 'FULL_ACCESS_SESSION') == env['MAXXFACTORY_SESSION_ID'] == env[prefix + 'SESSION_ID']:
+            env.setdefault('MAXXFACTORY_FULL_ACCESS_SESSION', env[prefix + 'SESSION_ID'])
+        break
+
+
+inherit_session(os.environ)
 REG = os.path.join(CONFIG_DIR, 'models.json')
 VERDICTS = ('approve', 'changes_required')
 SEVERITIES = ('blocker', 'major', 'minor')
@@ -20,13 +43,15 @@ BLOCKING = ('blocker', 'major')
 IMPACTS = ('fatal', 'severe', 'moderate')
 FINDING_CLASSES = ('kpi-blocking', 'hardening', 'out-of-scope')  # only the first is folded into a plan; the others are parked as ideas
 COSTS = ('high', 'mid', 'cheap', 'free')
-# Project directory and ticket-branch prefix (2026-11-23: renamed from `.autopilot/` and `autopilot/`). Projects
-# started before keep their `.autopilot/` until `bin/state migrate` moves it (never in the middle of a run), and
-# ticket branches created before keep their `autopilot/<NAME>` name until they are merged and removed.
-PROJECT_DIR, LEGACY_PROJECT_DIR = '.maxxfactory', '.autopilot'
-BRANCH_PREFIX, LEGACY_BRANCH_PREFIXES = 'maxxfactory/', ('autopilot/',)
-TICKET_BRANCH_PREFIXES = (BRANCH_PREFIX,) + LEGACY_BRANCH_PREFIXES
-IGNORE_PREFIXES = (PROJECT_DIR + '/', LEGACY_PROJECT_DIR + '/', '.tmp/')
+PROJECT_DIR = '.maxxfactory'
+BRANCH_PREFIX = 'maxxfactory/'
+# An explicitly selected earlier namespace can still participate in branch
+# cleanup. Never infer permission to delete branches from a directory name.
+PREVIOUS = os.environ.get('MAXXFACTORY_PREVIOUS_NAMESPACE', '')
+if PREVIOUS and (not re.fullmatch('[a-z][a-z0-9_-]*', PREVIOUS) or PREVIOUS in ('git', 'maxxfactory')):
+    sys.exit('invalid MAXXFACTORY_PREVIOUS_NAMESPACE')
+TICKET_BRANCH_PREFIXES = (BRANCH_PREFIX,) + ((PREVIOUS + '/',) if PREVIOUS else ())
+IGNORE_PREFIXES = (PROJECT_DIR + '/', '.tmp/') + (('.' + PREVIOUS + '/',) if PREVIOUS else ())
 
 
 def now():
@@ -95,48 +120,89 @@ def update_reg(fn):
         return out
 
 
+def previous_dir(repo):
+    """Recognize only private, ignored project state with the original run schema."""
+    if PREVIOUS:
+        return '.' + PREVIOUS
+    if not os.path.exists(os.path.join(repo, '.git')):
+        return None
+    matches = []
+    for path in Path(repo).glob('.*/state.json'):
+        folder = os.path.dirname(path)
+        name = os.path.basename(folder)
+        if name in (PROJECT_DIR, '.git') or not re.fullmatch(r'\.[a-z][a-z0-9_-]*', name):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        alias = os.path.islink(folder)
+        if alias and os.path.realpath(folder) != os.path.realpath(os.path.join(repo, PROJECT_DIR)):
+            continue
+        if git(repo, 'check-ignore', '-q', '--', name if alias else name + '/state.json').returncode:
+            continue
+        try:
+            st = read_json(path)
+        except (ValueError, OSError):
+            continue
+        if (isinstance(st, dict) and isinstance(st.get('branch'), str) and
+                isinstance(st.get('inflight'), dict) and isinstance(st.get('queue'), list)
+                and isinstance(st.get('done'), list)):
+            matches.append(name)
+    if len(matches) > 1:
+        sys.exit('multiple earlier run directories, select MAXXFACTORY_PREVIOUS_NAMESPACE')
+    return matches[0] if matches else None
+
+
 def pdir(repo, *parts):
-    """The project's working directory `<repo>/.maxxfactory` (joined with `parts`). A project started before the rename
-    keeps its `<repo>/.autopilot` (read and written in place) until `bin/state migrate` moves it."""
-    new, old = os.path.join(repo, PROJECT_DIR), os.path.join(repo, LEGACY_PROJECT_DIR)
-    if not os.path.exists(os.path.join(new, 'state.json')) and os.path.isdir(old) and not os.path.islink(old):
-        return os.path.join(old, *parts)
-    return os.path.join(new, *parts)
+    """Prefer current state. Never create a new project under an earlier name."""
+    if not os.path.exists(os.path.join(repo, PROJECT_DIR, 'state.json')):
+        old = previous_dir(repo)
+        if old and os.path.isfile(os.path.join(repo, old, 'state.json')):
+            return os.path.join(repo, old, *parts)
+    return os.path.join(repo, PROJECT_DIR, *parts)
 
 
 def ticket_branch(repo, name):
-    """The branch of a ticket worktree: the `autopilot/<NAME>` branch an older version created when it exists (its work
-    stays where it is), else `maxxfactory/<NAME>`."""
-    for pre in LEGACY_BRANCH_PREFIXES:
-        if git(repo, 'rev-parse', '-q', '--verify', 'refs/heads/' + pre + name).returncode == 0:
-            return pre + name
+    """Reuse an existing ticket branch while an older project is being migrated."""
+    old = previous_dir(repo)
+    if old:
+        branch = old[1:] + '/' + name
+        if not git(repo, 'rev-parse', '-q', '--verify', 'refs/heads/' + branch).returncode:
+            return branch
     return BRANCH_PREFIX + name
 
 
-def ensure_ignored(repo):
-    """`.maxxfactory/` and the legacy `.autopilot` (directory or the link `bin/state migrate` leaves) in
-    `.git/info/exclude`, so neither ever shows up as an untracked tree."""
+def reserved_dir(repo, name):
+    """Protect Git, run state, migration links and recovery storage."""
+    if name in ('.git', PROJECT_DIR) or (PREVIOUS and name == '.' + PREVIOUS):
+        return True
+    folder = os.path.join(repo, name)
+    return name.startswith('.') and (os.path.isfile(os.path.join(folder, 'state.json'))
+                                     or os.path.isdir(os.path.join(folder, 'gc')))
+
+
+def ensure_ignored(repo, previous=None):
+    """Keep local run state and any migration link out of Git."""
     p = subprocess.run(['git', '-C', repo, 'rev-parse', '--git-common-dir'], capture_output=True, text=True)
     git_dir = (p.stdout or '').strip()
     if p.returncode != 0 or not git_dir:
         return
     excl = os.path.join(git_dir if os.path.isabs(git_dir) else os.path.join(repo, git_dir), 'info', 'exclude')
     os.makedirs(os.path.dirname(excl), exist_ok=True)
-    prev = open(excl).read() if os.path.exists(excl) else ''
+    prev = Path(excl).read_text() if os.path.exists(excl) else ''
     lines = prev.splitlines()
-    add = [x for x in (PROJECT_DIR + '/', LEGACY_PROJECT_DIR) if x not in lines]
+    add = [x for x in (PROJECT_DIR + '/', previous) if x and x not in lines]
     if add:
-        open(excl, 'w').write(prev + ('\n' if prev and not prev.endswith('\n') else '') + ''.join(x + '\n' for x in add))
+        Path(excl).write_text(prev + ('\n' if prev and not prev.endswith('\n') else '') + ''.join(x + '\n' for x in add))
 
 
 def migrate_project_dir(repo):
-    """Moves a legacy `<repo>/.autopilot` to `<repo>/.maxxfactory` and leaves `.autopilot` as a link to it, so paths
-    recorded before (briefs, logs, a coordinator's notes) still resolve. Refused while the pipeline lock is held or a
-    background job runs: a run is never moved under its feet. Returns a one-line message."""
-    new, old = os.path.join(repo, PROJECT_DIR), os.path.join(repo, LEGACY_PROJECT_DIR)
-    if os.path.islink(old) or not os.path.isdir(old):
+    """Migrate idle state, retaining a link for paths in existing briefs."""
+    previous = previous_dir(repo)
+    new = os.path.join(repo, PROJECT_DIR)
+    if not previous or os.path.islink(os.path.join(repo, previous)) or not os.path.isfile(os.path.join(repo, previous, 'state.json')):
         ensure_ignored(repo)
         return 'nothing to migrate: %s is the project directory' % pdir(repo)
+    old = os.path.join(repo, previous)
     if os.path.exists(new):
         raise SystemExit('state migrate: both %s and %s exist: merge them by hand, then rerun' % (old, new))
     if clock_alive(repo):
@@ -146,8 +212,8 @@ def migrate_project_dir(repo):
         raise SystemExit('state migrate: background job(s) running: %s: wait for them, then rerun' % ', '.join(busy))
     os.rename(old, new)
     os.symlink(PROJECT_DIR, old)
-    ensure_ignored(repo)
-    return 'moved %s -> %s (%s left as a link)' % (old, new, LEGACY_PROJECT_DIR)
+    ensure_ignored(repo, previous)
+    return 'moved %s -> %s (%s left as a link)' % (old, new, previous)
 
 
 def state_path(repo):
@@ -160,9 +226,9 @@ def load_state(repo):
 
 
 def host_id():
-    """The name of this machine in a project's `run_host` lock: $AUTOPILOT_HOST, else the short host name."""
+    """The name of this machine in a project's `run_host` lock: $MAXXFACTORY_HOST, else the short host name."""
     import socket
-    return (os.environ.get('AUTOPILOT_HOST') or socket.gethostname().split('.')[0] or 'localhost').strip()
+    return (os.environ.get('MAXXFACTORY_HOST') or socket.gethostname().split('.')[0] or 'localhost').strip()
 
 
 def run_host(st):
@@ -324,7 +390,7 @@ def in_worktrees_dir(repo, path, st=None):
 
 def spotlight_count(d):
     """Items Spotlight has indexed under d: None when it cannot tell (not macOS, no mdfind, empty dir, error)."""
-    mdfind = os.environ.get('AUTOPILOT_MDFIND') or shutil.which('mdfind')
+    mdfind = os.environ.get('MAXXFACTORY_MDFIND') or shutil.which('mdfind')
     if not mdfind or not os.path.isdir(d) or not os.listdir(d):
         return None
     n = 0
@@ -377,8 +443,8 @@ SPOTLIGHT_PROCS = ('mds', 'mds_stores', 'fseventsd')
 
 def spotlight_load():
     """[(name, pid, cpu %, rss MB)] of the Spotlight server processes. [] when not macOS or ps fails.
-    Tests: AUTOPILOT_PS_SPOTLIGHT holds the `ps -axco pid,pcpu,rss,comm` output to read instead."""
-    out = os.environ.get('AUTOPILOT_PS_SPOTLIGHT')
+    Tests: MAXXFACTORY_PS_SPOTLIGHT holds the `ps -axco pid,pcpu,rss,comm` output to read instead."""
+    out = os.environ.get('MAXXFACTORY_PS_SPOTLIGHT')
     if out is None:
         if sys.platform != 'darwin':
             return []
@@ -492,15 +558,15 @@ def update_state(repo, fn):
 
 
 def find_repo(required=True, start=None):
-    if os.environ.get('AUTOPILOT_REPO'):
-        return os.environ['AUTOPILOT_REPO']
+    if os.environ.get('MAXXFACTORY_REPO'):
+        return os.environ['MAXXFACTORY_REPO']
     d = os.path.abspath(start or os.getcwd())
     while d != '/':
         if os.path.exists(state_path(d)):
             return d
         d = os.path.dirname(d)
     if required:
-        sys.exit('no .maxxfactory/state.json found above the current directory (set AUTOPILOT_REPO)')
+        sys.exit('no .maxxfactory/state.json found above the current directory (set MAXXFACTORY_REPO)')
     return None
 
 
@@ -688,7 +754,7 @@ def last_ok(r, keys):
 
 # ---------- critical alerts (the coordinator must tell the owner; see bin/alert) ----------
 # One JSON object per line: id, level, kind (vendor_out | pool_blocked), key (vendor or pool), at, message, details,
-# acked_at, resolved_at. Written to <repo>/.maxxfactory/alerts.jsonl, or to $AUTOPILOT_CONFIG_DIR/alerts.jsonl when the
+# acked_at, resolved_at. Written to <repo>/.maxxfactory/alerts.jsonl, or to $MAXXFACTORY_CONFIG_DIR/alerts.jsonl when the
 # writer runs outside a project. An alert stays listed until it is acknowledged, even once resolved, so an outage that
 # ended while the owner was away is still reported.
 
@@ -863,7 +929,7 @@ def snapshot(cwd, ignore_prefixes=IGNORE_PREFIXES):
     """Tracked changes as a stash commit (does not touch files), staged state, untracked files in a tar, HEAD."""
     if not is_git(cwd):
         return None
-    d = tempfile.mkdtemp(prefix='autopilot-snap-')
+    d = tempfile.mkdtemp(prefix='maxxfactory-snap-')
     snap = {'stash': git(cwd, 'stash', 'create').stdout.strip() or None, 'tar': os.path.join(d, 'untracked.tar'),
             'cached': git(cwd, 'diff', '--cached', '--binary').stdout, 'ignore': ignore_prefixes, 'head': head_state(cwd)}
     files = [f for f in untracked(cwd) if not f.startswith(ignore_prefixes)]
@@ -1250,12 +1316,12 @@ def account_key(m, a):
 
 
 def detect_coordinator(ad=None):
-    """(cli, account) of the coordinator session this process runs under, or None. $AUTOPILOT_COORDINATOR
+    """(cli, account) of the coordinator session this process runs under, or None. $MAXXFACTORY_COORDINATOR
     (`<cli>` or `<cli>/<account>`) wins; else the first adapter whose `coordinator_env` variable is set in this
     process (Claude Code sets CLAUDECODE, ...), with the account its `account_env` gives in this process (unset = the
     CLI's default home). Every bin/ script runs as a child of the coordinator, so it inherits that environment."""
     ad = ad if ad is not None else adapters()
-    forced = os.environ.get('AUTOPILOT_COORDINATOR', '').strip()
+    forced = os.environ.get('MAXXFACTORY_COORDINATOR', '').strip()
     if forced:
         cli, _, acct = forced.partition('/')
         a = ad.get(cli)
@@ -1377,9 +1443,9 @@ def weight(r, m, acct, capacity=None, a=None):
 
 
 def rng(r=None):
-    """Random source of the draws: seeded by $AUTOPILOT_SEED or models.json `seed` for reproducible runs and tests."""
+    """Random source of the draws: seeded by $MAXXFACTORY_SEED or models.json `seed` for reproducible runs and tests."""
     import random
-    seed = os.environ.get('AUTOPILOT_SEED') or (r or {}).get('seed')
+    seed = os.environ.get('MAXXFACTORY_SEED') or (r or {}).get('seed')
     return random.Random(seed) if seed not in (None, '') else random.Random()
 
 
@@ -2221,7 +2287,7 @@ def ci_findings(repo, st=None):
     work is ready to merge) turns the rule off: CI is then meant to run."""
     st = load_state(repo) if st is None else st
     br = st.get('branch')
-    gh = os.environ.get('AUTOPILOT_GH') or shutil.which('gh')
+    gh = os.environ.get('MAXXFACTORY_GH') or shutil.which('gh')
     if not st.get('push') or not br or st.get('pr_ready') or not gh or gh == 'off':
         return None
 
@@ -2294,7 +2360,7 @@ def gc_stashes(repo, keep_ids=(), dry=False):
     common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
     if not common or not stale():
         return []
-    lock = os.path.join(common, 'autopilot-rebase.lock')
+    lock = os.path.join(common, 'maxxfactory-rebase.lock')
     try:
         os.mkdir(lock)
     except OSError:
@@ -2666,7 +2732,7 @@ def login_status(a, home=None):
 def logins(reg=None, ad=None, min_hours=48, repo=None):
     """One row per account the run depends on: every account with a selectable roster entry, plus the coordinator's
     own. `problem` is set when the account is not logged in, or its login expires within `min_hours`."""
-    if os.environ.get('AUTOPILOT_LOGIN_CHECK') == 'off':
+    if os.environ.get('MAXXFACTORY_LOGIN_CHECK') == 'off':
         return []
     ad = ad or adapters()
     reg = reg if reg is not None else load_reg(warn=False)
@@ -2700,7 +2766,7 @@ def headless():
     """True on a machine without a desktop session (a server reached over SSH): logins must use a device code or a
     pasted URL instead of opening a browser (adapter `account_login.login_headless`)."""
     if sys.platform == 'darwin':
-        return bool(os.environ.get('SSH_CONNECTION')) and not os.environ.get('AUTOPILOT_DESKTOP')
+        return bool(os.environ.get('SSH_CONNECTION')) and not os.environ.get('MAXXFACTORY_DESKTOP')
     return not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
 
 

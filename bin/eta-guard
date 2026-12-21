@@ -49,7 +49,7 @@ def has_eta(text):
 
 def missing_milestones(text, repo):
     """Names of the open milestones that have no bar line in the message."""
-    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta'), '--json'], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
+    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta'), '--json'], cwd=repo, env=dict(os.environ, MAXXFACTORY_REPO=repo),
                        capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
     try:
         rows = json.loads(p.stdout).get('milestones') or []
@@ -61,7 +61,7 @@ def missing_milestones(text, repo):
 
 def settings_path(project):
     if project:
-        import autopilot_lib as lib
+        import maxxfactory_lib as lib
         return os.path.join(lib.find_repo(), '.claude', 'settings.local.json')
     return os.path.join(os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude'), 'settings.json')
 
@@ -105,7 +105,7 @@ def cmd_status():
 
 def continuation(repo, st, event, msg):
     """Match the recorded coordinator, never a planner or another CLI in the same checkout."""
-    import autopilot_lib as lib
+    import maxxfactory_lib as lib
     import model_policy
     sessions = model_policy.read(repo).get('sessions', {})
     sid = event.get('session_id')
@@ -140,11 +140,9 @@ def continuation(repo, st, event, msg):
 
 def hook():
     ev = json.load(sys.stdin)
-    # 2026-12-19: accept both worker markers used by older runtime copies.
-    if (ev.get('stop_hook_active') or os.environ.get('AUTOPILOT_MODEL_RUN')
-            or os.environ.get('MAXXFACTORY_MODEL_RUN')):
+    import maxxfactory_lib as lib
+    if ev.get('stop_hook_active') or os.environ.get('MAXXFACTORY_MODEL_RUN'):
         return 0
-    import autopilot_lib as lib
     repo = lib.find_repo(required=False, start=ev.get('cwd') or os.getcwd())
     if not repo:
         return 0
@@ -186,7 +184,7 @@ def hook():
     silent = missing == [] and not re.search(r'optimi[sz]ation|ACCELERATE', str(msg or ''), re.I)
     if missing == [] and not silent:
         return 2 if needs_revision else 0
-    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta'), '--no-actions'], cwd=repo, env=dict(os.environ, AUTOPILOT_REPO=repo),
+    p = subprocess.run([os.path.join(os.path.dirname(SELF), 'eta'), '--no-actions'], cwd=repo, env=dict(os.environ, MAXXFACTORY_REPO=repo),
                        capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
     lines = [x for x in p.stdout.splitlines() if x.strip() and not x.startswith('ASK OWNER: ')]
     if p.returncode or not lines:

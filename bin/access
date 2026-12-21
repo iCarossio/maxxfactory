@@ -19,7 +19,7 @@ A CLI is "logged in" when its own read-only identity command exits 0. Extend the
 import json, os, re, shutil, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 CLIS = {  # name: read-only command that exits 0 only when logged in
     'gh (GitHub)': ['gh', 'auth', 'status'], 'vercel': ['vercel', 'whoami'], 'wrangler (Cloudflare)': ['wrangler', 'whoami'],

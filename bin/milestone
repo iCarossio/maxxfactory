@@ -25,7 +25,7 @@ and their Linear milestone never gets a target date.
   milestone file <ISSUE,...> [--into ID] --by <who> --source <kind:ref> [--why "..."] [--no-linear] [--dry-run]
                                         put existing tickets into a milestone (see "No ticket outside a milestone")
   milestone sync [--decision D-n]... [--dry-run]
-  milestone tidy [--dry-run]             delete empty milestones the plan dropped, archive empty autopilot projects, sync ticket states
+  milestone tidy [--dry-run]             delete empty milestones the plan dropped, archive empty MaxxFactory projects, sync ticket states
   milestone proposed [--drop ID]         list (or drop) milestones drafted but not approved; bin/eta shows them
   milestone parts <spec.json | tickets.json> [--apply]   the groups of tickets that are safe for the Express lane (see "Express parts")
   milestone whatif --out PATH           state with every proposed milestone added (used by bin/eta)
@@ -156,10 +156,10 @@ keeps every prior tidy line, so a heartbeat that changes nothing does not erase 
 tidy (also run by sync): 
   a. deletes this project's milestones that have no issues and are not in state.json `milestones` (matched by
      linear_id or name). Never the "Ideas (unscheduled)" milestone, never one with any issue.
-  b. archives empty projects this autopilot created for the repo, excluding the current project. Creation is
+  b. archives empty projects MaxxFactory created for the repo, excluding the current project. Creation is
      `project_created: true` on `.maxxfactory/plan/**/tickets.created.json` (that file's `project_id`, or
      `created_project_id` when a plan was folded into another project), a legacy reserved `pending` project id, or
-     state.json `autopilot_project_ids`. An imported destination (`project_created: false`) is not evidence.
+     state.json `maxxfactory_project_ids`. An imported destination (`project_created: false`) is not evidence.
   c. ticket states follow state.json: `inflight` -> In Progress (else the team's started state), `done` -> Done
      (completed type), tickets waiting in `queue` or `stages` stay in an unstarted or backlog state. Only a state
      that differs is written. One line per change. --dry-run prints the same lines with a `would ` prefix and writes
@@ -172,7 +172,7 @@ Exit: 0 ok; 1 invalid input or a failed step (rerun resumes); 2 a review step ga
 import argparse, datetime as dt, importlib.machinery, importlib.util, json, os, re, subprocess, sys, tempfile, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 
 BIN = lib.HERE
 IDENT = re.compile(r'^[A-Z][A-Z0-9]*-\d+$')
@@ -202,7 +202,7 @@ def die(msg, code=1):
 
 
 def env(repo):
-    e = dict(os.environ, AUTOPILOT_REPO=repo)
+    e = dict(os.environ, MAXXFACTORY_REPO=repo)
     key = lib.env_lookup('LINEAR_API_KEY', repo)[0]  # environment, linear_key_file, then the project's .env
     if key:
         e['LINEAR_API_KEY'] = key
@@ -581,7 +581,7 @@ def drop_review_worktree(repo, wt):
     subprocess.run(['git', '-C', repo, 'worktree', 'prune'], capture_output=True, text=True)
 
 
-def ensure_autopilot_ignored(repo):
+def ensure_maxxfactory_ignored(repo):
     """The review worktree lives under the project directory and must not show up as an untracked tree."""
     lib.ensure_ignored(repo)
 
@@ -594,7 +594,7 @@ def make_review_worktree(repo, mid):
     reads state.json from --repo, so the main state is copied in; the milestone input, the plan text and
     --out-dir stay absolute paths in the main repo.
     """
-    ensure_autopilot_ignored(repo)
+    ensure_maxxfactory_ignored(repo)
     wt = lib.pdir(repo, 'review-wt', mid)
     if os.path.lexists(wt):
         drop_review_worktree(repo, wt)
@@ -826,7 +826,7 @@ def cmd_add(a):
     section = render_section(spec, mid, lane=lane)
     status['lane'] = {k: lane[k] for k in ('lane', 'computed', 'why', 'lines', 'mechanical_lines', 'risk')}
     write_text(os.path.join(d, 'section.md'), section)
-    plan_path = os.environ.get('AUTOPILOT_PLAN') or os.path.join(repo, 'PLAN.md')
+    plan_path = os.environ.get('MAXXFACTORY_PLAN') or os.path.join(repo, 'PLAN.md')
     if not os.path.exists(plan_path): die(f'{plan_path} not found: the milestone section and its decision go there')
     planner = a.planner or st.get('planner') or st.get('coordinator')
     ran_review_now = False
@@ -1296,16 +1296,19 @@ def cmd_recompute(a):
     show_schedule(s['stages'], s['critical_path'])
 
 
-def autopilot_project_ids(repo, st):
-    """Return projects with evidence of creation by this autopilot, never mere import destinations.
+def maxxfactory_project_ids(repo, st):
+    """Return projects with evidence of creation by MaxxFactory, never mere import destinations.
 
     `project_created: true` is that evidence (`bin/linear import`, or the MCP checkpoint documented in
     maxxfactory-plan step 7). When the plan is folded into another project, `project_id` may name the
-    destination and `created_project_id` keeps the project this autopilot created: only the latter is
+    destination and `created_project_id` keeps the project MaxxFactory created: only the latter is
     a candidate. A missing flag still counts for a legacy reserved `pending` project id. `project_created:
     false` is an imported destination and is ignored.
     """
-    ids = set(st.get('autopilot_project_ids') or [])
+    ids = set(st.get('maxxfactory_project_ids') or [])
+    previous = lib.previous_dir(repo)
+    if previous:
+        ids.update(st.get(previous[1:] + '_project_ids') or [])
     base = lib.pdir(repo, 'plan')
     for root, _, files in os.walk(base):
         if 'tickets.created.json' not in files:
@@ -1335,7 +1338,7 @@ def tidy_summary(nm, np, ns):
 
 
 def tidy(repo, dry=False):
-    """Delete empty dropped milestones, archive empty autopilot projects, and move ticket states to match state.json.
+    """Delete empty dropped milestones, archive empty MaxxFactory projects, and move ticket states to match state.json.
     Returns (summary line, (milestones, projects, states)). Prints one line per change; --dry-run writes nothing."""
     st = lib.load_state(repo)
     lin = linear(repo)
@@ -1355,7 +1358,7 @@ def tidy(repo, dry=False):
             if not dry:
                 lin.delete_milestone(m['id'])
             nm += 1
-        for opid in autopilot_project_ids(repo, st):
+        for opid in maxxfactory_project_ids(repo, st):
             if opid == pid:
                 continue
             status = lin.project_status(opid)

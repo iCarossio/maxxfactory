@@ -86,7 +86,7 @@ automatic escalation after round 3 applies. Every fix brief ends with the rule t
 the `Touches` nor the really changed files of a ticket in flight (shared test and docs paths excepted; `Touches` is not
 a fence for the reviewer: each round logs `outside Touches: ...`).
 A blocked implementer that only asks for files (`NEEDS:` line) is granted them by the loop, `max_grants` times per
-ticket, unless a path is reserved (`.maxxfactory/` (`.autopilot/` before 2026-11-23), `reserved_paths`, the ticket's `Do not touch:` line) or claimed by
+ticket, unless a path is reserved (`.maxxfactory/`, `reserved_paths`, the ticket's `Do not touch:` line) or claimed by
 another ticket in flight; triage, stuck or approved tickets unanswered for `attention_minutes` raise a CRITICAL alert, up to `target_inflight` (0: 2 x max_jobs).
 Free space (2026-12-05): every pass measures the repo's disk, its worktrees directory and every temporary directory
 (TMPDIR, /tmp, CLAUDE_CODE_TMPDIR; a Linux /tmp is often a RAM tmpfs). Below min(`min_free_gb` 10, `min_free_percent` 20
@@ -105,7 +105,7 @@ Tests: PIPELINE_SYNC=1 runs every dispatch in the foreground; PIPELINE_RUN_MODEL
 import datetime as dt, fcntl, glob, json, os, re, signal, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 SELF = os.path.realpath(__file__)
@@ -167,7 +167,7 @@ def tool(name):
 
 
 def env(**extra):
-    e = dict(os.environ, AUTOPILOT_REPO=M)
+    e = dict(os.environ, MAXXFACTORY_REPO=M)
     for k, v in extra.items():
         if v is None:
             e.pop(k, None)
@@ -445,7 +445,7 @@ def needs_of(res, name):
 def grant(t, v, st, c, need):
     """A blocked round that only asks for files is settled by the loop (2026-11-23: four tickets blocked on a file
     waited 4 h 20 for a coordinator session that was silent, with two approved tickets unmerged behind them).
-    Granted: every path is inside the repo, is not reserved (`.maxxfactory/` (`.autopilot/` before 2026-11-23), `.git/`, `reserved_paths`, the ticket's
+    Granted: every path is inside the repo, is not reserved (`.maxxfactory/`, `.git/`, `reserved_paths`, the ticket's
     `Do not touch:` line) and is claimed by no other ticket in flight (its `Touches` and the files it really
     changed; a file its `Touches` names counts even under a shared test or docs directory); at most `max_grants` times per ticket. Returns (granted, reason)."""
     k = int(v.get('grants') or 0)
@@ -460,7 +460,7 @@ def grant(t, v, st, c, need):
         dnt |= {p.strip().rstrip('/') for p in re.findall(r'`([^`]+)`', l)}
     need = [os.path.normpath(p) for p in need]
     for p in need:
-        if os.path.isabs(p) or p.startswith('..') or ' ' in p or re.match(r'\.(maxxfactory|autopilot|git)(/|$)', p):
+        if os.path.isabs(p) or p.startswith('..') or ' ' in p or lib.reserved_dir(M, p.split('/', 1)[0]):
             return False, '%s is outside the repo or reserved' % p
         if c['reserved_paths'] and re.search(c['reserved_paths'], p):
             return False, '%s matches reserved_paths' % p
@@ -581,8 +581,8 @@ def stack_snapshot(st, p):
     of its branch, made without touching its worktree or index. Returns the sha."""
     v = st['inflight'][p]; wt = wt_of(st, p, v)
     idx = os.path.join(PD, 'stack-%s-%d.index' % (p, os.getpid()))
-    e = dict(env(), GIT_INDEX_FILE=idx, GIT_AUTHOR_NAME='autopilot', GIT_AUTHOR_EMAIL='autopilot@localhost',
-             GIT_COMMITTER_NAME='autopilot', GIT_COMMITTER_EMAIL='autopilot@localhost')
+    e = dict(env(), GIT_INDEX_FILE=idx, GIT_AUTHOR_NAME='maxxfactory', GIT_AUTHOR_EMAIL='maxxfactory@localhost',
+             GIT_COMMITTER_NAME='maxxfactory', GIT_COMMITTER_EMAIL='maxxfactory@localhost')
 
     def g(*a):
         q = subprocess.run(['git', '-C', wt] + list(a), capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL)
@@ -773,7 +773,7 @@ def merge_round(t, v, st, c, why):
             '- `git status` first. A rebase in progress: resolve every conflicted (UU) file keeping the intent of both sides, '
             'no conflict markers left, `git add` it, then `GIT_EDITOR=true git rebase --continue`, until the rebase completes '
             '(this round is the one exception to the no-git rule: finishing that rebase is the job; no other commit). The '
-            'ticket\'s uncommitted work is the last commit of the rebase (`autopilot-wip ...`): keep it a commit.\n'
+            'ticket\'s uncommitted work is the last commit of the rebase (`maxxfactory-wip ...`): keep it a commit.\n'
             '- Unmerged (UU) files without a rebase in progress (a stash re-applied with conflicts): resolve them the same way '
             'and `git add` them.\n'
             '- Never drop, pop or clear stash entries (they are backups), never `git reset --hard`, `git checkout -- .`, '
@@ -1483,7 +1483,7 @@ def cmd_run(a):
     next_updates = 0
     while True:
         del EVENTS[:]
-        if time.monotonic() >= next_updates and os.getenv('AUTOPILOT_TOOL_UPDATES') != 'off':
+        if time.monotonic() >= next_updates and os.getenv('MAXXFACTORY_TOOL_UPDATES') != 'off':
             next_updates = time.monotonic() + 600
             try:
                 result = subprocess.run([sys.executable, os.path.join(os.path.dirname(SELF), 'tool-updates'), 'apply'],

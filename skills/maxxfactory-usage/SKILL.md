@@ -3,7 +3,7 @@ name: maxxfactory-usage
 description: Show how many tokens went through the AI coding harnesses (Claude Code, Codex, pi, opencode, Grok, Antigravity, ...), in total and per harness, for today, the last 7 days and the last 30 days, read from the logs the CLIs keep locally. Use when the user asks "/maxxfactory-usage", "how many tokens did we use", "token usage per harness", "token consumption today / this week / this month". For quota left and reset times, use /maxxfactory-status.
 ---
 
-# Autopilot: usage
+# MaxxFactory: usage
 
 **Caveman, always.** Your first action: invoke the `caveman` skill and keep it for the whole session (again after a resume or compaction). If it is not installed, follow its rules anyway: answer first, no ceremony, numbers verbatim.
 

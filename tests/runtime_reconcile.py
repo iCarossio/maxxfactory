@@ -13,7 +13,7 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bin'))
-import autopilot_lib as lib
+import maxxfactory_lib as lib
 import model_policy as policy
 
 
@@ -25,14 +25,61 @@ def load_function(script, name, namespace):
 
 
 class ReconcileTests(unittest.TestCase):
-    def test_worker_launch_keeps_both_markers(self):
+    def test_existing_coordinator_retains_identity_only_for_the_same_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = pathlib.Path(tmp) / 'settings'
+            config.mkdir()
+            previous = config.with_name('previous')
+            previous.symlink_to(config, target_is_directory=True)
+            session = {'PRIOR_CONFIG_DIR': str(previous), 'PRIOR_SESSION_ID': 'current',
+                       'PRIOR_SESSION_MODEL': 'worker', 'PRIOR_COORDINATOR': 'fixture',
+                       'PRIOR_FULL_ACCESS_SESSION': 'current', 'PRIOR_REPO': tmp}
+            with mock.patch.object(lib, 'CONFIG_DIR', str(config)):
+                env = dict(session)
+                lib.inherit_session(env)
+                self.assertEqual(env['MAXXFACTORY_SESSION_ID'], 'current')
+                self.assertEqual(env['MAXXFACTORY_REPO'], tmp)
+                self.assertEqual(env['MAXXFACTORY_FULL_ACCESS_SESSION'], 'current')
+                for override in ({'PRIOR_CONFIG_DIR': tmp}, {'MAXXFACTORY_SESSION_ID': 'other'},
+                                 {'PRIOR_FULL_ACCESS_SESSION': 'other'}):
+                    env = dict(session, **override)
+                    lib.inherit_session(env)
+                    self.assertNotIn('MAXXFACTORY_FULL_ACCESS_SESSION', env)
+
+    def test_private_state_discovery_and_migration(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(lib, 'PREVIOUS', ''):
+            root = pathlib.Path(tmp)
+            subprocess.run(['git', 'init', '-q', tmp], check=True)
+            prior = root / '.earlier'
+            prior.mkdir()
+            canonical = root / '.maxxfactory'
+            state = prior / 'state.json'
+            state.write_text(json.dumps(dict(branch='main', inflight={}, queue=[], done=[])))
+            self.assertEqual(lib.pdir(tmp), str(canonical))
+            (root / '.gitignore').write_text('.earlier/\n.other/\n')
+            self.assertEqual(lib.pdir(tmp), str(prior))
+            other = root / '.other'
+            other.mkdir()
+            (other / 'state.json').write_text('{}')
+            self.assertEqual(lib.pdir(tmp), str(prior))
+            (other / 'state.json').write_text(state.read_text())
+            with self.assertRaises(SystemExit):
+                lib.migrate_project_dir(tmp)
+            (other / 'state.json').unlink()
+            lib.migrate_project_dir(tmp)
+            self.assertTrue(prior.samefile(canonical))
+            self.assertEqual(lib.previous_dir(tmp), '.earlier')
+            self.assertEqual(lib.pdir(tmp), str(canonical))
+            self.assertIn('nothing to migrate', lib.migrate_project_dir(tmp))
+
+    def test_worker_launch_preserves_inherited_markers(self):
         supervise = load_function('run-model', 'supervise', {'subprocess': subprocess})
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(subprocess, 'Popen', side_effect=FileNotFoundError) as launch:
-                self.assertEqual(supervise(['fake'], tmp, 1, 1, tmp + '/log', {'KEPT': 'yes'}),
+                self.assertEqual(supervise(['fake'], tmp, 1, 1, tmp + '/log', {'PRIOR_MODEL_RUN': '1', 'KEPT': 'yes'}),
                                  ('fake not installed', 'missing'))
             env = launch.call_args.kwargs['env']
-            self.assertEqual([env[k] for k in ('AUTOPILOT_MODEL_RUN', 'MAXXFACTORY_MODEL_RUN', 'KEPT')],
+            self.assertEqual([env[k] for k in ('PRIOR_MODEL_RUN', 'MAXXFACTORY_MODEL_RUN', 'KEPT')],
                              ['1', '1', 'yes'])
 
     def test_merge_keeps_named_notes_and_restores_foreign_evidence(self):
@@ -73,8 +120,8 @@ class PhasePolicyTests(unittest.TestCase):
             'coord': {'cli': 'claude', 'model': 'claude-opus-test', 'level': 1, 'vendor': 'anthropic'},
             'reviewer': {'cli': 'codex', 'model': 'gpt-test-sol', 'level': 1, 'vendor': 'openai'},
         }, 'health': {}}
-        env = mock.patch.dict(os.environ, {'AUTOPILOT_SESSION_ID': 'current-session',
-            'AUTOPILOT_SESSION_MODEL': 'claude-fable-test', 'CLAUDE_MODEL': '', 'CODEX_MODEL': ''})
+        env = mock.patch.dict(os.environ, {'MAXXFACTORY_SESSION_ID': 'current-session',
+            'MAXXFACTORY_SESSION_MODEL': 'claude-fable-test', 'CLAUDE_MODEL': '', 'CODEX_MODEL': ''})
         env.start(); self.addCleanup(env.stop)
         patch = mock.patch.object(lib, 'load_reg', return_value=self.reg)
         patch.start(); self.addCleanup(patch.stop)
@@ -88,7 +135,7 @@ class PhasePolicyTests(unittest.TestCase):
 
     def test_a_new_session_cannot_inherit_the_previous_coordinator_model(self):
         (self.repo / '.maxxfactory/state.json').write_text(json.dumps({'coordinator': 'coord'}))
-        with mock.patch.dict(os.environ, AUTOPILOT_SESSION_MODEL='', CLAUDE_MODEL='', CODEX_MODEL=''):
+        with mock.patch.dict(os.environ, MAXXFACTORY_SESSION_MODEL='', CLAUDE_MODEL='', CODEX_MODEL=''):
             self.assertIn('active model unknown', policy.guard_coordinate(str(self.repo)))
 
     def test_approval_scope_does_not_cross_model_session_phase_or_project(self):
@@ -113,7 +160,7 @@ class PhasePolicyTests(unittest.TestCase):
                               + json.dumps({'type': 'assistant', 'message': {'model': 'claude-fable-test'}}) + '\n')
         event = {'cwd': str(self.repo), 'session_id': 'current-session',
                  'transcript_path': str(transcript), 'tool_input': {'command': '/runtime/bin/pipeline start ENG-1'}}
-        with mock.patch.dict(os.environ, AUTOPILOT_SESSION_MODEL='claude-opus-test', AUTOPILOT_REPO=str(self.repo)):
+        with mock.patch.dict(os.environ, MAXXFACTORY_SESSION_MODEL='claude-opus-test', MAXXFACTORY_REPO=str(self.repo)):
             self.assertIn('Tier 0', policy.hook(event))
             event['tool_input']['command'] = '/runtime/bin/pipeline status'
             self.assertIsNone(policy.hook(event))
@@ -130,7 +177,7 @@ class PhasePolicyTests(unittest.TestCase):
         (config / 'models.json').write_text(json.dumps(self.reg))
         result = subprocess.run([str(ROOT / 'bin/phase-policy'), 'check', '--phase', 'coordinate',
             '--model', 'coord', '--session', 'current-session', '--record', '--repo', str(self.repo)],
-            capture_output=True, text=True, env=dict(os.environ, AUTOPILOT_CONFIG_DIR=str(config)))
+            capture_output=True, text=True, env=dict(os.environ, MAXXFACTORY_CONFIG_DIR=str(config)))
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads((self.repo / '.maxxfactory/state.json').read_text())
         self.assertEqual((state['planner'], state['coordinator']), ('planner', 'coord'))
@@ -142,7 +189,7 @@ class PhasePolicyTests(unittest.TestCase):
                         'commit', '-q', '--allow-empty', '-m', 'base'], check=True)
         policy.record(repo, 'planning', 'reviewer', 'current-session', 'Use Tier 1 for this planning review.')
         make = load_function('milestone', 'make_review_worktree', {'lib': lib, 'os': os,
-            'subprocess': subprocess, 'ensure_autopilot_ignored': lib.ensure_ignored,
+            'subprocess': subprocess, 'ensure_maxxfactory_ignored': lib.ensure_ignored,
             'drop_review_worktree': lambda *a: None, 'die': self.fail})
         wt = make(repo, 'review')
         self.assertTrue(policy.approved(wt, 'planning', 'reviewer'))
@@ -168,8 +215,8 @@ class PhasePolicyTests(unittest.TestCase):
         config = self.repo / 'config'; config.mkdir()
         (config / 'models.json').write_text(json.dumps(self.reg))
         result = subprocess.run([str(ROOT / 'bin/finish'), 'ENG-1', 'subject', 'body'],
-            capture_output=True, text=True, env=dict(os.environ, AUTOPILOT_REPO=str(self.repo),
-                                                   AUTOPILOT_CONFIG_DIR=str(config)))
+            capture_output=True, text=True, env=dict(os.environ, MAXXFACTORY_REPO=str(self.repo),
+                                                   MAXXFACTORY_CONFIG_DIR=str(config)))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn('Tier 0', result.stderr)
         self.assertEqual(json.loads((self.repo / '.maxxfactory/state.json').read_text()), {})
@@ -189,8 +236,8 @@ class PhasePolicyTests(unittest.TestCase):
         fake.write_text('#!/bin/sh\ntouch "' + str(marker) + '"\nexit 1\n')
         fake.chmod(0o700)
         brief = self.repo / 'draft-brief.md'; brief.write_text('Draft the plan only.')
-        env = dict(os.environ, AUTOPILOT_CONFIG_DIR=str(config), AUTOPILOT_REPO=str(self.repo),
-                   AUTOPILOT_LOGIN_CHECK='off', AUTOPILOT_GH='off', AUTOPILOT_NO_DISCOVER='1',
+        env = dict(os.environ, MAXXFACTORY_CONFIG_DIR=str(config), MAXXFACTORY_REPO=str(self.repo),
+                   MAXXFACTORY_LOGIN_CHECK='off', MAXXFACTORY_GH='off', MAXXFACTORY_NO_DISCOVER='1',
                    PATH=str(tools) + os.pathsep + os.environ['PATH'])
         result = subprocess.run([str(ROOT / 'bin/run-model'), 'run', 'plan', str(brief),
                                  str(self.repo / 'draft.md'), '--cwd', str(self.repo), '--model', 'reviewer'],
@@ -202,7 +249,7 @@ class PhasePolicyTests(unittest.TestCase):
     def test_hook_missing_roster_fails_closed(self):
         event = {'cwd': str(self.repo), 'model': 'claude-fable-test',
                  'tool_input': {'command': '/runtime/bin/pipeline start ENG-1'}}
-        env = dict(os.environ, AUTOPILOT_CONFIG_DIR=str(self.repo / 'no-roster'), AUTOPILOT_REPO=str(self.repo))
+        env = dict(os.environ, MAXXFACTORY_CONFIG_DIR=str(self.repo / 'no-roster'), MAXXFACTORY_REPO=str(self.repo))
         result = subprocess.run([str(ROOT / 'bin/phase-policy'), 'hook'], input=json.dumps(event),
                                 capture_output=True, text=True, env=env)
         self.assertEqual(result.returncode, 2)

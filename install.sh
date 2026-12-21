@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh [--agents] [--import <models.json>]
 # Symlinks the eleven skills into ~/.claude/skills (and ~/.agents/skills with --agents, for other harnesses that read
-# the Agent Skills layout), then creates the user config ($AUTOPILOT_CONFIG_DIR, default ~/.config/maxxfactory)
+# the Agent Skills layout), then creates the user config ($MAXXFACTORY_CONFIG_DIR, default ~/.config/maxxfactory)
 # from templates/models.json, or from an existing roster with --import.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

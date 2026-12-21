@@ -36,7 +36,7 @@ if ps.returncode != 0:
 if only is None:
     try:
         sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-        import autopilot_lib as lib
+        import maxxfactory_lib as lib
         pat = (lib.load_state(lib.find_repo()) or {}).get('docker_reap_only')
         if pat: only = re.compile(pat)
     except Exception:
