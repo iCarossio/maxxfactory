@@ -32,7 +32,8 @@
                                                        # what the owner pays for, per account (every key of that account); reserved = never used
   harness whoami                                       # the coordinator account detected for this session (never configured): its keys are
                                                        # last resort, cheap roles only, quota-guarded
-  harness set <key> <level|subscription|plan|excluded|vendor> <value>   # one field, validated (excluded "" re-enables)
+  harness set <key> <level|also|subscription|plan|excluded|vendor> <value>   # one field, validated (excluded "" re-enables;
+                                                       # also "0" = also holds Tier 0, also "" = its `level` only)
   harness remove <key>
   harness set-home <cli> <old-home> <new-home>         # point every roster entry of <cli> using <old-home> at <new-home> (after you moved the directory)
   harness new <name> --binary B --vendor V --argv '<json list of strings with {prompt} [{model}] [{out}]>' [--output stdout|file]
@@ -190,13 +191,12 @@ def cmd_list(args):
         h = r['health'].get(k); cooled = h and lib.parse_time(h['until']) > nowt
         health = f"cool {lib.parse_time(h['until']).astimezone():%d %H:%M}" if cooled else 'ok'
         acc = m.get('account_label') or (lib.account_of(m, a) if a else '?')
-        lv = lib.level_of(r, m, a) if a else None
         sub = m.get('subscription') or '?'
         if a and lib.on_coordinator_account(r, m, a): sub += ' (COORDINATOR)'
         exr = lib.excluded_reason(r, k, m, a) if a else None
         state = 'REFUSED: ' + bad[k] if k in bad else ('EXCLUDED: ' + exr if exr else
                 ('CLI NOT INSTALLED' if a and not lib.installed(a) else roles_of(r, k, members)))
-        print(f"{k:<24} {m['cli']:<9} {m['model'][:40]:<40} {acc[:30]:<30} {(lib.vendor_of(m, a) if a else '?'):<10} {str(lv):<4} {sub:<12} {health:<12} {state}")
+        print(f"{k:<24} {m['cli']:<9} {m['model'][:40]:<40} {acc[:30]:<30} {(lib.vendor_of(m, a) if a else '?'):<10} {'+'.join(map(str, lib.levels_of(r, m, a) if a else ())) or '?':<4} {sub:<12} {health:<12} {state}")
 
 
 def default_level(r, model, m):
@@ -386,7 +386,7 @@ def summary(r, ad):
         if not t1:
             probs.append('no Tier 0 or Tier 1 model of another vendor than the coordinator (%s): plan reviews and pre-mortems cannot run' % ', '.join(sorted(cv)))
     # Planning is Tier 0 first, and the Express lane is Tier 1 work (2026-11-25): say what each can run on.
-    if 0 in lib.roles(r)['plan_review'] and not any(lib.level_of(r, r['models'][k], ad[r['models'][k]['cli']]) == 0 for k in lib.candidates(r, 'plan_review', ad)):
+    if 0 in lib.roles(r)['plan_review'] and not any(0 in lib.levels_of(r, r['models'][k], ad[r['models'][k]['cli']]) for k in lib.candidates(r, 'plan_review', ad)):
         probs.append('no Tier 0 model in the roster: planning or review on Tier 1 requires explicit scoped owner approval; plan_tier0=false alone does not grant consent')
     xi = [k for k in lib.candidates(r, 'express_implement', ad) if not r['models'][k].get('no_implement')]
     if not xi:
@@ -531,7 +531,7 @@ def cmd_whoami(args):
 
 def cmd_set(args):
     key, field, value = args[0], args[1], args[2] if len(args) > 2 else ''
-    if field not in ('level', 'subscription', 'plan', 'excluded', 'vendor', 'cli'): sys.exit('harness set: level|subscription|plan|excluded|vendor|cli')
+    if field not in ('level', 'also', 'subscription', 'plan', 'excluded', 'vendor', 'cli'): sys.exit('harness set: level|also|subscription|plan|excluded|vendor|cli')
     if field == 'cli' and value not in lib.adapters(): sys.exit(f'harness set: no adapter for {value}')
     ad = lib.adapters()
 
@@ -539,6 +539,7 @@ def cmd_set(args):
         m = r['models'].get(key) or sys.exit(f'unknown key {key}')
         nm = dict(m)
         if field == 'level': nm['level'] = int(value)
+        elif field == 'also': nm['also'] = [int(x) for x in value.split(',') if x]  # "" = the primary tier only
         elif field == 'excluded' and not value: nm.pop('excluded', None)
         else: nm[field] = value
         probs = lib.entry_problems(r, key, nm, ad)

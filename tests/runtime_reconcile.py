@@ -133,6 +133,21 @@ class PhasePolicyTests(unittest.TestCase):
             with self.subTest(phase=phase, model=model):
                 self.assertEqual(policy.problem(str(self.repo), phase, model) is None, allowed)
 
+    def test_a_model_with_two_tiers_plans_and_coordinates_without_an_exception(self):
+        self.reg['models']['both'] = {'cli': 'claude', 'model': 'claude-opus-5-6', 'level': 1, 'vendor': 'anthropic'}
+        for name in ('both', 'claude-opus-5-6'):
+            for phase in ('planning', 'coordinate'):
+                with self.subTest(name=name, phase=phase):
+                    self.assertIsNone(policy.problem(str(self.repo), phase, name))
+        self.assertIsNotNone(policy.problem(str(self.repo), 'planning', 'claude-opus-5-5'))
+        self.assertEqual(lib.levels_of({}, {'cli': 'claude', 'model': 'claude-opus-4-20250514'}), (1,))
+        with mock.patch.object(lib, 'installed', return_value=True), mock.patch.object(lib, 'project_excludes', return_value={}):
+            self.assertIn('both', lib.candidates(self.reg, 'plan_review'))
+            self.assertIn('both', lib.candidates(self.reg, 'coordinate'))
+            self.assertNotIn('both', lib.candidates(self.reg, 'implement'))
+        self.reg['models']['both']['also'] = []  # the entry's own choice wins over the table
+        self.assertIsNotNone(policy.problem(str(self.repo), 'planning', 'both'))
+
     def test_a_new_session_cannot_inherit_the_previous_coordinator_model(self):
         (self.repo / '.maxxfactory/state.json').write_text(json.dumps({'coordinator': 'coord'}))
         with mock.patch.dict(os.environ, MAXXFACTORY_SESSION_MODEL='', CLAUDE_MODEL='', CODEX_MODEL=''):

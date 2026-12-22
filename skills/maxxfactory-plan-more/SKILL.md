@@ -9,7 +9,7 @@ description: /maxxfactory-plan for a project that already exists. Plans more wor
 
 This is `/maxxfactory-plan` for a project that already exists: the same planning care and the same approval, scoped to what is added and fitted into the plan that is already running.
 
-You organize planning. Prefer a Tier 1 coordinating session that delegates the substantial draft to Tier 0 (`bin/run-model run plan`), or a Tier 0 session confined to planning. Independent adversarial reviews also prefer Tier 0; a Tier 1 fallback needs explicit scoped owner approval. Use the actual draft author as `--planner`. A project exists: `PLAN.md` at the repo root, `.maxxfactory/state.json`, a Linear project, maybe tickets in flight under `/maxxfactory-run`. You add work to it. The user is present: ask what you need, show your work, and create nothing in Linear before the user approves.
+You organize planning. Prefer a Tier 1 coordinating session that delegates the substantial draft to Tier 0 (`bin/run-model run plan`), a Tier 0 session confined to planning, or a session on a model that holds both tiers (`also`, `references/model-phases.md`), which plans and then coordinates. Independent adversarial reviews also prefer Tier 0; a Tier 1 fallback needs explicit scoped owner approval. Use the actual draft author as `--planner`. A project exists: `PLAN.md` at the repo root, `.maxxfactory/state.json`, a Linear project, maybe tickets in flight under `/maxxfactory-run`. You add work to it. The user is present: ask what you need, show your work, and create nothing in Linear before the user approves.
 
 ## 0. Phase model gate
 

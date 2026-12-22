@@ -21,6 +21,17 @@ def identity(reg, name):
     return name, lib.table_level(reg, name or '')[0]
 
 
+def tiers(reg, name):
+    """Every tier the model holds (2026-12-22): Tier 0 and 1 for a model that both plans and coordinates."""
+    ad = lib.adapters()
+    entries = [reg['models'][name]] if name in reg.get('models', {}) else [
+        m for m in reg.get('models', {}).values() if m.get('model') == name]
+    if not entries:  # a model id outside the roster: the tier table alone
+        level, row = lib.table_level(reg, name or '')
+        return set() if level is None else {level, *row.get('also', [])}
+    return set.intersection(*(set(lib.levels_of(reg, m, ad.get(m['cli']))) for m in entries))
+
+
 def session_id():
     value = (os.getenv('MAXXFACTORY_SESSION_ID') or os.getenv('CLAUDE_SESSION_ID')
              or os.getenv('CODEX_THREAD_ID'))
@@ -85,7 +96,7 @@ def approved(repo, phase, model, session=None, reg=None):
 
 
 def planning_allowed(repo, key, reg):
-    return identity(reg, key)[1] == 0 or approved(repo, 'planning', key, reg=reg)
+    return 0 in tiers(reg, key) or approved(repo, 'planning', key, reg=reg)
 
 
 def problem(repo, phase, model=None, session=None, reg=None):
@@ -95,7 +106,7 @@ def problem(repo, phase, model=None, session=None, reg=None):
     if level is None:
         return 'active model unknown; identify the current model with phase-policy check --model <roster-key-or-id>'
     expected = [0] if phase == 'planning' else [1, 2] if phase == 'implementation' else [1]
-    if level in expected or approved(repo, phase, mid, sid, reg):
+    if tiers(reg, model) & set(expected) or approved(repo, phase, mid, sid, reg):
         return None
     return ('%s uses Tier %s (%s); default is Tier %s. STOP: switch model%s or ask the owner for explicit '
             'approval for this model, phase and session. A request to implement, a technical sign-off, '

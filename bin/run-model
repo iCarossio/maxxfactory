@@ -434,7 +434,7 @@ def cmd_run(args):
         if why: refuse(role, issue, 'roster entry %s refused by the policy: %s' % (k, why), model=k)
         exr = lib.excluded_reason(r, k, m, a)
         if exr: refuse(role, issue, '%s is excluded: %s' % (k, exr), model=k)
-        lv = lib.level_of(r, m, a)
+        lv = lib.level_for(r, m, a, levels)  # a model may hold two tiers: the one this role takes
         if lv == 0 and 0 not in levels and '--allow-tier0' not in args:
             refuse(role, issue, '%s is Tier 0: outside the plan roles it is never selected without the owner opt-in --allow-tier0' % k, model=k)
         if lv == 0 and role not in lib.PLANNING_ROLES and (not repo or not policy.approved(repo, 'implementation', k, reg=r)):
@@ -456,7 +456,7 @@ def cmd_run(args):
         if k not in r['models'] or not lib.runnable(r, k, role, ad) or k in excluded:  # roster edited or cooled down while this run was going
             continue
         m = r['models'][k]; a = ad.get(m['cli'])
-        if role in lib.PLANNING_ROLES and lib.level_of(r, m, a) != 0:
+        if role in lib.PLANNING_ROLES and 0 not in lib.levels_of(r, m, a):
             if not repo or not policy.approved(repo, 'planning', k, reg=r):
                 tried.append(f'{k}:approval_required')
                 continue
@@ -493,7 +493,7 @@ def cmd_run(args):
             if repo:
                 lib.update_state(repo, lambda st: st.setdefault('credit_runs', []).append(
                     {'at': now().isoformat(), 'role': role, 'issue': issue, 'model': k, 'account': acct}))
-        if role in lib.PLANNING_ROLES and 0 in levels and lib.level_of(r, m, a) != 0:
+        if role in lib.PLANNING_ROLES and 0 in levels and 0 not in lib.levels_of(r, m, a):
             # Planning is Tier 0 first: a lower tier runs only when no Tier 0 model is eligible, and it is logged.
             print('run-model: tier fallback: %s by %s (Tier %s): no eligible Tier 0 model of another vendor than the planner'
                   % (role, k, lib.level_of(r, m, a)), file=sys.stderr)
@@ -502,7 +502,7 @@ def cmd_run(args):
                     {'at': now().isoformat(), 'role': role, 'issue': issue, 'model': k, 'level': lib.level_of(r, m, a)}))
         lib.update_reg(lambda rr: rr.setdefault('last_used', {}).__setitem__(acct, now().isoformat()))
         res = run_one(r, k, kind, brief, out, cwd); tried.append(f"{k}:{res['status']}")
-        res['level'] = lib.level_of(r, m, a); res['run_role'] = role
+        res['level'] = lib.level_for(r, m, a, levels); res['run_role'] = role
         if credits:
             res['extra_credits'] = True
             if res['status'] == 'quota':  # the credits are not there: wait for the reset like any other model

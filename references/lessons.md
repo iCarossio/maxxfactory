@@ -509,3 +509,9 @@ Ticket integration and runtime delivery now strip recognized agent co-author lin
 Skills, settings, scripts and tests used different names for the same runtime. An older configuration path also held live rosters and credentials.
 
 MaxxFactory now uses one module, one default configuration directory and the `MAXXFACTORY_` environment prefix. Existing coordinators retain their session identity when the previous configuration path links to the current directory. Idle projects can migrate private state without losing recorded paths. Only an explicit previous namespace extends branch cleanup.
+
+## A model fit for planning and coordination had to switch or ask for an exception (2026-12-22)
+
+One session planned on a strong flagship model, then wanted to coordinate the same work. Each roster entry held a single tier, so the phase gate refused one of the two phases whichever tier the entry was given.
+
+An entry now has a primary `level` and may hold more tiers in `also`, from the tier table or the roster. Phase checks and role draws accept any tier the model holds; an entry's own value wins over the table. Plan reviews still go to another vendor than the author's.

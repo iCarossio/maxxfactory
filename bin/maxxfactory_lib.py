@@ -1056,6 +1056,8 @@ def validate_reasons(j):
 #          vendor than the planner is eligible and healthy, a plan role takes a Tier 1 model instead of waiting, logged
 #          (run-model, state.json `tier_fallbacks`). models.json `"plan_tier0": false` keeps the plan roles on Tier 1.
 #          Any other role: never automatic (owner opt-in per run: run-model --allow-tier0 --model KEY).
+#   Two tiers (2026-12-22): a tier table row or a roster entry may add `also: [0]` to its `level`. The model then counts in
+#          every tier it holds (`levels_of`): one model can plan as Tier 0 and coordinate as Tier 1, without an exception.
 #   Tier 1 flagship: coordination of a run; the plan roles when no Tier 0 is eligible; the Express lane (2026-11-25):
 #          `express_implement` writes a small change in one worktree and `express_review` reviews its final diff (two
 #          reviewers of two vendors, in parallel). Outside Express it never implements, and reviews a ticket's code
@@ -1105,6 +1107,7 @@ FREE_ID = re.compile(r'(?:[-:/]free)(?:#.*)?$|^openrouter/openrouter/free', re.I
 # Speed variants have no row: they are refused (FAST_ID).
 DEFAULT_TIER_TABLE = [
     {'match': r'mythos|fable', 'level': 0}, {'match': r'gpt-[\d.]+-astra', 'level': 0}, {'match': r'gemini-[\d.]+-carbon', 'level': 0},
+    {'match': r'claude-opus-(?:5-(?:[6-9]|\d\d)|[6-9]|\d\d)(?!\d)', 'level': 1, 'also': [0], 'why': 'Opus 5.6 and later plan as Tier 0 and coordinate as Tier 1 (2026-12-22)'},
     {'match': r'claude-opus', 'level': 1}, {'match': r'gpt-[\d.]+-sol', 'level': 1}, {'match': r'gemini-[\d.]+-argon', 'level': 1},
     {'match': r'muse-spark', 'level': 1}, {'match': r'kimi-k\d', 'level': 1},
     {'match': r'qwen[\d.]+-max', 'level': 1}, {'match': r'deepseek-v[\d.]+-pro', 'level': 1},
@@ -1184,6 +1187,27 @@ def level_of(r, m, a=None):
     return table_level(r, m.get('model', ''))[0]
 
 
+def levels_of(r, m, a=None):
+    """Every tier the entry holds, primary (`level_of`) first; () = unknown. The others come from the entry's own `also`,
+    else from its tier table row, as long as the entry keeps that row's level. A forced Tier 4 holds nothing else."""
+    lv = level_of(r, m, a)
+    if lv is None:
+        return ()
+    if forced_four(m, a):
+        return (lv,)
+    also = m.get('also')
+    if also is None:
+        tl, e = table_level(r, m.get('model', ''))
+        also = e.get('also') or [] if e and tl == lv else []
+    return tuple(dict.fromkeys([lv] + [int(x) for x in also]))
+
+
+def level_for(r, m, a, allowed):
+    """The tier the entry serves a role with: the first of the role's tiers it holds, else its primary tier."""
+    held = levels_of(r, m, a)
+    return next((x for x in allowed if x in held), level_of(r, m, a))
+
+
 def entry_problems(r, key, m, ad=None):
     """Why the policy refuses a roster entry ([] = valid): unknown harness, a vendor reached through another vendor's
     CLI, a declared vendor that contradicts the model id, a speed variant without `allow_fast`, no level, an unknown
@@ -1210,6 +1234,8 @@ def entry_problems(r, key, m, ad=None):
         out.append('no level (set `level` 0-4, or add the family to the tier table)')
     elif lv not in LEVELS:
         out.append('level %r not in 0-4' % lv)
+    if any(x not in LEVELS for x in m.get('also') or []):
+        out.append('also %r not in 0-4' % (m['also'],))
     if m.get('subscription') is not None and m['subscription'] not in SUBSCRIPTIONS:
         out.append('subscription %r not in %s' % (m['subscription'], ', '.join(SUBSCRIPTIONS)))
     return out
@@ -1461,7 +1487,7 @@ def candidates(r, name, ad=None):
     out = []
     for k, m in r.get('models', {}).items():
         a = ad.get(m.get('cli'))
-        if k in bad or not a or excluded_reason(r, k, m, a, pex) or level_of(r, m, a) not in allowed or not installed(a):
+        if k in bad or not a or excluded_reason(r, k, m, a, pex) or not allowed & set(levels_of(r, m, a)) or not installed(a):
             continue
         out.append(k)
     return out
@@ -1502,7 +1528,7 @@ def pool(r, name, ad=None, rand=None):
             if x <= 0 or i == len(live) - 1:
                 order.append(k); live.pop(i); break
     if role in PLANNING_ROLES:  # stable: the weighted draw order is kept inside each tier
-        order.sort(key=lambda k: level_of(r, r['models'][k], ad[r['models'][k]['cli']]))
+        order.sort(key=lambda k: min(levels_of(r, r['models'][k], ad[r['models'][k]['cli']])))
     order += credit + [k for _, k in sorted(cooling)]
     if coord and (role in CHEAP_ROLES or not order):
         order += coord
