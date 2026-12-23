@@ -550,6 +550,9 @@ def run_args(t, v):
     if express:
         # Direct lane: the fix goes back to the model that wrote the change (it falls through the draw only if that one is out).
         first = (lib.implementers_of(M, t)[0] or [None])[0] if v.get('lane') == 'direct' and r > 1 else None
+        dp = (lib.load_state(M).get('pipeline') or {}).get('direct_prefer') if v.get('lane') == 'direct' else None
+        if dp:  # owner opt-in: Direct rounds on the implement role's tier, preferring this key (no escalation)
+            return '%s-impl-%s' % (t, r), ['--role', 'implement', '--no-escalate', '--prefer', dp]
         return '%s-impl-%s' % (t, r), ['--role', 'express_implement'] + (['--prefer', first] if first else [])
     return '%s-impl-%s' % (t, r), (['--role', 'fix'] if r > 1 else [])
 
