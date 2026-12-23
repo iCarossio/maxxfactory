@@ -563,3 +563,27 @@ Decisions recorded with it:
 - The group is settled when all its fix tickets are merged. `bin/blitz settle` closes only the ones that do not move; the group goes on waiting for the others.
 - The fix tickets of one review count as one ticket towards the next group. Counted one by one they would almost fill a group, and each review would cause the next.
 - States written before the change hold one fix ticket per group and are read as before. A big fix ticket that is already running goes on as it is.
+
+## The disk fills with caches, Docker leftovers and test files no repository owns (2026-12-23)
+
+Symptom: a development machine with several projects had about 1 % of its disk free although `bin/gc` ran every hour. A Linux server had filled its disk with one Node compile cache. The pipeline held for free space and waited for a person.
+
+Cause:
+
+- `bin/gc` and `bin/clean` look at one repository. Package caches, the Docker build cache, untagged images and temporary files belong to the machine, so no script removed them. Test runs add to them all day.
+- A removed test container leaves its unnamed volume behind, and nothing refers to it afterwards. Hundreds had piled up.
+- A finished project has no pipeline, so its last worktrees were never collected.
+- The hold for free space raised an alert and freed nothing.
+
+What the runtime does now: `bin/pipeline` starts `bin/sweep` in the background every `pipeline.sweep_hours` (24), and at once, at most hourly, during a hold for free space. One lock and one clock in the config directory serve every project of the machine.
+
+Decisions recorded with it:
+
+- Removing a container together with its unnamed volumes (`docker rm -v`) was tried and dropped: the dry run listed the stopped database of an idle project. Its data would have gone with it.
+- The sweep never removes a running container (`docker-reap --stopped`), and a stopped one only a week after it stopped. The first dry run listed a shared test database: nine hours old, no compose project, no restart policy, no owning process, and in use by every check of a live project.
+- A cache goes only above a size limit (10 GB). Emptying it every day would make each worktree download its dependencies again.
+- What may hold another project's data needs the project's word: tagged images (`docker_image_only`) and unnamed volumes (`pipeline.sweep_volumes`). A Docker daemon on another machine is never cleaned.
+- Not in the list, although they were large: the Go module cache and the Yarn 2+ cache (installed projects read them directly), simulators, models, recovery archives. A recovery archive is saved work, so a person decides.
+- On macOS deleted files stay on the disk while a local Time Machine snapshot holds them: `tmutil listlocalsnapshots /` shows them. `du` counts files that APFS shares between copies more than once.
+
+Running projects: a pipeline that already runs keeps its loaded code until its next restart. `bin/sweep` shows the plan now, `bin/sweep --apply` carries it out.

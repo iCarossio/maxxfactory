@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""docker-reap [--apply] [--min-age-hours H] [--keep PATTERN ...] [--only PATTERN]
+"""docker-reap [--apply] [--stopped] [--min-age-hours H] [--keep PATTERN ...] [--only PATTERN]
 
 Remove dead containers: ones that are no longer in use by anything running on this machine.
 A container is dead when ALL of these hold:
@@ -15,13 +15,17 @@ Scope: only containers whose name matches --only (or the project's state.json `d
 candidates; other projects share the Docker daemon and their containers are never removed (seen: a reaper run
 from one project removed another project's dev proxy). Without a scope it only reports, never removes.
 Without --apply it only prints what it would remove (one line per container). With --apply it runs
-`docker rm -f <name>` on exactly those names. Never restarts or stops the Docker daemon.
+`docker rm -f <name>` on exactly those names; the volumes stay, also the unnamed ones (they can hold a database; see
+`pipeline.sweep_volumes` in bin/sweep). --stopped (2026-12-23, what bin/sweep uses with nobody watching): never a running
+container, since a shared test database that runs all day has no owning process either, and the age counts from the moment
+the container stopped, not from its creation. Never restarts or stops the Docker daemon.
 Exit 0 always unless docker itself is unreachable (exit 2).
 """
 import datetime as dt, json, os, re, subprocess, sys
 
 args = sys.argv[1:]
 apply = '--apply' in args
+stopped = '--stopped' in args
 min_age = 2.0
 keep = []
 only = None
@@ -59,11 +63,17 @@ for line in ps.stdout.splitlines():
     insp = subprocess.run(['docker', 'inspect', cid], capture_output=True, text=True).stdout
     try:
         info = json.loads(insp)[0]
-        created = dt.datetime.fromisoformat(re.sub(r'\.(\d{6})\d*', r'.\1', info['Created']).replace('Z', '+00:00'))
+        when = info['Created']
+        ended = (info.get('State') or {}).get('FinishedAt') or ''
+        if stopped and ended and not ended.startswith('0001-'):  # year 1: it never ran
+            when = ended
+        created = dt.datetime.fromisoformat(re.sub(r'\.(\d{6})\d*', r'.\1', when).replace('Z', '+00:00'))
     except (ValueError, IndexError, KeyError):
         continue
     labels = (info.get('Config') or {}).get('Labels') or {}
     restart = ((info.get('HostConfig') or {}).get('RestartPolicy') or {}).get('Name') or 'no'
+    if stopped and state not in ('exited', 'created', 'dead'):
+        continue
     if state == 'running' and ('com.docker.compose.project' in labels or restart != 'no'):
         continue
     age_h = (now - created).total_seconds() / 3600

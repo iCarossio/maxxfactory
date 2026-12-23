@@ -4,7 +4,7 @@
 set -u
 H="$(cd "$(dirname "$0")/.." && pwd)"; export H
 SCR=$(mktemp -d "${TMPDIR:-/tmp}/maxxfactory-selftest.XXXXXXXX") || exit 1; SCR=$(cd "$SCR" && pwd -P); LPID=""; trap '[ -n "$LPID" ] && kill $LPID 2>/dev/null; rm -rf "$SCR"' EXIT
-export MAXXFACTORY_CONFIG_DIR=$SCR/cfg3; mkdir -p "$SCR/fake"; export MAXXFACTORY_LOGIN_CHECK=off MAXXFACTORY_GH=off
+export MAXXFACTORY_CONFIG_DIR=$SCR/cfg3; mkdir -p "$SCR/fake"; export MAXXFACTORY_LOGIN_CHECK=off MAXXFACTORY_GH=off MAXXFACTORY_SWEEP=off  # a test never sweeps the real machine
 printf '#!/bin/sh\necho "${FAKE_MD_COUNT:-0}"\n' > $SCR/mdfind; chmod +x $SCR/mdfind; export MAXXFACTORY_MDFIND=$SCR/mdfind MAXXFACTORY_PS_SPOTLIGHT="" MAXXFACTORY_SPOTLIGHT_ALLOWED=0 MAXXFACTORY_SPOTLIGHT_RESTART_CMD=false  # never the real Spotlight index, server load or a real restart  # never probe the real CLIs here
 PASS=0; FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got '$2' want '$3'"; fi; }
@@ -1602,12 +1602,24 @@ OUT=$($PL start P-hold 2>&1); RC=$?
 check "pipeline start refuses while space is low" "$RC $(echo "$OUT" | grep -c '^pipeline start: HOLD: free space low') $(ST P-hold)" "1 1 gone"
 : > $PR/.maxxfactory/pipeline/approved.txt; : > $PR/.maxxfactory/pipeline/attention.txt
 check "wait-approval wakes on a hold that began during the wait" "$(timeout 30 $PL wait-approval --interval 1 --tick 20 | grep -c '^HOLD: free space low')" "1"
+# machine sweep: started by the hold (no size limit), then only when due; the clock is shared by every project
+printf 'import sys; open("%s", "a").write(" ".join(sys.argv[1:]) + "\\n")\n' $PLD/sweep.log > $SCR/fake/fake-sweep
+SWT() { MAXXFACTORY_SWEEP=on PIPELINE_SWEEP=$SCR/fake/fake-sweep TICK; }
+rm -f $PLD/sweep.log $MAXXFACTORY_CONFIG_DIR/sweep.json; SWT
+check "free space below the floor starts a sweep without the size limit" "$(cat $PLD/sweep.log)" "--apply --due 1.0 --low"
+echo '{}' > $MAXXFACTORY_CONFIG_DIR/sweep.json; SWT
+check "a hold sweeps at most once an hour" "$(grep -c . $PLD/sweep.log)" "1"
 $H/bin/state set pipeline.min_free_gb 0 >/dev/null; TICK
 check "space back: hold lifted, alert resolved, the ticket moves on" "$(ST P-warn | cut -d' ' -f2) $($PL status | grep -c '^HOLD:') $($H/bin/alert list | grep 'free space low' | grep -c resolved)" "review 0 1"
 $H/bin/state del pipeline.min_free_gb >/dev/null; $H/bin/state del pipeline.min_free_percent >/dev/null; $H/bin/alert ack all >/dev/null 2>&1
 check "the default floor: min(10 GB, 20% of the size) per filesystem, the temporary directory included" "$(python3 -c "
 import sys,tempfile;sys.path.insert(0,'$H/bin');import maxxfactory_lib as l
 print(l.SPACE_DEFAULTS, tempfile.gettempdir() in l.space_paths('$PR'), '/tmp' in l.space_paths('$PR'))")" "{'min_free_gb': 10, 'min_free_percent': 20} True True"
+rm -f $PLD/sweep.log $MAXXFACTORY_CONFIG_DIR/sweep.json; SWT; echo '{}' > $MAXXFACTORY_CONFIG_DIR/sweep.json; SWT
+check "the pipeline sweeps the machine once per sweep_hours" "$(cat $PLD/sweep.log)" "--apply --due 24.0"
+rm -f $PLD/sweep.log $MAXXFACTORY_CONFIG_DIR/sweep.json; $H/bin/state set pipeline.sweep_hours 0 >/dev/null; SWT
+check "sweep_hours 0 turns the sweep off" "$([ -e $PLD/sweep.log ] && echo swept || echo off)" "off"
+$H/bin/state del pipeline.sweep_hours >/dev/null
 echo "--- pipeline: blockers on start, dead rounds, two-level checks, converging reviews, auto start and merge"
 QT() { printf '# %s title\n\nDo it.\n\nTouches: `%s`, `tests/`\n\n**Acceptance**\n- works\n' $1 $2 > .maxxfactory/tickets/$1.md; }
 $H/bin/state set inflight '{}' >/dev/null; : > $PR/.maxxfactory/pipeline/approved.txt; rm -f $PLD/review.rcs
@@ -2477,6 +2489,13 @@ for cleanup_case in registered_scope_and_stale_base detached_queue_locked_and_op
   python3 -W ignore::ResourceWarning "$H/tests/cleanup_test.py" "CleanupTests.test_$cleanup_case" > "$SCR/cleanup-$cleanup_case.log" 2>&1
   check "cleanup: $cleanup_case" "$?" "0"
 done
+# Machine sweep (2026-12-23): a made-up home and temporary directory, fake process lists and a fake docker; side by side.
+SWEEP_CASES="a_plan_changes_nothing one_clock_and_one_lock_for_the_machine it_can_be_turned_off a_cache_goes_only_above_the_limit_unless_space_is_low a_cache_in_use_stays unreadable_processes_keep_every_file links_and_a_custom_node_cache_are_not_followed read_only_files_and_the_rest_of_a_stopped_sweep_go only_old_unused_leftovers_of_known_tools_go session_scratch_goes_after_a_week_without_any_change docker_keeps_what_may_belong_to_another_project docker_opt_ins_take_only_old_unused_ones only_containers_that_stopped_long_ago_go_and_volumes_stay an_older_docker_and_a_remote_docker only_projects_without_a_running_pipeline_are_collected"
+printf '%s\n' $SWEEP_CASES | xargs -P 5 -n 1 sh -c 'python3 -W ignore::ResourceWarning "$H/tests/sweep_test.py" "SweepTests.test_$1" > "$SCR/sweep-$1.log" 2>&1; echo $? > "$SCR/sweep-$1.rc"' sh
+for sweep_case in $SWEEP_CASES; do
+  check "sweep: $sweep_case" "$(cat "$SCR/sweep-$sweep_case.rc")" "0"
+done
+check "sweep: every case of tests/sweep_test.py runs here" "$(grep -c 'def test_' "$H/tests/sweep_test.py")" "$(echo $SWEEP_CASES | wc -w | tr -d ' ')"
 # Blitz (2026-12-23): each case has its own repo, config and fake CLI, so they run side by side.
 BLITZ_CASES="many_findings_become_one_ticket_per_area never_more_than_six_and_never_two_with_one_file few_findings_stay_one_ticket fix_tickets_wait_for_their_files_and_start_without_auto_start the_fixes_of_one_review_count_as_one_ticket_of_the_next_group settling_closes_only_the_fix_tickets_that_do_not_move only_the_owner_turns_it_on named_agents_replace_the_tiers_until_the_end the_runner_accepts_named_keys_only the_coordinator_reserve_still_holds tickets_merge_on_their_checks_and_a_group_gets_one_review nothing_ships_before_the_review findings_become_a_ticket_and_the_chain_is_bounded the_coordinator_gives_the_findings_of_a_stuck_group a_dropped_fix_ticket_does_not_settle_its_group a_milestone_end_opens_its_group after_the_end_owed_reviews_are_given_and_tickets_get_their_own a_ticket_a_reviewer_approved_is_not_owed_again no_quota_waits_for_the_reset_and_credits_are_used agents_out_of_quota_do_not_make_tickets_stuck a_group_read_only_by_the_authors_model_is_named merges_recorded_out_of_order_stay_in_the_range"
 printf '%s\n' $BLITZ_CASES | xargs -P 5 -n 1 sh -c 'python3 -W ignore::ResourceWarning "$H/tests/blitz_test.py" "BlitzTests.test_$1" > "$SCR/blitz-$1.log" 2>&1; echo $? > "$SCR/blitz-$1.rc"' sh

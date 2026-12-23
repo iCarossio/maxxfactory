@@ -65,7 +65,7 @@ class BlitzTests(unittest.TestCase):
         self.env.update(HOME=str(t / 'home'), PATH=str(self.fake) + os.pathsep + os.environ['PATH'], FAKE=str(self.fake), TMPDIR=str(t),
                         MAXXFACTORY_CONFIG_DIR=str(self.cfg), MAXXFACTORY_REPO=str(self.repo), MAXXFACTORY_SESSION_MODEL=OPUS,
                         MAXXFACTORY_SESSION_ID='blitz-test', MAXXFACTORY_COORDINATOR='claude', MAXXFACTORY_NO_DISCOVER='1',
-                        MAXXFACTORY_TOOL_UPDATES='off', MAXXFACTORY_LOGIN_CHECK='off', MAXXFACTORY_GH='off', MAXXFACTORY_MDFIND='false',
+                        MAXXFACTORY_TOOL_UPDATES='off', MAXXFACTORY_SWEEP='off', MAXXFACTORY_LOGIN_CHECK='off', MAXXFACTORY_GH='off', MAXXFACTORY_MDFIND='false',
                         MAXXFACTORY_PS_SPOTLIGHT='', PIPELINE_SYNC='1', GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@localhost',
                         GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@localhost', GIT_CONFIG_GLOBAL='/dev/null')
         self.git('init', '-qb', 'work')

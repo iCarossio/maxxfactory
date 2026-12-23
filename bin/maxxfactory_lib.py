@@ -1769,6 +1769,24 @@ def space_low(repo, cfg=None):
     return low
 
 
+# --- machine sweep (2026-12-23) ------------------------------------------------------------------
+# Caches, Docker leftovers and temporary files belong to the machine, not to one repo. bin/sweep removes them, one sweep at
+# a time for every project of this user: its stamp is in the config directory. The defaults of its state.json settings:
+SWEEP_DEFAULTS = {'sweep_hours': 24, 'sweep_cache_gb': 10, 'sweep_volumes': False}
+
+
+def sweep_stamp():
+    return os.path.join(CONFIG_DIR, 'sweep.json')
+
+
+def sweep_due(hours):
+    """True when no sweep of this machine started or ended in the last `hours`."""
+    try:
+        return time.time() - os.path.getmtime(sweep_stamp()) >= float(hours) * 3600
+    except OSError:
+        return True
+
+
 def resolve_alert(repo, kind, key):
     if not os.path.exists(alerts_path(repo)):
         return

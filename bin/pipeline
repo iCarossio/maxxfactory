@@ -122,11 +122,14 @@ Free space (2026-12-05): every pass measures the repo's disk, its worktrees dire
 of the size) on any of them, the pass holds: no new check, review, model run, merge or auto start, while running ones go
 on; a CRITICAL alert, a `HOLD:` line under the `RUN:` line of `pipeline status`, `wait-approval` wakes once,
 `pipeline start` refuses (`--force` overrides). The hold lifts by itself once space is back.
+Machine sweep (2026-12-23): every `sweep_hours` the loop starts bin/sweep in the background (caches above `sweep_cache_gb`,
+Docker leftovers, stale temporary files, worktrees of projects whose pipeline does not run), and at once, at most hourly,
+while the pass holds for free space. One sweep at a time for every project on the machine. Log: .maxxfactory/pipeline/sweep.log.
 Express review fallback (2026-12-05): when no Tier 1 reviewer is eligible for an Express or Direct review, bin/review
 gives the round to the Standard review at once (one Tier 2 code reviewer, never an implementer's model), see bin/review.
 Settings: state.json `pipeline` {interval 60, max_jobs 3, max_rounds 5, max_rounds_hard 8, max_merges 3,
 review_retries 3, impl_retries 3, retry_minutes 10, check_timeout_minutes 60, check_silence_minutes 25, max_full_jobs 2,
-final_per_ticket false, ticket_check_budget_minutes 10, auto_merge false, auto_start false, target_inflight 0, batch 5, batch_lines 600, batch_risk false, batch_solo [], setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20}. With the worktree garbage
+final_per_ticket false, ticket_check_budget_minutes 10, auto_merge false, auto_start false, target_inflight 0, batch 5, batch_lines 600, batch_risk false, batch_solo [], setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20, sweep_hours 24, sweep_cache_gb 10, sweep_volumes false}. With the worktree garbage
 collection (`gc_minutes`) the loop also runs the `bin/ci` check: a CI run on a push of the draft project branch is a CRITICAL alert. Log: .maxxfactory/pipeline/pipeline.log.
 Tests: PIPELINE_SYNC=1 runs every dispatch in the foreground; PIPELINE_RUN_MODEL, PIPELINE_REVIEW, PIPELINE_FINISH
 (any bin script name) replace that script.
@@ -159,6 +162,10 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             'max_rounds_hard': 8,     # past max_rounds a review that keeps converging (fewer findings) goes on, up to here
             'merge_prefix': 'feat',   # subject of an automatic merge: `<prefix>: <ticket title> [<ISSUE>]`
             'gc_minutes': 60,         # worktree garbage collection (bin/gc) every N minutes; 0: never
+            # Machine sweep (bin/sweep): caches, Docker leftovers, stale temporary files, worktrees of stopped projects.
+            'sweep_hours': lib.SWEEP_DEFAULTS['sweep_hours'],        # every N hours for the whole machine; 0: never
+            'sweep_cache_gb': lib.SWEEP_DEFAULTS['sweep_cache_gb'],  # a cache is removed above this size only
+            'sweep_volumes': lib.SWEEP_DEFAULTS['sweep_volumes'],    # True: also unnamed Docker volumes no container uses
             'spotlight_minutes': 10,  # Spotlight server load and worktree build caches checked every N minutes; 0: never
             'spotlight_cpu': 50,      # mds, mds_stores or fseventsd at or above this CPU % ...
             'spotlight_mem_gb': 4,    # ... or this much memory: restart mds (bin/spotlight restart) or raise an alert
@@ -1531,8 +1538,10 @@ def space_guard(c):
                    'notified': (was or {}).get('notified')}, open(space_hold_path(), 'w'))
         if not was:
             log(line)
+    sweep(c, low=True)
     lib.raise_alert(M, 'space', 'run', 'CRITICAL: free space low, the pipeline holds new work',
-                    '%s. Free space there (worktree build caches under <worktree>/.tmp, stale temporary files), or lower '
+                    '%s. bin/sweep removes caches, Docker leftovers and stale temporary files by itself; when that is not '
+                    'enough, free space there (worktree build caches under <worktree>/.tmp), or lower '
                     'pipeline.min_free_gb / min_free_percent' % line, {'low': low})
     return line
 
@@ -1584,6 +1593,7 @@ def tick():
         auto_start(st, c, only=BLITZ_FIX.match)
     sync_attention(lib.load_state(M))
     collect(c)
+    sweep(c)
     watch_spotlight(c)
     watch_logins(c)
     watch_coordinator(lib.load_state(M), c)
@@ -1612,6 +1622,23 @@ def watch_logins(c):
                 lib.resolve_alert(M, 'login', key)
     except Exception as e:
         log('login check error %r' % (e,))
+
+
+def sweep(c, low=False):
+    """Machine sweep (bin/sweep), in the background: every `sweep_hours` (24; 0: never), and when the free space is below
+    the floor at most once an hour, then without the size limit of the caches. The clock is shared by every project."""
+    every = float(c.get('sweep_hours') or 0)
+    if every <= 0 or os.environ.get('MAXXFACTORY_SWEEP') == 'off':
+        return
+    every = min(every, 1.0) if low else every
+    if not lib.sweep_due(every):
+        return
+    try:
+        out = os.path.join(PD, 'sweep.log')
+        spawn([sys.executable, tool('sweep'), '--apply', '--due', str(every)] + (['--low'] if low else []), out)
+        log('sweep of the machine started%s (log %s)' % (', free space is low' if low else '', out))
+    except OSError as e:
+        log('sweep error %r' % (e,))
 
 
 def collect(c):

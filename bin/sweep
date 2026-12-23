@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""sweep: free the disk space that belongs to the machine, not to one repository (2026-12-23). macOS and Linux.
+
+  sweep [--apply] [--low] [--due HOURS] [--skip KINDS]
+
+Without --apply it only prints what it would remove. `pipeline run` starts `sweep --apply` in the background every
+`pipeline.sweep_hours` (24; 0: never) and `sweep --apply --low` at once when the free space is below the floor
+(`pipeline.min_free_gb`). One sweep at a time for the whole machine: every project shares its lock and its clock
+(sweep.lock and sweep.json in the config directory). --due HOURS: do nothing when the last one is more recent.
+
+  cache     download and build caches of Node, npm, Yarn 1, node-gyp, pip, Go, Homebrew and the simulators, each one only
+            above `pipeline.sweep_cache_gb` (10): a warm cache keeps installs fast. Unused entries of the uv cache.
+            Xcode DerivedData folders untouched for 7 days.
+  temp      leftovers of known test tools and of this runtime in the temporary directories, untouched for a day;
+            scratch folders of Claude Code sessions untouched for 7 days.
+  docker    build cache above the same limit, untagged images older than 2 days, containers stopped for 7 days
+            (bin/docker-reap --stopped, only in the scope each project declared; their volumes stay). Tagged images only when they match state.json `docker_image_only` (a regex for the images of test
+            runs), and unnamed volumes only with `pipeline.sweep_volumes` true: both can hold another project's data. The
+            setting of any project in the same folder counts, since the clock is shared. Both must be older than 2 days and used by no container.
+  worktree  the collector of bin/gc for the MaxxFactory projects next to this one whose pipeline does not run: a finished
+            project has no clock of its own. Same protections and recovery files. `gc_minutes` 0 there turns it off.
+
+--low ignores the size limit and takes temporary leftovers after 6 hours. In every mode: nothing that a process has open or
+names on its command line (when that cannot be read, nothing but Docker's own leftovers goes), nothing of another user,
+no link, no file in a checkout (see bin/gc, bin/clean and `pipeline.cache_paths`), no named volume, no running container,
+no container outside the project's scope, no Docker daemon on another machine. MAXXFACTORY_SWEEP=off turns it off. Exit 0.
+"""
+import argparse, contextlib, fcntl, os, re, shutil, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import maxxfactory_lib as lib
+
+KINDS = ('cache', 'temp', 'docker', 'worktree')
+HOUR = 3600
+MAC = sys.platform == 'darwin'
+TEMP_NAMES = re.compile(r'(maxxfactory-(snap-|selftest\.|blitz\.)|playwright[-_]|pytest-of-|lighthouse\.|\.?(org\.chromium|com\.google\.Chrome)\.)')
+NODE_DIR = re.compile(r'v\d+\.\d+\.\d+-\w+-[0-9a-f]+-\d+$')  # what Node makes in its compile cache, one per version and user
+TRASH = '.maxxfactory-sweep-'
+INSTALLS = r'(^|/)(npm|npx|yarn|pnpm)(-cli\.js|\.js|\.cjs)?\s+(ci|i|install|add|exec|x|dlx)\b|(^|/)(npx|node-gyp)\s'
+GO = r'(^|/)go\s+(build|test|run|install|vet|mod|generate|tool)\b|/gopls\b'
+XCODE = r'/Xcode[^/]*\.app/Contents/MacOS/Xcode|(^|/)xcodebuild\b|(^|/)swift-(build|test)\b'
+
+
+def run(*cmd, timeout=60, **kw):
+    """(exit code, output, errors); exit code None: not installed or no answer in time."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, stdin=subprocess.DEVNULL, **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, '', str(e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def processes():
+    """Open files and command lines of the machine (the reader bin/gc uses), read again after a minute."""
+    import cleanup_lib
+
+    class Snapshot(cleanup_lib.Processes):
+        def refresh(self):
+            if not self.at or time.monotonic() - self.at > 60:
+                self.at = 0
+                super().refresh()
+                self.at = time.monotonic()  # reading them can take longer than the age it allows
+
+        def running(self, pattern):
+            """True when a command matches, or when the commands cannot be read."""
+            self.refresh()
+            return not self.paths or not self.commands or any(re.search(pattern, c) for c in self.commands)
+    return Snapshot()
+
+
+def temp_roots():
+    out = []
+    for d in (tempfile.gettempdir(), '/tmp', '/var/tmp', os.environ.get('CLAUDE_CODE_TMPDIR') or ''):
+        d = os.path.realpath(d) if d else ''
+        if d and os.path.isdir(d) and d not in out:
+            out.append(d)
+    return out
+
+
+def inside(folder, *levels):
+    """Paths below `folder`, one name pattern (a regex matched from the start) per level. [] when it cannot be read."""
+    try:
+        names = sorted(n for n in os.listdir(folder) if re.match(levels[0], n))
+    except OSError:
+        return []
+    paths = [os.path.join(folder, n) for n in names]
+    return paths if len(levels) == 1 else [x for p in paths if not os.path.islink(p) for x in inside(p, *levels[1:])]
+
+
+def mine(path):
+    """A real file or directory of this user, not a link."""
+    try:
+        return not os.path.islink(path) and os.lstat(path).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def idle(path, hours, deep=False):
+    """True when no entry of the first two levels (deep: of the whole tree) changed for that long."""
+    limit, todo = time.time() - hours * HOUR, [(path, 0)]
+    try:
+        if os.lstat(path).st_mtime > limit:
+            return False
+        while todo:
+            d, depth = todo.pop()
+            if not os.path.isdir(d):
+                continue
+            for e in os.scandir(d):
+                if e.stat(follow_symlinks=False).st_mtime > limit:
+                    return False
+                if e.is_dir(follow_symlinks=False) and (deep or depth < 1):
+                    todo.append((e.path, depth + 1))
+    except OSError:
+        return False
+    return True
+
+
+def size_gb(path):
+    """Its size; None when it takes more than two minutes to measure (then it counts as above any limit)."""
+    code, out, _ = run('du', '-skx', path, timeout=120)
+    try:
+        return None if code is None else int(out.split()[0]) / 2**20
+    except (IndexError, ValueError):
+        return 0.0
+
+
+def gb(n):
+    return 'too large to measure' if n is None else '%.1f GB' % n
+
+
+def erase(path):
+    """Renamed first, so that no program starts on half a cache; a rest is taken by the next sweep."""
+    new = path
+    if not os.path.basename(path).startswith(TRASH):
+        new = os.path.join(os.path.dirname(path), '%s%d-%s' % (TRASH, os.getpid(), os.path.basename(path)[-60:]))
+        os.rename(path, new)
+    if os.path.isdir(new):
+        shutil.rmtree(new, ignore_errors=True)
+        if os.path.lexists(new):
+            lib.make_removable(new)
+            shutil.rmtree(new, ignore_errors=True)
+    else:
+        os.unlink(new)
+    return not os.path.lexists(new)
+
+
+class Sweep:
+    def __init__(self, repo, apply=False, low=False, home=None, roots=None):
+        st = (lib.load_state(repo) if repo else None) or {}
+        c = dict(lib.SWEEP_DEFAULTS, **{k: v for k, v in lib.pipeline_settings(st).items() if k in lib.SWEEP_DEFAULTS and v is not None})
+        self.repo, self.st, self.apply, self.low = repo, st, apply, low
+        self.limit = 0.0 if low else float(c['sweep_cache_gb'])
+        self.home = os.path.realpath(home or os.path.expanduser('~'))
+        self.roots, self.procs, self.rows = roots or temp_roots(), processes(), []
+
+    def projects(self):
+        """[(checkout, state)]: this project first, then the MaxxFactory projects in the same folder."""
+        if not self.repo:
+            return []
+        common = lib.git(self.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()
+        main = os.path.dirname(os.path.realpath(common)) if common else os.path.realpath(self.repo)
+        out = [(os.path.realpath(self.repo), self.st)]
+        for p in inside(os.path.dirname(main), ''):
+            if p not in (main, out[0][0]) and mine(p) and os.path.isdir(p + '/.git') and os.path.exists(lib.state_path(p)):
+                try:
+                    out.append((p, dict(lib.load_state(p))))
+                except Exception as e:  # one project that cannot be read never stops the others
+                    self.say('kept', p, 'its state cannot be read: %s' % e)
+        return out
+
+    def say(self, act, what, why=''):
+        self.rows.append((act, what, why))
+        print('SWEEP %s %s%s' % (act, what, ': ' + why if why else ''), flush=True)
+
+    def drop(self, path, why):
+        """Removes a path found earlier, unless something started to use it since."""
+        if not self.apply:
+            return self.say('would remove', path, why)
+        busy = self.procs.busy(path)
+        if busy:
+            return self.say('kept', path, busy)
+        try:
+            self.say('removed' if erase(path) else 'partly removed', path, why)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.say('kept', path, str(e))
+
+    # ---- caches
+    def caches(self):
+        """[(path, pattern of the commands that must not run)]"""
+        h, x = self.home, os.environ.get('XDG_CACHE_HOME') or ''
+        base = [b for b in (h + '/.cache', x if x.startswith(h + '/') else '', h + '/Library/Caches' if MAC else '') if b]
+        out = [(r + '/node-compile-cache', None) for r in self.roots]
+        own = os.path.normpath(os.environ.get('NODE_COMPILE_CACHE') or '/')
+        if any(own.startswith(r + '/') for r in self.roots + [h]):  # any name is possible: only what Node made in it
+            out += [(d, None) for d in inside(own, NODE_DIR)]
+        for b in base:
+            out += [(b + '/node-compile-cache', None), (b + '/go-build', GO), (b + '/pip', r'\bpip3?\s+(install|download|wheel)\b')]
+            out += [(b + '/' + n, INSTALLS) for n in ('node-gyp', 'yarn', 'Yarn')]
+        out += [(h + '/.npm/' + n, INSTALLS) for n in ('_cacache', '_npx')]
+        if MAC:
+            out += [(h + '/Library/Caches/Homebrew/downloads', r'(^|/)brew(\.rb)?\s'), (h + '/Library/Developer/CoreSimulator/Caches', XCODE)]
+        seen, uniq = set(), []
+        for p, guard in out:
+            real = os.path.realpath(p)
+            if os.path.isdir(p) and mine(p) and real not in seen:
+                seen.add(real); uniq.append((real, guard))
+        return uniq
+
+    def sweep_cache(self):
+        found = self.caches()
+        with ThreadPoolExecutor(3) as ex:
+            sizes = list(ex.map(lambda x: size_gb(x[0]), found))
+        for (path, guard), n in zip(found, sizes):
+            if n is not None and (n <= self.limit or n < 0.05):
+                continue
+            if guard and self.procs.running(guard):
+                self.say('kept', path, gb(n) + ', a program that uses it is running')
+            else:
+                self.drop(path, gb(n))
+        for d in {os.path.dirname(p) for p, _ in found} | set(self.roots):
+            for p in inside(d, TRASH.replace('.', r'\.')):  # the rest of a sweep that was stopped
+                if mine(p) and idle(p, 1):
+                    self.drop(p, 'rest of an earlier sweep')
+        if MAC:
+            old = [d for d in inside(self.home + '/Library/Developer/Xcode/DerivedData', '')
+                   if os.path.isdir(d) and mine(d) and idle(d, 7 * 24)]
+            for d in old if old and not self.procs.running(XCODE) else []:
+                self.drop(d, 'Xcode build data, untouched for 7 days')
+        if shutil.which('uv') and any(os.path.isdir(b + '/uv') for b in (self.home + '/.cache', os.environ.get('XDG_CACHE_HOME') or '/-')):
+            if not self.apply:
+                return self.say('would prune', 'uv cache', 'entries nothing uses')
+            code, _, err = run('uv', 'cache', 'prune', timeout=300, env=dict(os.environ, UV_LOCK_TIMEOUT='60'))
+            last = (err.strip().splitlines() or ['no answer'])[-1]
+            self.say('pruned' if code == 0 else 'kept', 'uv cache', last)
+
+    # ---- temporary directories
+    def sweep_temp(self):
+        hours = 6 if self.low else 24
+        for r in self.roots:
+            for p in inside(r, TEMP_NAMES):
+                if mine(p) and idle(p, hours) and not self.procs.busy(p):
+                    self.drop(p, 'test leftover, untouched for %d h' % hours)
+            for p in inside(r, 'claude-%d$' % os.getuid(), '', ''):
+                if mine(p) and idle(p, 7 * 24, deep=True) and not self.procs.busy(p):
+                    self.drop(p, 'session scratch, untouched for 7 days')
+
+    # ---- Docker
+    def docker(self, *args, timeout=60):
+        code, out, err = run('docker', *args, timeout=timeout)
+        return out if code == 0 else None
+
+    def docker_local(self):
+        """True when the daemon runs on this machine: another one is never cleaned from here."""
+        host = os.environ.get('DOCKER_HOST') or (self.docker('context', 'inspect', '--format', '{{.Endpoints.docker.Host}}', timeout=20) or '').strip()
+        return host.startswith(('unix://', 'npipe://')) and self.docker('version', '--format', '{{.Server.Version}}', timeout=20) is not None
+
+    def old_enough(self, created):
+        try:
+            return time.time() - time.mktime(time.strptime(created[:19].replace('T', ' '), '%Y-%m-%d %H:%M:%S')) > 48 * HOUR
+        except ValueError:
+            return False
+
+    def sweep_docker(self):
+        if not shutil.which('docker') or not self.docker_local():
+            return
+        projects = self.projects()  # the clock is shared, so each project's own scope counts whoever started the sweep
+        for p, st in projects:
+            if st.get('docker_reap_only'):
+                argv = [sys.executable, os.path.join(lib.HERE, 'docker-reap'), '--stopped', '--min-age-hours', '168'] + (['--apply'] if self.apply else [])
+                print(run(*argv, timeout=300, cwd=p, env=dict(os.environ, MAXXFACTORY_REPO=p))[1], end='', flush=True)
+        used = self.docker('ps', '-a', '--no-trunc', '--format', '{{.Image}}')
+        images = self.docker('images', '--format', '{{.Repository}}:{{.Tag}}|{{.ID}}|{{.CreatedAt}}')
+        pats = [st['docker_image_only'] for _, st in projects if st.get('docker_image_only')]
+        if pats and used is not None and images is not None:
+            used, names = set(used.split()), []
+            for row in images.splitlines():
+                name, ident, created = row.split('|')
+                if any(re.search(x, name) for x in pats) and '<none>' not in name and not {name, name.rsplit(':', 1)[0], ident} & used and self.old_enough(created):
+                    names.append(name)
+            self.batch('images of test runs', names, 'rmi')
+        if self.apply:
+            out = self.docker('image', 'prune', '-f', '--filter', 'until=48h', timeout=900)
+            self.say('pruned' if out is not None else 'kept', 'untagged Docker images', (out or 'no answer').strip().splitlines()[-1])
+        elif images and '<none>:<none>|' in images:
+            self.say('would prune', 'untagged Docker images')
+        if any(lib.pipeline_settings(st).get('sweep_volumes') is True for _, st in projects):
+            names = [v for v in (self.docker('volume', 'ls', '-q', '-f', 'dangling=true') or '').split() if re.fullmatch('[0-9a-f]{64}', v)]
+            rows = [r for i in range(0, len(names), 100)
+                    for r in (self.docker('volume', 'inspect', '--format', '{{.Name}}|{{.CreatedAt}}', *names[i:i + 100]) or '').splitlines()]
+            self.batch('unnamed volumes', [r.split('|')[0] for r in rows if self.old_enough(r.split('|')[1])], 'volume', 'rm')
+        self.build_cache()
+
+    def batch(self, what, names, *cmd):
+        """Without force: Docker refuses what a container uses and goes on with the next one."""
+        if not names:
+            return
+        if not self.apply:
+            return self.say('would remove', '%d Docker %s' % (len(names), what))
+        done = 0
+        for i in range(0, len(names), 50):
+            code, out, _ = run('docker', *cmd, *names[i:i + 50], timeout=600)
+            if code is None:
+                break
+            lines = {x.removeprefix('Untagged: ').strip() for x in out.splitlines()}
+            done += len(lines & set(names[i:i + 50]))
+        self.say('removed', '%d of %d Docker %s' % (done, len(names), what))
+
+    def build_cache(self):
+        if not self.apply:
+            out = self.docker('buildx', 'du', timeout=60) or ''
+            total = next((x.split()[-1] for x in reversed(out.splitlines()) if x.startswith('Total:')), None)
+            return self.say('would prune', 'Docker build cache', 'now %s, down to %g GB' % (total, self.limit)) if total else None
+        cmds = [['builder', 'prune', '-af']]
+        if self.limit:  # the option has another name before Docker 28
+            cmds = [cmds[0] + [o, '%dMB' % (self.limit * 1000)] for o in ('--max-used-space', '--keep-storage')]
+        for cmd in cmds:
+            code, out, err = run('docker', *cmd, timeout=1800)
+            if code == 0 or 'unknown flag' not in err:
+                break
+        self.say('pruned' if code == 0 else 'kept', 'Docker build cache', ((out if code == 0 else err).strip().splitlines() or ['nothing'])[-1])
+
+    # ---- worktrees of projects without a running pipeline
+    def sweep_worktree(self):
+        for p, st in self.projects()[1:]:  # this project has its own collection
+            try:
+                if lib.clock_alive(p) or float(lib.pipeline_settings(st).get('gc_minutes', 60) or 0) <= 0:
+                    continue
+                for act, what, why in lib.gc_worktrees(p, dry=not self.apply):
+                    self.say('gc ' + act, what, why)
+            except Exception as e:  # one project that cannot be read never stops the others
+                self.say('kept', p, 'its worktrees could not be inspected: %s' % e)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--apply', action='store_true', help='remove; without it nothing changes')
+    ap.add_argument('--low', action='store_true', help='free space is short: no size limit')
+    ap.add_argument('--due', type=float, metavar='HOURS', help='do nothing when the last sweep is more recent')
+    ap.add_argument('--skip', default='', help='comma-separated kinds to leave alone: ' + ', '.join(KINDS))
+    a = ap.parse_args(argv)
+    skip = {x.strip() for x in a.skip.split(',') if x.strip()}
+    if skip - set(KINDS):
+        ap.error('--skip: use ' + ', '.join(KINDS))
+    if os.environ.get('MAXXFACTORY_SWEEP') == 'off':
+        print('sweep: off (MAXXFACTORY_SWEEP)'); return 0
+    if os.geteuid() == 0:
+        print('sweep: run it as the user of the project, never as root'); return 0
+    repo = lib.find_repo(required=False)
+    lock = contextlib.nullcontext()
+    if a.apply:
+        os.makedirs(lib.CONFIG_DIR, exist_ok=True)
+        lock = open(os.path.join(lib.CONFIG_DIR, 'sweep.lock'), 'a')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print('sweep: another one is running'); return 0
+        if a.due is not None and not lib.sweep_due(a.due):
+            print('sweep: not due'); return 0
+        lib.write_json_atomic(lib.sweep_stamp(), {'at': lib.now().isoformat(), 'low': a.low, 'done': False})
+        os.nice(10)
+    with lock:
+        s = Sweep(repo, a.apply, a.low)
+        before = shutil.disk_usage(s.home).free
+        for kind in KINDS:
+            if kind in skip:
+                continue
+            try:
+                getattr(s, 'sweep_' + kind)()
+            except Exception as e:  # one kind never stops the others
+                s.say('kept', kind, 'error %r' % e)
+        free = shutil.disk_usage(s.home).free
+        if a.apply:
+            freed = round(max(0, free - before) / 1e9, 1)
+            lib.write_json_atomic(lib.sweep_stamp(), {'at': lib.now().isoformat(), 'low': a.low, 'done': True, 'freed_gb': freed})
+            print('sweep: done, %.1f GB more free, %.0f GB free now' % (freed, free / 1e9))
+        else:
+            print('sweep: nothing removed, add --apply; %.0f GB free now' % (free / 1e9))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

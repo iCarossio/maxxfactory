@@ -42,6 +42,8 @@
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/alert *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/docker-up *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/docker-up *)",
+      "Bash(~/.claude/skills/maxxfactory-run/bin/sweep *)",
+      "Bash({HOME}/.claude/skills/maxxfactory-run/bin/sweep *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/docker-reap *)",
       "Bash({HOME}/.claude/skills/maxxfactory-run/bin/docker-reap *)",
       "Bash(~/.claude/skills/maxxfactory-run/bin/access *)",
