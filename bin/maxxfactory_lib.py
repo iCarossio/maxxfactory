@@ -1560,7 +1560,23 @@ def pool(r, name, ad=None, rand=None):
 # after the Blitz ended: `gate release` and `gate delivery` refuse while a ticket or a group still waits (blitz_owed).
 # The account rules do not change: exclusions, caps, the coordinator's reserve and credits only where declared.
 BLITZ_ROLES = ('plan', 'implement', 'fix', 'escalate', 'express_implement')
-BLITZ_OPEN = ('review', 'fix', 'stuck')  # `changes`: the findings became a fix ticket; owed until that one is merged
+BLITZ_OPEN = ('review', 'fix', 'stuck')  # `changes`: the findings became fix tickets; owed until all of them are merged
+BLITZ_FIX = re.compile(r'BLITZ-\d+f\d?$')  # a fix ticket of a group review: BLITZ-<n>f alone, else BLITZ-<n>f1, f2, ...
+
+
+def blitz_fixes(g):
+    """The fix tickets of a group: `fixes` (several), or `fix` (one; every group before the split of 2026-12-23)."""
+    return list(g.get('fixes') or []) or ([g['fix']] if g.get('fix') else [])
+
+
+def blitz_fix_state(st, g):
+    """(moving, still): the open fix tickets of a group that are queued or in flight, and those nothing moves any more
+    (triage, stuck, dropped)."""
+    done, queue, inf = set(st.get('done') or []), st.get('queue') or [], st.get('inflight') or {}
+    left = [t for t in blitz_fixes(g) if t not in done]
+    stage = lambda t: inf[t].get('stage') if isinstance(inf.get(t), dict) else None
+    still = [t for t in left if (stage(t) in ('triage', 'stuck') if t in inf else t not in queue)]
+    return [t for t in left if t not in still], still
 
 
 def blitz(st):
@@ -1624,8 +1640,11 @@ def blitz_owed(st):
     out = ['%s (%s) is at stage %s' % (g['id'], ', '.join(g.get('tickets') or []), g.get('stage'))
            for g in b.get('groups') or [] if g.get('stage') in BLITZ_OPEN]
     done = set(st.get('done') or [])
-    out += ['%s blocks until its fix ticket %s is merged' % (g['id'], g.get('fix'))
-            for g in b.get('groups') or [] if g.get('stage') == 'changes' and g.get('fix') not in done]
+    for g in b.get('groups') or []:
+        left = [t for t in blitz_fixes(g) if t not in done]
+        if g.get('stage') == 'changes' and (left or not blitz_fixes(g)):
+            out.append('%s blocks until its fix ticket%s %s merged' % (g['id'], 's' if len(left) > 1 else '',
+                                                                      ', '.join(left) + (' are' if len(left) > 1 else ' is') if left else '(none recorded) is'))
     un = b.get('unreviewed') or []
     return out + (['%d ticket(s) without a review: %s' % (len(un), ', '.join(un[:8]) + (', ...' if len(un) > 8 else ''))] if un else [])
 
@@ -2881,7 +2900,7 @@ def run_state(repo, st=None, procs=None):
     ready = [t for t in queue if t not in owner and all(b in done for b in blockers.get(t, []))]
     for t in ready:
         tf = pdir(repo, 'tickets', t + '.md')
-        if clock and pcfg.get('auto_start') and os.path.exists(tf):
+        if clock and (pcfg.get('auto_start') or BLITZ_FIX.match(t)) and os.path.exists(tf):
             live.append('%s starts by itself' % t)
     # Blitz: a group under review is work of the run; merged tickets wait for one once nothing else can move.
     groups = [g for g in ((st.get('blitz') or {}).get('groups') or []) if g.get('stage') in BLITZ_OPEN]
@@ -2893,9 +2912,9 @@ def run_state(repo, st=None, procs=None):
     else:
         stuck += [x + ': the pipeline clock is not running' for x in owed]
     stuck += ['%s stuck: waits for the coordinator' % g['id'] for g in groups if g['stage'] == 'stuck']
-    stuck += ['%s: its fix ticket %s was dropped, settle the group (bin/blitz settle)' % (g['id'], g.get('fix'))
-              for g in ((st.get('blitz') or {}).get('groups') or [])
-              if g.get('stage') == 'changes' and g.get('fix') not in done and g.get('fix') not in inflight and g.get('fix') not in queue]
+    stuck += ['%s: its fix ticket %s was dropped, settle the group (bin/blitz settle)' % (g['id'], t)
+              for g in ((st.get('blitz') or {}).get('groups') or []) if g.get('stage') == 'changes'
+              for t in blitz_fix_state(st, g)[1] if t not in inflight]
     owes = bool(blitz_owed(st))
     stopped = bool(ready) and not clock and not live and not [t for t in inflight if t not in owner]
     if ready and not live:

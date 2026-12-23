@@ -289,6 +289,103 @@ class BlitzTests(unittest.TestCase):
         st = self.state()
         self.assertEqual((lib.blitz_owed(st), lib.open_tickets(st)), ([], ({}, [])))
 
+    def findings(self, *files, per=3):
+        """A stuck group that gets these findings from the coordinator: `per` for each file."""
+        self.on('--group', '3')
+        self.tickets('T-1', milestone='m1')
+        self.tick(3)
+        s = self.state(); s['blitz']['groups'][0].update(stage='stuck', why='x', depth=9, by=['astra']); self.save(**s)
+        f = self.mf / 'f.md'
+        f.write_text(''.join('- [me] [major] %s:%d T-1: wrong %d -> right\n' % (x, n + 1, n) for n in range(per) for x in files)
+                     + '- [me] [unmet] T-1: the page of src/web/b.ts says so\n')
+        self.run_('blitz', 'fix', 'BLITZ-1', str(f))
+
+    def fix_ticket(self, n):
+        text = (self.mf / 'tickets' / ('BLITZ-1f%d.md' % n)).read_text()
+        return text, text.split('Touches: ')[1].split('\n')[0], text.split('## Findings')[1].count('- [me]')
+
+    def test_many_findings_become_one_ticket_per_area(self):
+        self.findings('src/api/a.ts', 'src/web/b.ts', 'lib/x/c.py', 'src/web/d.ts')
+        self.tick()
+        g, st = self.groups()[0], self.state()
+        self.assertEqual((g['stage'], g['fixes'], 'fix' in g), ('changes', ['BLITZ-1f1', 'BLITZ-1f2', 'BLITZ-1f3'], False), self.log())
+        got = sorted((t[1], t[2]) for t in map(self.fix_ticket, (1, 2, 3)))
+        self.assertEqual(got, [('`lib/x/c.py`', 3), ('`src/api/a.ts`', 3), ('`src/web/b.ts`, `src/web/d.ts`', 7)])  # 7: with the criterion that names b.ts
+        self.assertIn('BLITZ-1f2: `', self.fix_ticket(1)[0])
+        self.assertEqual(st['milestones'][0]['issues'], ['T-1'] + g['fixes'])
+        self.assertEqual(sorted(st['inflight']), g['fixes'], self.log())  # side by side
+        self.assertIn('fix tickets BLITZ-1f1, BLITZ-1f2, BLITZ-1f3 are merged', lib.blitz_owed(st)[0])
+        s = self.state(); s['done'] += ['BLITZ-1f1', 'BLITZ-1f3']; self.assertIn('fix ticket BLITZ-1f2 is merged', lib.blitz_owed(s)[0])
+        self.tick(8)
+        self.assertEqual(lib.blitz_owed(self.state()), [], self.log())
+        self.assertEqual([(i, s) for i, s, _ in self.stages()], [('BLITZ-1', 'changes'), ('BLITZ-2', 'approved')], self.log())
+        self.assertEqual((self.mf / 'pipeline' / 'BLITZ-2.md').read_text().count('- FIX BLITZ-1f'), 3)
+        self.assertIn('[BLITZ-1f2]', self.git('log', '--format=%s'))
+
+    def test_never_more_than_six_and_never_two_with_one_file(self):
+        files = ['p%d/q/f%d.py' % (i, i) for i in range(12)]
+        self.findings(*files, per=4)
+        self.tick()
+        fixes = self.groups()[0]['fixes']
+        self.assertEqual(len(fixes), 6, self.log())
+        got = [self.fix_ticket(i) for i in range(1, 7)]
+        named = [x for _, touches, _ in got for x in touches.replace('`', '').split(', ')]
+        self.assertEqual((sorted(named), sum(n for _, _, n in got)), (sorted(files), 49))
+
+    def test_few_findings_stay_one_ticket(self):
+        self.findings('src/api/a.ts', 'src/web/b.ts', per=3)
+        self.tick()
+        self.assertEqual((self.groups()[0].get('fix'), self.groups()[0].get('fixes')), ('BLITZ-1f', None), self.log())
+
+    def test_fix_tickets_wait_for_their_files_and_start_without_auto_start(self):
+        self.findings('src/api/a.ts', 'src/web/b.ts', 'lib/x/c.py')
+        self.run_('blitz', 'off')
+        self.tickets('T-2', 'T-3')
+        (self.mf / 'tickets' / 'T-2.md').write_text('# T-2 title\n\nTouches: `lib/x/c.py`\n')
+        s = self.state()
+        s['queue'] = ['T-3']; s['inflight']['T-2'] = {'stage': 'triage', 'round': 1}; s['pipeline'].update(auto_start=False, target_inflight=9)
+        self.save(**s)
+        self.tick()
+        held = next('BLITZ-1f%d' % i for i in (1, 2, 3) if 'c.py' in self.fix_ticket(i)[1])
+        st = self.state()
+        self.assertEqual(sorted(st['inflight']), sorted(set(self.groups()[0]['fixes']) - {held} | {'T-2'}), self.log())
+        self.assertIn(held, st['queue'])
+        self.assertIn('T-3', st['queue'])  # the coordinator's own tickets still wait for the coordinator
+
+    def test_the_fixes_of_one_review_count_as_one_ticket_of_the_next_group(self):
+        self.findings('src/api/a.ts', 'src/web/b.ts', 'lib/x/c.py')
+        self.tick()
+        fixes, head = self.groups()[0]['fixes'], self.git('rev-parse', 'HEAD')
+        s = self.state()
+        s['inflight'] = {'T-9': {'stage': 'triage', 'round': 1}}; s['queue'] = []; s['milestones'] = []
+        s['done'] = ['T-1'] + fixes + ['T-2']
+        s['blitz'].update(unreviewed=fixes + ['T-2'], merged={t: {'before': head, 'sha': head} for t in fixes + ['T-2', 'T-3']})
+        self.save(**s)
+        self.tick()
+        self.assertEqual(len(self.groups()), 1, self.log())  # four merged tickets, two units, a group of 3
+        s = self.state(); s['done'].append('T-3'); s['blitz']['unreviewed'].append('T-3'); self.save(**s)
+        self.tick()
+        self.assertEqual(self.groups()[1]['tickets'], fixes + ['T-2', 'T-3'], self.log())
+
+    def test_settling_closes_only_the_fix_tickets_that_do_not_move(self):
+        self.findings('src/api/a.ts', 'src/web/b.ts', 'lib/x/c.py')
+        self.tick()
+        settle = ('blitz', 'settle', 'BLITZ-1', '--by', 'x', '--source', 'coordinator:src/a.ts:3', '--why', 'wrong finding')
+        self.assertIn('waiting for BLITZ-1f1', self.run_(*settle, rc=1))
+        s = self.state(); s['inflight']['BLITZ-1f2']['stage'] = 'triage'; self.save(**s)
+        self.assertIn('BLITZ-1f2 closed, the group waits for BLITZ-1f1, BLITZ-1f3', self.run_(*settle))
+        st, g = self.state(), self.groups()[0]
+        self.assertEqual((g['stage'], g['fixes'], g['closed']), ('changes', ['BLITZ-1f1', 'BLITZ-1f3'], ['BLITZ-1f2']))
+        self.assertNotIn('BLITZ-1f2', list(st['inflight']) + st['queue'] + st['milestones'][0]['issues'])
+        self.assertIn('BLITZ-1f1, BLITZ-1f3 are merged', lib.blitz_owed(st)[0])
+        s = st; s['inflight'] = {}; s['queue'] = []; s['done'].append('BLITZ-1f1'); self.save(**s)  # one merged, one dropped
+        self.assertIn('BLITZ-1f3 was dropped', json.dumps(lib.run_state(str(self.repo), self.state(), [])))
+        self.run_(*settle)
+        self.assertEqual((self.groups()[0]['stage'], lib.blitz_owed(self.state())), ('approved', []))
+        s = self.state(); s['blitz']['groups'][0].update(stage='changes'); s['blitz']['groups'][0].pop('fixes'); self.save(**s)
+        self.assertIn('none recorded', lib.blitz_owed(self.state())[0])
+        self.run_(*settle)  # no fix ticket on record: still no dead end
+
     def test_a_milestone_end_opens_its_group(self):
         self.on()
         self.tickets('T-1', milestone='m1')

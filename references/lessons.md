@@ -520,7 +520,7 @@ An entry now has a primary `level` and may hold more tiers in `also`, from the t
 
 An owner had more quota than time for a few days. The process could not use it: ticket work was limited to one tier, one strong model could not take everything, and each ticket held a check slot for the whole length of its review, then came back for fix rounds one by one.
 
-The owner can now turn on a Blitz until a date (`bin/blitz on`). The agents they name take every ticket, a ticket merges to the project branch on its checks, and the reviewers they name read the combined diff of each group. Findings become one fix ticket.
+The owner can now turn on a Blitz until a date (`bin/blitz on`). The agents they name take every ticket, a ticket merges to the project branch on its checks, and the reviewers they name read the combined diff of each group. Findings become fix tickets (one at first; one per area since the lesson "One review, one huge fix ticket").
 
 Decisions recorded with it:
 
@@ -549,3 +549,17 @@ Decisions recorded with it:
 - "Implementers never commit" has one exception, a command that commits only in the worktree of a batch and only for one of its tickets.
 
 Traps found while building it: a ticket that had just left a batch was grouped again in the same pass, because the settings were read at the start of the pass; and the time per ticket must be divided by the size of the batch, or the ETA counts the same hours several times.
+
+## One review, one huge fix ticket: the fixes of a Blitz hold half of the places for hours (2026-12-23)
+
+Symptom: in a Blitz almost every group review returns findings, 30 to 70 of them with two reviewers. The one fix ticket that takes them all runs for hours, several of these fill half of the places, and other tickets wait for the many files they hold.
+
+Cause: the unit of the fix was the review, not the code. Findings about unrelated files waited for each other in one session. The ticket was also started at once, without a look at the files other tickets were changing.
+
+What the runtime does now: `bin/pipeline` (`split_findings`) makes one fix ticket for up to 8 findings, else one per area, at most 6. Findings of one file stay together, so two tickets never share a file. Files go together when their findings name each other. Each ticket names the files of the others and leaves them alone. They are first in the queue and start like any ticket, when a place and their files are free, also when `auto_start` is off.
+
+Decisions recorded with it:
+
+- The group is settled when all its fix tickets are merged. `bin/blitz settle` closes only the ones that do not move; the group goes on waiting for the others.
+- The fix tickets of one review count as one ticket towards the next group. Counted one by one they would almost fill a group, and each review would cause the next.
+- States written before the change hold one fix ticket per group and are read as before. A big fix ticket that is already running goes on as it is.

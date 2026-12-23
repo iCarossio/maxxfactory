@@ -6,9 +6,10 @@
   blitz off [--by WHO] [--source KIND:REF] # end it now; what was merged without a review is still reviewed
   blitz status                             # agents, reviewers, end, and what still has to be reviewed
   blitz retry <GROUP>                      # a stuck group: the same review again
-  blitz fix <GROUP> <findings.md>          # a stuck group: these findings become its fix ticket (lines `- [who] [major] file:line ...`)
-  blitz settle <GROUP> --by WHO --source KIND:REF --why "..."   # accepted as it is, a logged decision: a stuck group, or one
-                                           # whose fix ticket is not moving (triage, stuck, dropped): that ticket is closed
+  blitz fix <GROUP> <findings.md>          # a stuck group: these findings become its fix tickets (lines `- [who] [major] file:line ...`)
+  blitz settle <GROUP> --by WHO --source KIND:REF --why "..."   # accepted as it is, a logged decision: a stuck group, or
+                                           # the fix tickets of a group that are not moving (triage, stuck, dropped): those
+                                           # are closed, the group stays open for its other ones
                                            # (a group no reviewer read: only with the owner's words, --source user:"...")
 
 What changes while it is on:
@@ -17,8 +18,8 @@ What changes while it is on:
 - a ticket is merged to the project branch once its checks pass. Its review comes later: the reviewers read the combined
   diff of a group of merged tickets (every --group tickets, default 8, at each milestone end, and when nothing else can move),
   one reviewer per vendor, in parallel. One usable verdict is enough when the others have no quota.
-- blocking findings become one fix ticket; the other tickets go on. `gate release` and `gate delivery` refuse until every
-  group is reviewed, so nothing unreviewed leaves the project branch.
+- blocking findings become fix tickets, one per area when there are more than 8; the other tickets go on. `gate release` and
+  `gate delivery` refuse until every group is reviewed and its fixes are merged, so nothing unreviewed leaves the project branch.
 - up to --parallel tickets (default 12) are in flight, started and merged by the clock (bin/pipeline, "Blitz").
 - extra credits the owner declared (bin/harness credits) count like quota for the named keys. Nothing is ever bought.
 What does not change: pre-mortem and plan review of new milestones, exclusions, account caps, the coordinator's reserve,
@@ -137,7 +138,7 @@ def cmd_status(repo):
         print('  a review every %s merged tickets, up to %s in flight, %s' % (b.get('group'), b.get('parallel'), b.get('decision')))
     for g in b.get('groups') or []:
         print('  %-9s %-9s %s%s' % (g['id'], g['stage'], ', '.join(g['tickets']), ''.join([
-            ' | by ' + ', '.join(g['by']) if g.get('by') else '', ' | fix ticket ' + g['fix'] if g.get('fix') else '',
+            ' | by ' + ', '.join(g['by']) if g.get('by') else '', ' | fix ticket%s %s' % ('s' if len(lib.blitz_fixes(g)) > 1 else '', ', '.join(lib.blitz_fixes(g))) if lib.blitz_fixes(g) else '',
             ' | next try ' + lib.parse_time(g['next']).astimezone().strftime('%a %H:%M') if g.get('next') else '',
             ' | ' + g['why'] if g.get('why') else ''])))
 
@@ -152,9 +153,10 @@ def refusal(s, g, settle=False):
         return 'unknown'
     if g.get('stage') == 'stuck':
         return None
-    if settle and g.get('stage') == 'changes' and g.get('fix') not in (s.get('done') or []):
-        v = (s.get('inflight') or {}).get(g.get('fix'))
-        return None if v is None or v.get('stage') in ('triage', 'stuck') else 'waiting for %s, which is at stage %s' % (g['fix'], v.get('stage'))
+    moving, still = lib.blitz_fix_state(s, g)
+    if settle and g.get('stage') == 'changes' and (moving or still or not lib.blitz_fixes(g)):
+        at = lambda t: 'at stage %s' % s['inflight'][t].get('stage') if t in (s.get('inflight') or {}) else 'queued'
+        return None if still or not moving else 'waiting for ' + ', '.join('%s, which is %s' % (t, at(t)) for t in moving)
     return 'at stage %s, not stuck' % g.get('stage')
 
 
@@ -165,11 +167,18 @@ def on_stuck(repo, gid, fn, settle=False):
         why = refusal(s, g, settle)
         if why:
             return why
-        if settle and g.get('fix') and g['fix'] not in (s.get('done') or []):  # its findings are settled: nothing left to fix
-            (s.get('inflight') or {}).pop(g['fix'], None)
-            s['queue'] = [t for t in s.get('queue') or [] if t != g['fix']]
+        moving, still = lib.blitz_fix_state(s, g)
+        if settle and still:  # their findings are settled: nothing left to fix
+            for t in still:
+                (s.get('inflight') or {}).pop(t, None)
+            s['queue'] = [t for t in s.get('queue') or [] if t not in still]  # a started ticket stays queued until it is done
             for m in s.get('milestones') or []:
-                m['issues'] = [t for t in m.get('issues', []) if t != g['fix']]
+                m['issues'] = [t for t in m.get('issues', []) if t not in still]
+            if moving and g.get('stage') == 'changes':  # the other fix tickets go on, and the group waits for them
+                g['fixes'] = [t for t in lib.blitz_fixes(g) if t not in still]
+                g.pop('fix', None)
+                g.setdefault('closed', []).extend(still)
+                return
         fn(g); g['stage_at'] = lib.now().isoformat(); g.pop('why', None); g.pop('next', None)
     was = lib.update_state(repo, edit)
     if was:
@@ -208,7 +217,7 @@ def main():
         if not os.path.exists(f) or not open(f).read().strip():
             die('no findings in %s' % f)
         on_stuck(repo, a.group, lambda g: g.update(stage='fix', findings=f, forced=True))
-        print('%s: its fix ticket starts at the next tick' % a.group)
+        print('%s: its fix tickets start as soon as a place and their files are free' % a.group)
     else:
         st = lib.load_state(repo)
         g = group_of(st, a.group)
@@ -217,9 +226,12 @@ def main():
             die('%s is %s' % (a.group, why))
         if not g.get('by') and not a.source.startswith('user:'):
             die('no reviewer ever read %s: only the owner ships it like that (--source user:"...")' % a.group)
-        d = decide(repo, 'group review %s (%s) settled without an approval' % (a.group, ', '.join(g['tickets'])), a.source, a.by, a.why)
+        moving, still = lib.blitz_fix_state(st, g)
+        part = g.get('stage') == 'changes' and moving
+        d = decide(repo, '%s of the group review %s closed without a change' % (', '.join(still), a.group) if part else
+                   'group review %s (%s) settled without an approval' % (a.group, ', '.join(g['tickets'])), a.source, a.by, a.why)
         on_stuck(repo, a.group, lambda g: g.update(stage='approved', settled={'by': a.by, 'why': a.why, 'decision': d}), settle=True)
-        print('%s settled (%s)' % (a.group, d))
+        print('%s: %s closed, the group waits for %s (%s)' % (a.group, ', '.join(still), ', '.join(moving), d) if part else '%s settled (%s)' % (a.group, d))
 
 
 if __name__ == '__main__':

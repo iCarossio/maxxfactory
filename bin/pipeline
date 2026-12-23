@@ -98,10 +98,13 @@ ticket role, `auto_merge` and `auto_start` are on, `target_inflight` is at least
 its checks alone. The review is given once per group of merged tickets: when `group` of them wait, when a milestone has no
 open ticket left, when nothing else can move, or when the Blitz ended. A group BLITZ-<n> is a scratch checkout of the
 project branch, reviewed in the background by the reviewers the owner named, one per vendor; one usable verdict is
-enough. No reviewer has quota: the group waits for the first reset. Blocking findings become one ticket, BLITZ-<n>f,
-started at once and reviewed with a later group; when the third group in a row still blocks (the later ones hold nothing
-but such fixes), it is stuck and the coordinator looks (bin/blitz retry | fix | settle). Tickets go on meanwhile;
-`gate release` and `gate delivery` refuse until every group is settled. After the end the normal lanes and reviews apply.
+enough. No reviewer has quota: the group waits for the first reset. Blocking findings become fix tickets, first in the
+queue: one (BLITZ-<n>f) for up to 8 findings, else one per area (BLITZ-<n>f1, f2, ..., at most 6), never two with the
+same file, so they run side by side and no ticket holds many files for hours. They start as soon as a place and their
+files are free, also when `auto_start` is off, and are reviewed with a later group, where the fixes of one review
+count as one ticket; when the third group in a row still blocks (the later ones hold nothing but such fixes), it is
+stuck and the coordinator looks (bin/blitz retry | fix | settle). Tickets go on meanwhile; `gate release` and `gate
+delivery` refuse until every group is settled. After the end the normal lanes and reviews apply.
 New worktrees get the dependency directories of the main checkout (`clone_dirs`, default node_modules) as a
 copy-on-write clone when the lockfiles next to them are identical; the `setup` command then sees
 MAXXFACTORY_DEPS_CLONED=1 and can skip its install.
@@ -180,7 +183,9 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
 DRIVEN = ('implement', 'merge', 'rebase', 'review', 'final', 'stacked')
 LOCKFILES = ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock', 'npm-shrinkwrap.json')
 SHARED = re.compile(r'(^|/)(tests?|__tests__|docs)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.py$')
-BLITZ_FIX = re.compile(r'BLITZ-\d+f$')  # the fix ticket of a Blitz group review
+BLITZ_FIX = lib.BLITZ_FIX  # a fix ticket of a Blitz group review
+FIX_FINDINGS = 8            # findings one fix ticket takes, when they are in more than one file
+FIX_TICKETS = 6             # fix tickets of one group review, at most (one digit: the name is BLITZ-<n>f<k>)
 BLITZ_DEPTH = 3  # group reviews in a row that hold nothing but fixes of the previous one, before the coordinator looks
 GRACE = 90  # seconds before a run or job with no process and no result counts as dead (dispatch races)
 MARK = '@@pipeline '  # marker lines of a .check file; check output never starts with it
@@ -1572,8 +1577,11 @@ def tick():
         blitz_groups(c)
     except Exception as e:  # a group never stops the clock for the tickets
         log('blitz: error %r' % (e,))
+    st = lib.load_state(M)
     if c['auto_start']:
-        auto_start(lib.load_state(M), c)
+        auto_start(st, c)
+    elif any(BLITZ_FIX.match(t) for t in st.get('queue') or []):  # what a group review found never waits for the coordinator
+        auto_start(st, c, only=BLITZ_FIX.match)
     sync_attention(lib.load_state(M))
     collect(c)
     watch_spotlight(c)
@@ -1755,13 +1763,13 @@ def auto_merge(st, c):
                 log('%s r%s: auto merge failed (rc=%s), will retry: %s' % (t, rnd(v), p.returncode, out[-200:]))
 
 
-def auto_start(st, c):
+def auto_start(st, c, only=None):
     """`auto_start`: queued tickets whose blockers are all merged (state.json `done`) and whose `Touches` overlap
     neither the `Touches` nor the really changed files of a ticket in flight start by themselves, in queue order, up to
     `target_inflight` worktrees; small ones of one area share a worktree (docstring, "Batches"). The worktree is created
     from the project branch; `setup` runs in it before round 1, in the background. With `stack` (default), a ticket
     whose one open blocker is in flight with its checks passed starts on a snapshot of that blocker's worktree (see
-    "Stacked starts"); the blocker's own files do not count as busy for it."""
+    "Stacked starts"); the blocker's own files do not count as busy for it. `only`: a test on the ticket, the others stay."""
     inf = lib.flight_units(st.get('inflight'))
     target = int(c['target_inflight'] or 2 * int(c['max_jobs']))
     room = target - len(inf)
@@ -1772,7 +1780,7 @@ def auto_start(st, c):
     own = {t: touches_of(t) | changed_files(wt_of(st, t, inf[t]), st['branch']) for t in inf}
     busy = set().union(*own.values()) if own else set()
     pool = [t for t in dict.fromkeys(st.get('queue', [])) if t not in (st.get('inflight') or {}) and t not in done and t not in blocked
-            and t not in owner and os.path.exists(ticket_file(t))]
+            and t not in owner and os.path.exists(ticket_file(t)) and (only is None or only(t))]
     planned = lib.planned_tickets(M) if int(c['batch'] or 1) > 1 and len(pool) > 1 else {}
 
     def blocker(t):
@@ -1883,7 +1891,9 @@ def open_group(st):
     inflight, queue = lib.open_tickets(st)
     left, owner = set(inflight) | set(queue), lib.owner_waits(st)
     ended = [m for m in st.get('milestones') or [] if set(m.get('issues', [])) & set(pend) and not set(m.get('issues', [])) & left]
-    why = ('the Blitz ended' if not lib.blitz(st) else '%d merged tickets' % len(pend) if len(pend) >= int(b.get('group') or 8)
+    fixes = {t: g for g in groups_of(st) for t in lib.blitz_fixes(g)}
+    size = len({fixes[t]['id'] if t in fixes else t for t in pend})  # the fixes of one review count as one ticket, or reviews breed reviews
+    why = ('the Blitz ended' if not lib.blitz(st) else '%d merged tickets' % len(pend) if size >= int(b.get('group') or 8)
            else 'milestone %s has no open ticket left' % (ended[0].get('id') or ended[0].get('name')) if ended
            else 'nothing else can move' if not left - set(owner) else None)
     if not why:
@@ -1898,7 +1908,6 @@ def open_group(st):
         if lib.git(M, 'merge-base', '--is-ancestor', x, base).returncode == 0:
             base = x
     base = lib.git(M, 'merge-base', base, head).stdout.strip() or base
-    fixes = {g.get('fix'): g for g in groups_of(st) if g.get('fix')}
     depth = 1 + max(int(fixes[t].get('depth') or 1) for t in pend) if all(t in fixes for t in pend) else 1
     gid = 'BLITZ-%d' % (1 + max([int(g['id'].split('-')[1]) for g in groups_of(st)] or [0]))
     planned = lib.planned_tickets(M)
@@ -1994,44 +2003,109 @@ def on_group(st, g, c):
         group_again(g, c, 'bin/review rc=%s' % rc)
 
 
+def split_findings(body):
+    """The findings of a group review as [(files, findings)], one entry per fix ticket (docstring, "Blitz"). Findings of one
+    file stay together, so two tickets never share a file. Files go together when their findings name each other's files
+    or a third one, then when they are in the same directory. A criterion without a file goes to the ticket whose findings
+    name the same issue."""
+    items = []
+    for l in body.strip().splitlines():
+        if l.startswith('- [') or not items:
+            items.append(l)
+        else:
+            items[-1] += '\n' + l
+    units, loose = {}, []
+    for x in items:
+        m = re.match(r'- (?:\[[^\]]*\] ?)+([^\s:`]+[/.][^\s:`]*):', x)
+        if m:
+            units.setdefault(os.path.normpath(m.group(1)), []).append(x)
+        else:
+            loose.append(x)
+    if len(units) < 2 or len(items) <= FIX_FINDINGS:
+        return [(sorted(units), items)]
+    paths = lambda x: {os.path.normpath(p) for p in re.findall(r'(?<![\w/.-])((?:[\w@.()\[\]-]+/)+[\w@.()\[\]-]*\w\.\w+)', x)}
+    issues = lambda x: set(re.findall(r'\b[A-Z][A-Z0-9]*-\d+[a-z]?\d?\b', x))
+    u = [{'files': {f}, 'items': xs, 'named': {f}.union(*map(paths, xs)), 'issues': set().union(*map(issues, xs)),
+          'area': {'/'.join(os.path.dirname(f).split('/')[:4])}} for f, xs in units.items()]
+
+    def near(a, b):
+        return (3 * len((a['named'] & b['files']) | (b['named'] & a['files'])) + 2 * len(a['named'] & b['named'])
+                + 2 * len(a['area'] & b['area']), len(a['issues'] & b['issues']))
+
+    def join(a, b):
+        for k in ('files', 'named', 'issues', 'area'):
+            a[k] |= b[k]
+        a['items'] = a['items'] + b['items']
+        u.remove(b)
+
+    def pairs(ok):
+        size = lambda a, b: len(a['items']) + len(b['items'])
+        return sorted(((near(a, b), -size(a, b), -i, -k) for i, a in enumerate(u) for k, b in enumerate(u) if i < k and ok(a, b, size(a, b))),
+                      reverse=True)
+    small = lambda a, b, n: n <= FIX_FINDINGS and (near(a, b)[0] or min(len(a['items']), len(b['items'])) < 3)
+    while True:  # what belongs together, then what is too little for a worktree of its own
+        p = pairs(small)
+        if not p:
+            break
+        join(u[-p[0][2]], u[-p[0][3]])
+    while len(u) > FIX_TICKETS:
+        least = min(u, key=lambda a: len(a['items']))
+        join(max((a for a in u if a is not least), key=lambda a: (-(len(a['items']) + len(least['items']) > 2 * FIX_FINDINGS), near(a, least), -len(a['items']))), least)
+    for x in loose:
+        best = max(u, key=lambda a: (len(paths(x) & a['named']), sum(len(issues(x) & issues(y)) for y in a['items']), -len(a['items'])))
+        best.setdefault('loose', []).append(x)
+    u.sort(key=lambda a: not any('[blocker]' in x for x in a['items']))  # blockers first
+    return [(sorted(a['files']), a['items'] + a.get('loose', [])) for a in u]
+
+
 def group_fix(st, g, c):
-    """The blocking findings of a group become one ticket, first in the queue, in the milestone of the group, started now."""
+    """The blocking findings of a group become fix tickets, first in the queue, in the milestone of the group. They start as
+    every queued ticket does: a free place, and no ticket in flight that holds one of their files."""
     gid = g['id']
-    fid = gid + 'f' if not g.get('fix') else g['fix']
     if int(g.get('depth') or 1) >= BLITZ_DEPTH and not g.get('forced'):
         group_stuck(g, '%d group reviews in a row still block on the fixes of the previous one; findings: %s' % (BLITZ_DEPTH, g['findings'])); return
     body = open(g['findings']).read().strip() if os.path.exists(g['findings']) else ''
     if not body or body == '(none)':
         group_stuck(g, 'changes were asked for, and %s holds no finding' % g['findings']); return
-    files = sorted(set(re.findall(r'^- (?:\[[^\]]*\] ?)+([^\s:`]+[/.][^\s:`]*):', body, re.M)))
-    os.makedirs(os.path.dirname(ticket_file(fid)), exist_ok=True)
-    with open(ticket_file(fid), 'w') as f:
-        f.write('# %s Fix what the group review %s found\n\nThese tickets are already merged: %s. One review read them together '
-                'and blocks on the findings below. Fix each one at its root, in the code as it is now on the project branch, and '
-                'add or correct the test that should have caught it. A finding that is wrong: change nothing for it and say why '
-                'in the notes, with the file and line that prove it.\n\nTouches: %s\n\n## Findings\n\n%s\n\n**Acceptance**\n'
-                '- every finding above is fixed, or shown wrong with its evidence in the notes\n'
-                '- the behaviour the tickets of the group asked for still works\n'
-                % (fid, gid, ', '.join(g['tickets']), ', '.join('`%s`' % x for x in files) or '(see the findings)', body))
+    body = body.replace(wt_of(st, gid, {}) + os.sep, '')  # a reviewer may name files by their path in its checkout
+    parts = split_findings(body)
+    fids = [gid + 'f'] if len(parts) == 1 else ['%sf%d' % (gid, i) for i in range(1, len(parts) + 1)]
+    names = lambda files: ', '.join('`%s`' % x for x in files)
+    os.makedirs(os.path.dirname(ticket_file(fids[0])), exist_ok=True)
+    for fid, (files, items) in zip(fids, parts):
+        where = os.path.commonpath([os.path.dirname(x) for x in files]) if files and not any(map(os.path.isabs, files)) else ''
+        others = ['- %s: %s' % (f, names(fs)) for f, (fs, _) in zip(fids, parts) if f != fid]
+        with open(ticket_file(fid), 'w') as f:
+            f.write('# %s Fix what the group review %s found%s\n\nThese tickets are already merged: %s. One review read them together '
+                    'and blocks on the findings below. Fix each one at its root, in the code as it is now on the project branch, and '
+                    'add or correct the test that should have caught it. A finding that is wrong: change nothing for it and say why '
+                    'in the notes, with the file and line that prove it.\n\nTouches: %s\n\n%s## Findings\n\n%s\n\n**Acceptance**\n'
+                    '- every finding above is fixed, or shown wrong with its evidence in the notes\n'
+                    '- the behaviour the tickets of the group asked for still works\n'
+                    % (fid, gid, ' in %s' % (where or files[0]) if others and files else '', ', '.join(g['tickets']),
+                       names(files) or '(see the findings)',
+                       'The other findings of this review are fixed at the same time, each in a ticket of its own. Leave them to '
+                       'these tickets. When a fix of yours needs a change in one of their files, keep it as small as you can: both '
+                       'changes are merged.\n%s\n\n' % '\n'.join(others) if others else '', '\n'.join(items)))
 
     def fn(s):
         x = next((x for x in groups_of(s) if x['id'] == gid), None)
         if x is None or x.get('stage') != 'fix':
             return False
-        x.update(stage='changes', fix=fid, stage_at=lib.now().isoformat())
-        s['done'] = [t for t in s.get('done') or [] if t != fid]
-        s['queue'] = [fid] + [t for t in s.get('queue') or [] if t != fid]
+        x.pop('fix', None); x.pop('fixes', None)
+        x.update({'fix': fids[0]} if len(fids) == 1 else {'fixes': fids}, stage='changes', stage_at=lib.now().isoformat())
+        s['done'] = [t for t in s.get('done') or [] if t not in fids]
+        s['queue'] = fids + [t for t in s.get('queue') or [] if t not in fids]
         ms = s.get('milestones') or []
-        if not any(fid in m.get('issues', []) for m in ms):
-            home = [m for t in g['tickets'] for m in ms if t in m.get('issues', [])] or ms[-1:]
-            if home:
+        home = [m for t in g['tickets'] for m in ms if t in m.get('issues', [])] or ms[-1:]
+        for fid in fids:
+            if home and not any(fid in m.get('issues', []) for m in ms):
                 home[-1].setdefault('issues', []).append(fid)
         return True
     if lib.update_state(M, fn):
         lib.resolve_alert(M, 'pipeline_stuck', gid)
-        log('%s: %d finding(s) -> fix ticket %s' % (gid, n_findings(body), fid))
+        log('%s: %d finding(s) -> fix ticket%s %s' % (gid, n_findings(body), 's' if len(fids) > 1 else '', ', '.join(fids)))
         lib.remove_worktree(M, wt_of(st, gid, {}))
-        launch(lib.load_state(M), fid, c)
 
 
 def blitz_groups(c):
