@@ -17,9 +17,12 @@ Who reviews (fail closed, whatever the caller says):
   Tier 1, of vendors no implementer of the ticket used; when no such reviewer is eligible now, the round is reviewed
   at once as a Standard ticket (POOL=review, one Tier 2 reviewer), logged "review fallback: Express -> Standard" and
   in state.json `review_fallbacks[<ISSUE>]` with `lane` standard (2026-12-05). Never Tier 4;
+  POOL=blitz_review (2026-12-23, one group of tickets merged in a Blitz, run by bin/pipeline) is the reviewers the owner
+  named in state.json `blitz`, one per vendor, on declared credits too;
 - a per-ticket plan review (POOL=plan_review on a ticket) is skipped, exit 0, when the ticket file is byte-identical
   to the one `bin/milestone add` wrote at the owner's approval after the milestone plan review (state.json
   `plan_reviewed`), and for a ticket of the Express lane (state.json `lanes`): the same text is never reviewed twice;
+  it is skipped too for every open ticket while a Blitz is on (its code is reviewed with its group);
 - never a model that implemented the ticket in any round (state.json `implementers`, written by run-model before each
   dispatch), on any account or harness; among the HEALTHY reviewers (not cooling down, CLI installed, not excluded,
   credit left) one of another vendor than every implementer is preferred, not required: when none is healthy, any
@@ -78,6 +81,8 @@ if POOL == 'plan_review':
     _rec = (state.get('plan_reviewed') or {}).get(iss) or {}
     if (state.get('lanes') or {}).get(iss) in lib.FAST_LANES:
         print('SKIPPED %s: Express lane, no per-ticket plan review (the final diff is reviewed)' % iss); sys.exit(0)
+    if lib.blitz(state) and iss in {t for part in lib.open_tickets(state) for t in part}:
+        print('SKIPPED %s: Blitz, no per-ticket plan review (its code is reviewed with its group)' % iss); sys.exit(0)
     if _rec.get('sha') and os.path.exists(_tf) and lib.file_digest(_tf) == _rec['sha']:
         print('SKIPPED %s: ticket file unchanged since the milestone plan review (%s)' % (iss, _rec.get('review') or 'approved plan')); sys.exit(0)
 

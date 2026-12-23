@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""blitz: for a few days the owner trades the review of each ticket for wall time (2026-12-23).
+
+  blitz on --source 'user:"<the owner's words>"' --until <YYYY-MM-DD[THH:MM]> [--by WHO] [--agents A,B] [--reviewers A,B]
+           [--group N] [--parallel N]     # start, or change a Blitz that is on
+  blitz off [--by WHO] [--source KIND:REF] # end it now; what was merged without a review is still reviewed
+  blitz status                             # agents, reviewers, end, and what still has to be reviewed
+  blitz retry <GROUP>                      # a stuck group: the same review again
+  blitz fix <GROUP> <findings.md>          # a stuck group: these findings become its fix ticket (lines `- [who] [major] file:line ...`)
+  blitz settle <GROUP> --by WHO --source KIND:REF --why "..."   # accepted as it is, a logged decision: a stuck group, or one
+                                           # whose fix ticket is not moving (triage, stuck, dropped): that ticket is closed
+                                           # (a group no reviewer read: only with the owner's words, --source user:"...")
+
+What changes while it is on:
+- the agents take every ticket role (ticket planning, implementation, fixes, merge rounds), whatever their tier or
+  `no_implement`. The owner's words are the approval of those tiers until the end date.
+- a ticket is merged to the project branch once its checks pass. Its review comes later: the reviewers read the combined
+  diff of a group of merged tickets (every --group tickets, default 8, at each milestone end, and when nothing else can move),
+  one reviewer per vendor, in parallel. One usable verdict is enough when the others have no quota.
+- blocking findings become one fix ticket; the other tickets go on. `gate release` and `gate delivery` refuse until every
+  group is reviewed, so nothing unreviewed leaves the project branch.
+- up to --parallel tickets (default 12) are in flight, started and merged by the clock (bin/pipeline, "Blitz").
+- extra credits the owner declared (bin/harness credits) count like quota for the named keys. Nothing is ever bought.
+What does not change: pre-mortem and plan review of new milestones, exclusions, account caps, the coordinator's reserve,
+`hold_merge`, the checks of each ticket, the release gate.
+At the end date the normal tiers, lanes and reviews are back by themselves.
+
+--agents and --reviewers take model ids (every account of that model) or roster keys (that account only).
+Defaults: agents = the coordinator's own model on all its accounts; reviewers = the agents' model plus the Tier 0 models of
+other vendors. At least one reviewer must be a different model from every agent.
+State: .maxxfactory/state.json `blitz` (lib "Blitz"). `on`, `off` and `settle` are logged with bin/decision.
+"""
+import argparse, datetime as dt, os, subprocess, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import maxxfactory_lib as lib
+import model_policy as policy
+
+
+def die(msg):
+    sys.exit('blitz: ' + msg)
+
+
+def decide(repo, change, source, by, why):
+    p = subprocess.run([os.path.join(lib.HERE, 'decision'), 'add', '--change', change, '--source', source, '--by', by, '--why', why],
+                       cwd=repo, env=dict(os.environ, MAXXFACTORY_REPO=repo), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if p.returncode:
+        die('decision refused: ' + (p.stderr.strip() or p.stdout.strip()))
+    return p.stdout.split()[0]
+
+
+def resolve(reg, ad, names, what):
+    """Roster keys of a list of model ids and keys; a name that gives no usable key stops the command."""
+    out, bad = [], lib.refused(reg, ad)
+    for n in [x.strip() for x in names.split(',') if x.strip()]:
+        ks = [n] if n in reg['models'] else [k for k, m in reg['models'].items() if n in (m['model'], lib.model_identity(m))]
+        if not ks:
+            die('%s: %s is neither a roster key nor a model id (bin/harness list)' % (what, n))
+        why = {k: lib.blitz_unusable(reg, k, ad, bad=bad) for k in ks}
+        ok = [k for k in ks if not why[k]]
+        if not ok:
+            die('%s: %s cannot be used: %s' % (what, n, '; '.join('%s %s' % x for x in why.items())))
+        out += [k for k in ok if k not in out]
+    if not out:
+        die('%s: nothing named' % what)
+    return out
+
+
+def cmd_on(repo, a):
+    if not a.source.startswith('user:') or not a.source[5:].strip(' "'):
+        die('--source user:"<the owner\'s words>" is required: only the owner lifts the review of each ticket')
+    try:
+        until = dt.datetime.fromisoformat(a.until + ('' if 'T' in a.until else 'T23:59:59')).astimezone()
+    except ValueError:
+        die('--until takes YYYY-MM-DD or YYYY-MM-DDTHH:MM')
+    if until <= lib.now():
+        die('--until %s is in the past' % a.until)
+    if a.group < 1 or a.parallel < 1:
+        die('--group and --parallel take a number from 1')
+    reg, ad = lib.load_reg(), lib.adapters()
+    st = lib.load_state(repo)
+    ident = lambda k: lib.model_identity(reg['models'][k])
+    if a.agents:
+        agents = resolve(reg, ad, a.agents, '--agents')
+    else:
+        me = st.get('coordinator')
+        if me not in reg['models']:
+            die('the coordinator\'s model is not recorded (state.json `coordinator`): name the agents with --agents')
+        agents = resolve(reg, ad, ident(me), 'coordinator')
+    ids, vendors = {ident(k) for k in agents}, {lib.vendor_of(reg['models'][k], ad[reg['models'][k]['cli']]) for k in agents}
+    if a.reviewers:
+        reviewers = resolve(reg, ad, a.reviewers, '--reviewers')
+    else:
+        reviewers = agents + [k for k, m in reg['models'].items() if k not in agents and not lib.blitz_unusable(reg, k, ad)
+                              and 0 in lib.levels_of(reg, m, ad[m['cli']]) and lib.vendor_of(m, ad[m['cli']]) not in vendors]
+    if not [k for k in reviewers if ident(k) not in ids]:
+        die('no reviewer is another model than the agents (%s): name one with --reviewers' % ', '.join(sorted(ids)))
+    change = 'Blitz until %s: agents %s; one review per group of %d merged tickets by %s; %d tickets in flight' % (
+        until.strftime('%Y-%m-%d %H:%M'), ', '.join(agents), a.group, ', '.join(reviewers), a.parallel)
+    d = decide(repo, change, a.source, a.by, 'wall time first; nothing ships before its group review')
+
+    def fn(s):
+        b = s.setdefault('blitz', {})
+        if not lib.blitz(s):  # what a reviewer approved before the start is not owed again
+            for v in (s.get('inflight') or {}).values():
+                if isinstance(v, dict) and v.get('stage') in ('final', 'stacked', 'approved', 'merging') and v.get('blitz') is None:
+                    v['blitz'] = False
+        b.pop('off', None)
+        b.update(agents=agents, reviewers=reviewers, group=a.group, parallel=a.parallel, until=until.isoformat(),
+                 source=a.source, decision=d, at=lib.now().isoformat())
+    lib.update_state(repo, fn)
+    print('%s (%s)' % (lib.blitz_line(lib.load_state(repo)), d))
+    lifted = [k for k in agents if reg['models'][k].get('no_implement')]
+    if lifted:
+        print('NOTE `no_implement` does not hold for %s until the end' % ', '.join(lifted))
+    for k in dict.fromkeys(agents + reviewers):
+        if not lib.healthy(reg, k):
+            print('NOTE %s is cooling down%s' % (k, ': runs on its declared credits' if lib.on_credits(reg, k, 'blitz_review', ad) else
+                                               ' and its account has no declared credits: it waits for its reset (bin/harness credits)'))
+    if not lib.clock_alive(repo):
+        print('NOTE the pipeline clock is not running: start it (/maxxfactory-continue)')
+
+
+def cmd_off(repo, a):
+    if not lib.blitz(lib.load_state(repo)):
+        print(lib.blitz_line(lib.load_state(repo)) or 'BLITZ: off'); return
+    d = decide(repo, 'Blitz ended: normal tiers, lanes and ticket reviews are back', a.source, a.by, 'back to one review per ticket')
+    lib.update_state(repo, lambda s: s['blitz'].update(off=lib.now().isoformat()))
+    print('%s (%s)' % (lib.blitz_line(lib.load_state(repo)) or 'BLITZ: off, nothing owed', d))
+
+
+def cmd_status(repo):
+    st = lib.load_state(repo)
+    b = st.get('blitz') or {}
+    print(lib.blitz_line(st) or 'BLITZ: off')
+    if lib.blitz(st):
+        print('  a review every %s merged tickets, up to %s in flight, %s' % (b.get('group'), b.get('parallel'), b.get('decision')))
+    for g in b.get('groups') or []:
+        print('  %-9s %-9s %s%s' % (g['id'], g['stage'], ', '.join(g['tickets']), ''.join([
+            ' | by ' + ', '.join(g['by']) if g.get('by') else '', ' | fix ticket ' + g['fix'] if g.get('fix') else '',
+            ' | next try ' + lib.parse_time(g['next']).astimezone().strftime('%a %H:%M') if g.get('next') else '',
+            ' | ' + g['why'] if g.get('why') else ''])))
+
+
+def group_of(s, gid):
+    return next((g for g in (s.get('blitz') or {}).get('groups') or [] if g['id'] == gid), None)
+
+
+def refusal(s, g, settle=False):
+    """Why the coordinator may not act on this group now, or None."""
+    if g is None:
+        return 'unknown'
+    if g.get('stage') == 'stuck':
+        return None
+    if settle and g.get('stage') == 'changes' and g.get('fix') not in (s.get('done') or []):
+        v = (s.get('inflight') or {}).get(g.get('fix'))
+        return None if v is None or v.get('stage') in ('triage', 'stuck') else 'waiting for %s, which is at stage %s' % (g['fix'], v.get('stage'))
+    return 'at stage %s, not stuck' % g.get('stage')
+
+
+def on_stuck(repo, gid, fn, settle=False):
+    """Applies fn to a group the coordinator may act on; refuses any other."""
+    def edit(s):
+        g = group_of(s, gid)
+        why = refusal(s, g, settle)
+        if why:
+            return why
+        if settle and g.get('fix') and g['fix'] not in (s.get('done') or []):  # its findings are settled: nothing left to fix
+            (s.get('inflight') or {}).pop(g['fix'], None)
+            s['queue'] = [t for t in s.get('queue') or [] if t != g['fix']]
+            for m in s.get('milestones') or []:
+                m['issues'] = [t for t in m.get('issues', []) if t != g['fix']]
+        fn(g); g['stage_at'] = lib.now().isoformat(); g.pop('why', None); g.pop('next', None)
+    was = lib.update_state(repo, edit)
+    if was:
+        die('%s is %s' % (gid, was))
+    lib.resolve_alert(repo, 'pipeline_stuck', gid)
+
+
+def main():
+    p = argparse.ArgumentParser(prog='blitz', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='cmd', required=True)
+    x = sub.add_parser('on'); x.add_argument('--source', required=True); x.add_argument('--until', required=True)
+    x.add_argument('--by', default='owner'); x.add_argument('--agents'); x.add_argument('--reviewers')
+    x.add_argument('--group', type=int, default=8); x.add_argument('--parallel', type=int, default=12)
+    x = sub.add_parser('off'); x.add_argument('--by', default='coordinator'); x.add_argument('--source', default='coordinator:bin/blitz off')
+    sub.add_parser('status')
+    x = sub.add_parser('retry'); x.add_argument('group')
+    x = sub.add_parser('fix'); x.add_argument('group'); x.add_argument('findings')
+    x = sub.add_parser('settle'); x.add_argument('group')
+    for f in ('--by', '--source', '--why'): x.add_argument(f, required=True)
+    a = p.parse_args()
+    repo = lib.find_repo()
+    if a.cmd == 'status':
+        cmd_status(repo); return
+    why = policy.guard_coordinate(repo) or lib.run_host_problem(repo)  # as for every command that moves a run
+    if why:
+        print('blitz: ' + why, file=sys.stderr); sys.exit(2)
+    if a.cmd == 'on':
+        cmd_on(repo, a)
+    elif a.cmd == 'off':
+        cmd_off(repo, a)
+    elif a.cmd == 'retry':
+        on_stuck(repo, a.group, lambda g: g.update(stage='review', round=int(g.get('round') or 1) + 1, tries=0, by=[]))
+        print('%s: review again at the next tick' % a.group)
+    elif a.cmd == 'fix':
+        f = os.path.abspath(a.findings)
+        if not os.path.exists(f) or not open(f).read().strip():
+            die('no findings in %s' % f)
+        on_stuck(repo, a.group, lambda g: g.update(stage='fix', findings=f, forced=True))
+        print('%s: its fix ticket starts at the next tick' % a.group)
+    else:
+        st = lib.load_state(repo)
+        g = group_of(st, a.group)
+        why = refusal(st, g, settle=True)
+        if why:
+            die('%s is %s' % (a.group, why))
+        if not g.get('by') and not a.source.startswith('user:'):
+            die('no reviewer ever read %s: only the owner ships it like that (--source user:"...")' % a.group)
+        d = decide(repo, 'group review %s (%s) settled without an approval' % (a.group, ', '.join(g['tickets'])), a.source, a.by, a.why)
+        on_stuck(repo, a.group, lambda g: g.update(stage='approved', settled={'by': a.by, 'why': a.why, 'decision': d}), settle=True)
+        print('%s settled (%s)' % (a.group, d))
+
+
+if __name__ == '__main__':
+    main()

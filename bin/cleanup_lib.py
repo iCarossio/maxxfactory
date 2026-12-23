@@ -69,6 +69,10 @@ def state_context(rows, caller):
             legacy = lib.legacy_worktrees_dir(path, st)
             if legacy:
                 paths.add(os.path.realpath(os.path.join(legacy, ticket)))
+        # The scratch checkout of a Blitz group review stays while the group is open (2026-12-23).
+        for group in ((st.get('blitz') or {}).get('groups') or []):
+            if group.get('stage') in lib.BLITZ_OPEN:
+                paths.add(os.path.realpath(os.path.join(lib.worktrees_dir(path), group['id'])))
         for value in (st.get('inflight') or {}).values():
             if isinstance(value, dict) and value.get('wt'):
                 paths.add(os.path.realpath(os.path.expanduser(value['wt'])))

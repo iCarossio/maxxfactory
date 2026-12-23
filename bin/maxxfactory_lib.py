@@ -696,7 +696,7 @@ def healthy(r, key):
 # `quota`) on such an account may still run when no healthy model of the role is left, after the Tier 1 backup for a
 # review. Each such run is logged (stderr, state.json `credit_runs`). A run that still answers "quota" marks the
 # cooldown `credits_failed`: the credits are not there, the model waits for its reset like any other.
-CREDIT_ROLES = ('implement', 'fix', 'escalate', 'review', 'express_implement', 'express_review')  # ticket work, Express included
+CREDIT_ROLES = ('implement', 'fix', 'escalate', 'review', 'express_implement', 'express_review', 'blitz_review')  # ticket work, Express and Blitz included
 
 
 def credit_accounts(r):
@@ -1082,7 +1082,7 @@ ROLES_ALLOWED = {'implement': {2, 3}, 'fix': {2, 3}, 'review': {2}, 'plan_review
 PLAN_ROLES = ('plan_review', 'premortem', 'milestone_review')  # review the planner's work: the planner's vendor is excluded
 PLANNING_ROLES = ('plan',) + PLAN_ROLES  # drafting and adversarial planning share Tier 0 preference
 EXPRESS_ROLES = ('express_implement', 'express_review')         # the Express lane: Tier 1 writes, two Tier 1 vendors review
-REVIEW_ROLES = ('review', 'express_review') + PLAN_ROLES        # roles a `run-model run review` may take
+REVIEW_ROLES = ('review', 'express_review', 'blitz_review') + PLAN_ROLES  # roles a `run-model run review` may take
 CHEAP_ROLES = ('implement', 'fix', 'trivial')                    # the coordinator's own account may take these, last
 # Policy: after escalation every Tier 2 model may have implemented a ticket. When no Tier 2
 # reviewer is eligible and healthy (or every one failed), bin/review draws the ticket reviewer from this role's tier
@@ -1094,7 +1094,7 @@ POOL_ROLE = {'implement': 'implement', 'implement_critical': 'implement', 'fix':
              'implement_escalation': 'escalate', 'escalate': 'escalate', 'review': 'review', 'review_mid': 'review',
              'review_high': 'review', 'plan_review': 'plan_review', 'premortem': 'premortem',
              'milestone_review': 'milestone_review', 'plan': 'plan', 'coordinate': 'coordinate', 'trivial': 'trivial',
-             'express_implement': 'express_implement', 'express_review': 'express_review'}
+             'express_implement': 'express_implement', 'express_review': 'express_review', 'blitz_review': 'blitz_review'}
 # subscription (gathered by /maxxfactory-init, never a default): paid (a plan the owner pays for), paid? (paid, plan not
 # confirmed), free (free plan, low limits), reserved (the owner keeps it for other uses: never selected). `excluded:
 # "<reason>"` on an entry, or a project's state.json `exclude` ({"<key>|<cli>/<account>|<cli>": "<reason>"}), removes
@@ -1275,6 +1275,7 @@ def roles(r):
             out[role] = [0] + out[role]
     impl = min(out['implement'])
     out['escalate'] = [max(2, impl - 1)]  # one level up, never Tier 1
+    out['blitz_review'] = [0, 1]  # nominal: only the reviewers the owner named for the project ever take it (blitz_keys)
     # Tier profile of the project (2026-11-29): state.json `tier_profile`, chosen by the owner when the project
     # starts. `standard` (default): the roles above. `max`: planning stays Tier 0 and every ticket role moves up to
     # Tier 1 (implementation, fixes, escalation and code reviews), for a project where rounds cost more than quota.
@@ -1478,12 +1479,15 @@ def rng(r=None):
 def candidates(r, name, ad=None):
     """Every key that may take a role (or a legacy pool name): a valid, selectable entry (not `excluded`, not
     `reserved`, not in the project's `exclude`) whose policy level is allowed for the role (Tier 0: the plan roles only)
-    and whose CLI is installed. Unordered."""
+    and whose CLI is installed. Unordered. In a Blitz (see "Blitz") the agents the owner named replace the tier rule."""
     ad = ad if ad is not None else adapters()
     role = role_of(name)
     allowed = set(roles(r)[role])
     bad = refused(r, ad)
     pex = project_excludes()
+    named = blitz_named(role)
+    if named is not None or role == 'blitz_review':
+        return [k for k in named or [] if not blitz_unusable(r, k, ad, pex, bad)]
     out = []
     for k, m in r.get('models', {}).items():
         a = ad.get(m.get('cli'))
@@ -1508,12 +1512,16 @@ def pool(r, name, ad=None, rand=None):
     t = now()
     live, cooling, coord, credit = [], [], [], []
     pcap = project_capacities()
+    named = blitz_named(role) is not None
     for k in candidates(r, name, ad):
         m = r['models'][k]; a = ad[m['cli']]
         if on_coordinator_account(r, m, a) and not r.get('coordinator_as_peer'):
             coord.append(k); continue
         h = r.get('health', {}).get(k)
         if h and parse_time(h['until']) > t and on_credits(r, k, role, ad):
+            if named:  # the owner named this agent for the Blitz: its declared credits count like quota
+                cap = pcap.get(k) or m.get('capacity') or 1
+                live.append((0.5 * SUB_WEIGHT.get(m.get('subscription'), 0.7) * max(0.0, float(cap)), k)); continue
             credit.append(k)  # out of quota, but the owner declared extra credits on this account: after every live model
         elif h and parse_time(h['until']) > t:
             cooling.append((h['until'], k))
@@ -1530,9 +1538,108 @@ def pool(r, name, ad=None, rand=None):
     if role in PLANNING_ROLES:  # stable: the weighted draw order is kept inside each tier
         order.sort(key=lambda k: min(levels_of(r, r['models'][k], ad[r['models'][k]['cli']])))
     order += credit + [k for _, k in sorted(cooling)]
-    if coord and (role in CHEAP_ROLES or not order):
+    if coord and (role in CHEAP_ROLES or named or not order):
         order += coord
     return order
+
+
+# ---------- Blitz (2026-12-23): the owner trades the review of each ticket for wall time, for a few days ----------
+# state.json `blitz` (bin/blitz, never written by hand):
+#   agents      roster keys that take every ticket role (BLITZ_ROLES), whatever their tier or `no_implement`
+#   reviewers   roster keys that review each group of merged tickets (role blitz_review); at least one is another model
+#               than every agent
+#   until       end (ISO time): past it, or once `off` is set, the normal tiers, lanes and reviews are back by themselves
+#   source      the owner's words: they are the approval of the tiers and of the declared credits of the named keys
+#   group       merged tickets per group review; parallel: tickets in flight
+#   unreviewed  tickets merged without a review that no group holds yet, in merge order
+#   merged      {ticket: {before, sha}}: the project branch before and after each of those merges
+#   groups      [{id, tickets, base, head, stage: review | fix | changes | approved | stuck, by, ...}]
+# A ticket is merged to the project branch on its checks alone. What is owed for that is kept until it is paid, even
+# after the Blitz ended: `gate release` and `gate delivery` refuse while a ticket or a group still waits (blitz_owed).
+# The account rules do not change: exclusions, caps, the coordinator's reserve and credits only where declared.
+BLITZ_ROLES = ('plan', 'implement', 'fix', 'escalate', 'express_implement')
+BLITZ_OPEN = ('review', 'fix', 'stuck')  # `changes`: the findings became a fix ticket; owed until that one is merged
+
+
+def blitz(st):
+    """The Blitz settings of a state while it is on, else None. A malformed entry is off: the normal process is the
+    safe side."""
+    b = (st or {}).get('blitz')
+    if not isinstance(b, dict) or b.get('off') or not b.get('agents') or not b.get('until'):
+        return None
+    try:
+        return b if parse_time(b['until']) > now() else None
+    except (ValueError, TypeError):
+        return None
+
+
+def blitz_named(role, st=None):
+    """The roster keys the owner named for this role in the current project, or None when Blitz does not decide it.
+    The reviewers stay named after the end, for the groups that still wait."""
+    if st is None:
+        repo = find_repo(required=False)
+        st = load_state(repo) if repo else {}
+    if role == 'blitz_review':
+        b = st.get('blitz')
+        return list(b.get('reviewers') or []) if isinstance(b, dict) else None
+    b = blitz(st) if role in BLITZ_ROLES else None
+    return list(b['agents']) if b else None
+
+
+def blitz_unusable(r, k, ad, pex=None, bad=None):
+    """Why a named key cannot run at all, or None. Naming an agent lifts its tier, never an exclusion."""
+    m = (r.get('models') or {}).get(k)
+    if not m:
+        return 'not in the roster'
+    a = ad.get(m.get('cli'))
+    why = (refused(r, ad) if bad is None else bad).get(k)
+    if why or not a:
+        return why or 'unknown harness'
+    return excluded_reason(r, k, m, a, pex) or (None if installed(a) else 'CLI not installed')
+
+
+def pipeline_settings(st):
+    """state.json `pipeline`, with what a Blitz turns on while it lasts."""
+    c = dict((st or {}).get('pipeline') or {})
+    b = blitz(st)
+    if b:
+        c.update(auto_merge=True, auto_start=True, target_inflight=max(int(b.get('parallel') or 0), int(c.get('target_inflight') or 0)))
+    return c
+
+
+def blitz_pending(st):
+    """Merged tickets that no review has read and no group holds yet."""
+    b = (st or {}).get('blitz')
+    done = set((st or {}).get('done') or [])
+    return [t for t in b.get('unreviewed') or [] if t in done] if isinstance(b, dict) else []
+
+
+def blitz_owed(st):
+    """What still has to be reviewed before anything ships, one line each. Empty: nothing."""
+    b = (st or {}).get('blitz')
+    if not isinstance(b, dict):
+        return []
+    out = ['%s (%s) is at stage %s' % (g['id'], ', '.join(g.get('tickets') or []), g.get('stage'))
+           for g in b.get('groups') or [] if g.get('stage') in BLITZ_OPEN]
+    done = set(st.get('done') or [])
+    out += ['%s blocks until its fix ticket %s is merged' % (g['id'], g.get('fix'))
+            for g in b.get('groups') or [] if g.get('stage') == 'changes' and g.get('fix') not in done]
+    un = b.get('unreviewed') or []
+    return out + (['%d ticket(s) without a review: %s' % (len(un), ', '.join(un[:8]) + (', ...' if len(un) > 8 else ''))] if un else [])
+
+
+def blitz_line(st):
+    """One line for the status views, or None when there is no Blitz and nothing owed."""
+    b, owed = blitz(st), blitz_owed(st)
+    if not b and not owed:
+        return None
+    raw = st['blitz']
+    same = [g['id'] for g in raw.get('groups') or [] if g.get('stage') == 'approved' and g.get('same_model')]
+    head = ('on until %s | agents %s | group reviewers %s' % (
+        parse_time(b['until']).astimezone().strftime('%a %d %b %H:%M'), ', '.join(b['agents']), ', '.join(b.get('reviewers') or []))
+        if b else 'ended, normal reviews are back')
+    return 'BLITZ: %s | %s%s' % (head, '; '.join(owed) if owed else '%d group(s) reviewed, nothing owed' % len(raw.get('groups') or []),
+                                 ' | approved only by the model that wrote the code: ' + ', '.join(same) if same else '')
 
 
 def pools(r, ad=None):
@@ -2629,7 +2736,7 @@ def run_state(repo, st=None, procs=None):
     inflight, queue = open_tickets(st)
     done = set(st.get('done') or [])
     owner = owner_waits(st)
-    pcfg = st.get('pipeline') or {}
+    pcfg = pipeline_settings(st)
     clock = clock_alive(repo)
     jobs = live_bg_jobs(repo)
     if procs is None:
@@ -2665,6 +2772,20 @@ def run_state(repo, st=None, procs=None):
         tf = pdir(repo, 'tickets', t + '.md')
         if clock and pcfg.get('auto_start') and os.path.exists(tf):
             live.append('%s starts by itself' % t)
+    # Blitz: a group under review is work of the run; merged tickets wait for one once nothing else can move.
+    groups = [g for g in ((st.get('blitz') or {}).get('groups') or []) if g.get('stage') in BLITZ_OPEN]
+    owed = ['%s group review' % g['id'] for g in groups if g['stage'] != 'stuck']
+    if blitz_pending(st) and not [t for t in list(inflight) + queue if t not in owner]:
+        owed.append('group review of the last merged tickets')
+    if clock:
+        live += owed
+    else:
+        stuck += [x + ': the pipeline clock is not running' for x in owed]
+    stuck += ['%s stuck: waits for the coordinator' % g['id'] for g in groups if g['stage'] == 'stuck']
+    stuck += ['%s: its fix ticket %s was dropped, settle the group (bin/blitz settle)' % (g['id'], g.get('fix'))
+              for g in ((st.get('blitz') or {}).get('groups') or [])
+              if g.get('stage') == 'changes' and g.get('fix') not in done and g.get('fix') not in inflight and g.get('fix') not in queue]
+    owes = bool(blitz_owed(st))
     stopped = bool(ready) and not clock and not live and not [t for t in inflight if t not in owner]
     if ready and not live:
         stuck.append('%d ticket%s ready and not started (%s)' % (len(ready), '' if len(ready) == 1 else 's',
@@ -2679,7 +2800,7 @@ def run_state(repo, st=None, procs=None):
         by_reason.setdefault(r, []).append(t)
     owner_txt = '; '.join('%s (%s)' % (r, ', '.join(ts)) for r, ts in by_reason.items())
     n_open = len(inflight) + len(queue)
-    if not n_open:
+    if not n_open and not owes:
         state = 'DONE'
         why = '%d/%d tickets done, nothing left to run' % (len(done), len(done))
         if st.get('proposed_milestones'):
@@ -2691,7 +2812,7 @@ def run_state(repo, st=None, procs=None):
             why += ' | needs the coordinator: ' + '; '.join(stuck[:3])
         if owner_txt:
             why += ' | waiting on owner: ' + owner_txt
-    elif len(owner) == n_open and not external:
+    elif n_open and len(owner) == n_open and not external and not stuck:
         state = 'WAITING ON OWNER'
         why = owner_txt + '. Nothing else can run'
     elif stopped:

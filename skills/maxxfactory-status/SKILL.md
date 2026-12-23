@@ -21,6 +21,8 @@ For a project, first run `bin/decision actions` on its execution host and apply 
 
 For a VPS request include the SSH attach command from `bin/remote link` as in `/maxxfactory-continue` step 0.
 
+In a project whose `bin/blitz status` is not off, add its first line: the agents, the end date and the reviews still owed.
+
 Show the table as printed, then at most three lines: any window at 90% or more with its reset, any model with no reading (and the note), any cooldown. Token consumption is `/maxxfactory-usage`.
 
 ## Other quota commands (on request)

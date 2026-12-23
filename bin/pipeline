@@ -65,8 +65,9 @@ open blocker is in flight with its checks passed (in review, final, stacked or a
 blocker's review: its worktree is created on a snapshot of the blocker's worktree, one commit `maxxfactory-stack
 <BLOCKER> r<n>` on top of the blocker's branch (`pipeline wt <ISSUE> --on <BLOCKER>`; `auto_start` does it by itself).
 The ticket's own diff (review base, changed files) starts at that commit. Nothing unreviewed reaches the project
-branch: the ticket is never approved nor merged before its blocker is merged, the stack commit is dropped then, and
-what the blocker's fix rounds changed meets the ticket's work in that rebase (a conflict is a merge round).
+branch (except in a Blitz, below): the ticket is never approved nor merged before its blocker is merged, the stack
+commit is dropped then, and what the blocker's fix rounds changed meets the ticket's work in that rebase (a conflict is a
+merge round).
 Direct lane (2026-11-29, the owner's choice for a change that qualifies for Express; state.json `lanes` = `direct`):
 most of the work stays with one Tier 1 model. It implements; one Tier 1 reviewer of another vendor reads the diff
 once; if that review asks for changes, the same implementer applies them, and the fix is not reviewed again: the
@@ -76,6 +77,15 @@ small change with no risk flag) is implemented by a Tier 1 model (role express_i
 review is two Tier 1 reviewers of two vendors, none the implementer's, in parallel (role express_review); when only
 one such vendor is eligible, that one reviews and the round does not wait (`express_min_reviews`: 2 to wait for both);
 when none is, the round is reviewed as a Standard ticket (one Tier 2 reviewer) at once (bin/review, 2026-12-05).
+Blitz (2026-12-23, bin/blitz; state.json `blitz`, for the days the owner chose): the agents the owner named take every
+ticket role, `auto_merge` and `auto_start` are on, `target_inflight` is at least `parallel`, and a ticket is approved on
+its checks alone. The review is given once per group of merged tickets: when `group` of them wait, when a milestone has no
+open ticket left, when nothing else can move, or when the Blitz ended. A group BLITZ-<n> is a scratch checkout of the
+project branch, reviewed in the background by the reviewers the owner named, one per vendor; one usable verdict is
+enough. No reviewer has quota: the group waits for the first reset. Blocking findings become one ticket, BLITZ-<n>f,
+started at once and reviewed with a later group; when the third group in a row still blocks (the later ones hold nothing
+but such fixes), it is stuck and the coordinator looks (bin/blitz retry | fix | settle). Tickets go on meanwhile;
+`gate release` and `gate delivery` refuse until every group is settled. After the end the normal lanes and reviews apply.
 New worktrees get the dependency directories of the main checkout (`clone_dirs`, default node_modules) as a
 copy-on-write clone when the lockfiles next to them are identical; the `setup` command then sees
 MAXXFACTORY_DEPS_CLONED=1 and can skip its install.
@@ -150,6 +160,8 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
 DRIVEN = ('implement', 'merge', 'rebase', 'review', 'final', 'stacked')
 LOCKFILES = ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock', 'npm-shrinkwrap.json')
 SHARED = re.compile(r'(^|/)(tests?|__tests__|docs)(/|$)|\.(test|spec)\.|(^|/)test_[^/]*\.py$|_test\.py$')
+BLITZ_FIX = re.compile(r'BLITZ-\d+f$')  # the fix ticket of a Blitz group review
+BLITZ_DEPTH = 3  # group reviews in a row that hold nothing but fixes of the previous one, before the coordinator looks
 GRACE = 90  # seconds before a run or job with no process and no result counts as dead (dispatch races)
 MARK = '@@pipeline '  # marker lines of a .check file; check output never starts with it
 M = PD = OUT = None
@@ -177,7 +189,7 @@ def env(**extra):
 
 
 def cfg(st):
-    return dict(DEFAULTS, **(st.get('pipeline') or {}))
+    return dict(DEFAULTS, **lib.pipeline_settings(st))
 
 
 def log(msg):
@@ -655,6 +667,8 @@ def add_worktree(st, t, c, on=None, ref=None, detach=False):
 
 def linear_in_progress(t):
     """Best effort: Linear state In Progress, else the team's started state. A failure warns and never blocks the start."""
+    if BLITZ_FIX.match(t):
+        return  # a local ticket of the pipeline: Linear does not know it
     try:
         env = dict(os.environ)
         key, where = lib.env_lookup('LINEAR_API_KEY', M)  # environment, linear_key_file, then the project's .env
@@ -897,6 +911,8 @@ def on_review(t, v, st, c):
         fix_round(t, v, st, c, check_findings(ck), 'checks failed'); return
     rc = mk.get('REVIEW_RC', '')
     if rc == '0':
+        if st.get('blitz'):  # False: a reviewer read it; True: its review is owed by its group
+            transition(t, 'review', r, blitz='BLITZ' in mk)
         approve(t, r, st)
     elif rc == '1':
         fp = os.path.join(OUT, '%s-findings-%s.md' % (t, r))
@@ -1057,19 +1073,39 @@ def on_run(t, v, st, c):
     status = res.get('status')
     if status in ('docker_hung', 'refused', 'excluded', 'coordinator_reserve') or res.get('reason'):
         stuck(t, stage, r, '%s: %s %s' % (name, status, str(res.get('reason', ''))[:200])); return
-    if tries >= c['impl_retries']:
+    out, until = named_out('implement', res.get('tried')) if lib.blitz(st) else (False, None)
+    if out and until:  # Blitz: every agent the owner named is out of quota: wait for the first reset, no try is spent
+        if v.get('waits') != until.isoformat() and transition(t, stage, r, waits=until.isoformat()):
+            log('%s r%s: every agent of the Blitz is out of quota -> waits until %s' % (t, r, until.astimezone().strftime('%a %H:%M')))
+        return
+    if tries >= c['impl_retries'] and not out:
         stuck(t, stage, r, '%s: %s after %d tries (%s)' % (name, status, tries + 1, ', '.join(res.get('tried', []))[:200])); return
     if time.time() - os.path.getmtime(js) < c['retry_minutes'] * 60:
         return
-    if transition(t, stage, r, tries=tries + 1, stage_at=lib.now().isoformat()):
+    if transition(t, stage, r, tries=tries + (0 if out else 1), waits=None, stage_at=lib.now().isoformat()):
         log('%s r%s: %s %s -> dispatched again (%d/%d)' % (t, r, name, status, tries + 1, c['impl_retries']))
         dispatch(t, wt, name, extra)
+
+
+def named_out(role, tried=()):
+    """For a role whose keys the owner named: (only quota is missing, when the first key is back). `tried`: `<key>:<status>`
+    of the run that just failed; a key the coordinator's reserve or an account cap refused is out, with no time known.
+    A key that cooled down for another reason (no verdict, timeout, error) makes the first value False: that is a failure."""
+    reg, ad = lib.load_reg(warn=False), lib.adapters()
+    held = {x.rsplit(':', 1)[0] for x in tried or [] if x.endswith((':coordinator_reserve', ':account_cap'))}
+    ks = lib.candidates(reg, role, ad)
+    if not ks or any(lib.runnable(reg, k, role, ad) for k in ks if k not in held):
+        return False, None
+    cooling = [reg['health'][k] for k in ks if not lib.healthy(reg, k)]
+    return (all(str(h.get('reason') or '').startswith('quota') for h in cooling),
+            min((lib.parse_time(h['until']) for h in cooling), default=None))
 
 
 def sync_attention(st):
     p = os.path.join(PD, 'attention.txt')
     want = ['%s r%s %s: %s' % (t, rnd(v), v['stage'], v.get('why', '')) for t, v in st.get('inflight', {}).items()
             if v.get('stage') in ('triage', 'stuck')]
+    want += ['%s r%s stuck: %s' % (g['id'], g.get('round') or 1, g.get('why', '')) for g in groups_of(st) if g.get('stage') == 'stuck']
     if want != lines(p):
         write_lines(p, want)
 
@@ -1151,6 +1187,10 @@ def tick():
     st = lib.load_state(M)
     if c['auto_merge']:
         auto_merge(st, c)
+    try:
+        blitz_groups(c)
+    except Exception as e:  # a group never stops the clock for the tickets
+        log('blitz: error %r' % (e,))
     if c['auto_start']:
         auto_start(lib.load_state(M), c)
     sync_attention(lib.load_state(M))
@@ -1291,6 +1331,7 @@ def watch_coordinator(st, c):
         return
     wait = sorted(t for t, v in st.get('inflight', {}).items() if isinstance(v, dict) and age(v) != float('inf')
                   and age(v) >= lim and (v.get('stage') in ('triage', 'stuck') or (v.get('stage') == 'approved' and not c['auto_merge'])))
+    wait += [g['id'] for g in groups_of(st) if g.get('stage') == 'stuck' and lim <= age(g) != float('inf')]
     if wait:
         lib.raise_alert(M, 'coordinator_silent', 'run', 'CRITICAL: the coordinator does not answer',
                         '%d ticket(s) wait for the coordinator for more than %d min (%s): resume the session '
@@ -1314,8 +1355,9 @@ def auto_merge(st, c):
             continue
         if t in ((st.get('pipeline') or {}).get('hold_merge') or []):
             continue  # the coordinator merges it after a look (UI tickets: screenshots vs the design bar)
-        subj = '%s: %s [%s]' % (c['merge_prefix'], ticket_title(t), t)
-        body = 'Approved in round %s; full checks passed. Merged by the pipeline (auto_merge).' % rnd(v)
+        subj = '%s: %s [%s]' % ('fix' if BLITZ_FIX.match(t) else c['merge_prefix'], ticket_title(t), t)
+        body = ('Checks passed in round %s; reviewed with its group after the merge. Merged by the pipeline (auto_merge).'
+                if v.get('blitz') else 'Approved in round %s; full checks passed. Merged by the pipeline (auto_merge).') % rnd(v)
         p = subprocess.run([sys.executable, SELF, 'merge', t, subj, body], cwd=M, env=env(), capture_output=True,
                            text=True, stdin=subprocess.DEVNULL)
         out = (p.stdout + p.stderr).strip()
@@ -1360,23 +1402,260 @@ def auto_start(st, c):
         tt = touches_of(t)
         if overlaps(tt, set().union(*([f for k, f in own.items() if k != on] or [set()])) if on else busy):
             continue
-        wt = wt_of(st, t, {})
-        cloned = []
-        if not os.path.isdir(wt):
-            try:
-                wt, err, cloned = add_worktree(st, t, c, on=on)
-            except Stop as e:
-                err = str(e)
-            if err:
-                log('%s: auto start: worktree add failed: %s' % (t, err[-200:])); continue
-        entry = {'wt': wt, 'round': 1, 'stage': 'starting', 'stage_at': lib.now().isoformat()}
-        lib.update_state(M, lambda s, t=t, e=entry: s.setdefault('inflight', {}).__setitem__(t, e))
-        cmd = '%s"%s" start %s' % (('(%s) && ' % c['setup']) if c['setup'] else '', SELF, t)
-        log('%s: auto start (%s)%s%s' % (t, wt, (' stacked on %s' % on) if on else '', (' deps cloned: %s' % ', '.join(cloned)) if cloned else ''))
-        spawn(['bash', '-c', 'cd "%s" && %s' % (wt, cmd)], out=os.path.join(OUT, t + '-start.log'),
-              extra_env={'MAXXFACTORY_DEPS_CLONED': '1'} if cloned else None)
+        if not launch(st, t, c, on):
+            continue
         busy |= tt
         room -= 1
+
+
+def launch(st, t, c, on=None):
+    """Worktree, `setup`, then `pipeline start`, in the background. False when the worktree could not be created."""
+    wt = wt_of(st, t, {})
+    cloned = []
+    if not os.path.isdir(wt):
+        try:
+            wt, err, cloned = add_worktree(st, t, c, on=on)
+        except Stop as e:
+            err = str(e)
+        if err:
+            log('%s: auto start: worktree add failed: %s' % (t, err[-200:]))
+            return False
+    entry = {'wt': wt, 'round': 1, 'stage': 'starting', 'stage_at': lib.now().isoformat()}
+    lib.update_state(M, lambda s: s.setdefault('inflight', {}).__setitem__(t, entry))
+    cmd = '%s"%s" start %s' % (('(%s) && ' % c['setup']) if c['setup'] else '', SELF, t)
+    log('%s: auto start (%s)%s%s' % (t, wt, (' stacked on %s' % on) if on else '', (' deps cloned: %s' % ', '.join(cloned)) if cloned else ''))
+    spawn(['bash', '-c', 'cd "%s" && %s' % (wt, cmd)], out=os.path.join(OUT, t + '-start.log'),
+          extra_env={'MAXXFACTORY_DEPS_CLONED': '1'} if cloned else None)
+    return True
+
+
+# ---------- Blitz: one review per group of merged tickets ----------
+
+def groups_of(st):
+    return [g for g in ((st.get('blitz') or {}).get('groups') or []) if isinstance(g, dict)]
+
+
+def group_check(g):
+    return os.path.join(PD, '%s-%s.group' % (g['id'], g.get('round') or 1))
+
+
+def set_group(gid, expect, **fields):
+    """Compare-and-set on one group, as `transition` does on a ticket."""
+    if 'stage' in fields:
+        fields.setdefault('stage_at', lib.now().isoformat())
+
+    def fn(st):
+        g = next((g for g in groups_of(st) if g['id'] == gid), None)
+        if g is None or g.get('stage') != expect:
+            return False
+        for k, x in fields.items():
+            if x is None:
+                g.pop(k, None)
+            else:
+                g[k] = x
+        return True
+    return lib.update_state(M, fn)
+
+
+def group_stuck(g, why):
+    if set_group(g['id'], g['stage'], stage='stuck', why=why[:500]):
+        log('%s: group review STUCK: %s' % (g['id'], why[:300]))
+        lib.raise_alert(M, 'pipeline_stuck', g['id'], 'CRITICAL: group review %s is stuck' % g['id'],
+                        '%s (%s): %s. Nothing ships before it is settled: bin/blitz retry | fix | settle %s'
+                        % (g['id'], ', '.join(g['tickets']), why[:300], g['id']), {'group': g['id']})
+
+
+def open_group(st):
+    """Merged tickets without a review become a group once it is time (docstring, "Blitz"). The state is read before the
+    branch head, so the head holds every ticket the group names."""
+    b, pend = st.get('blitz') or {}, lib.blitz_pending(st)
+    if not pend:
+        return
+    inflight, queue = lib.open_tickets(st)
+    left, owner = set(inflight) | set(queue), lib.owner_waits(st)
+    ended = [m for m in st.get('milestones') or [] if set(m.get('issues', [])) & set(pend) and not set(m.get('issues', [])) & left]
+    why = ('the Blitz ended' if not lib.blitz(st) else '%d merged tickets' % len(pend) if len(pend) >= int(b.get('group') or 8)
+           else 'milestone %s has no open ticket left' % (ended[0].get('id') or ended[0].get('name')) if ended
+           else 'nothing else can move' if not left - set(owner) else None)
+    if not why:
+        return
+    head = lib.git(M, 'rev-parse', '-q', '--verify', st['branch'] + '^{commit}').stdout.strip()
+    rec = {t: (b.get('merged') or {}).get(t) or {} for t in pend}
+    befores = [x['before'] for x in rec.values() if x.get('before')]
+    if not head or not befores:
+        raise Stop('no recorded commit for %s' % ', '.join(pend))
+    base = befores[0]
+    for x in befores[1:]:  # two merges may have been recorded in the other order: start at the oldest
+        if lib.git(M, 'merge-base', '--is-ancestor', x, base).returncode == 0:
+            base = x
+    base = lib.git(M, 'merge-base', base, head).stdout.strip() or base
+    fixes = {g.get('fix'): g for g in groups_of(st) if g.get('fix')}
+    depth = 1 + max(int(fixes[t].get('depth') or 1) for t in pend) if all(t in fixes for t in pend) else 1
+    gid = 'BLITZ-%d' % (1 + max([int(g['id'].split('-')[1]) for g in groups_of(st)] or [0]))
+    planned = lib.planned_tickets(M)
+    rows = []
+    for t in pend:
+        risk = lib.ticket_risk(*planned[t]) if t in planned else []
+        rows.append('- %s%s, commit `%s`%s. Ticket file: %s' % (
+            'FIX ' if t in fixes else '', '%s: %s' % (t, ticket_title(t)), rec[t].get('sha', '?')[:12],
+            ', RISK: ' + ', '.join(risk) if risk else '', ticket_file(t)))
+    with open(os.path.join(PD, gid + '.md'), 'w') as f:
+        f.write('# %d ticket(s) merged without a review of their own\n\nTickets of this group, in merge order:\n%s\n\n'
+                'A commit of the range that is not listed came from elsewhere: read it as context.\n' % (len(pend), '\n'.join(rows)))
+
+    def fn(s):
+        bl = s['blitz']
+        bl.setdefault('groups', []).append({'id': gid, 'tickets': pend, 'base': base, 'head': head, 'stage': 'review', 'round': 1,
+                                            'tries': 0, 'depth': depth, 'at': lib.now().isoformat(), 'stage_at': lib.now().isoformat()})
+        bl['unreviewed'] = [t for t in bl.get('unreviewed') or [] if t not in pend]
+        for t in pend:
+            (bl.get('merged') or {}).pop(t, None)
+    lib.update_state(M, fn)
+    log('%s: group review of %s (%s)' % (gid, ', '.join(pend), why))
+
+
+def start_group(st, g, c):
+    gid, r = g['id'], g.get('round') or 1
+    wt = wt_of(st, gid, {})
+    if not os.path.isdir(wt):
+        wt, err, _ = add_worktree(st, gid, c, ref=g['head'], detach=True)
+        if err:
+            raise Stop('worktree add failed: %s' % err)
+    p = subprocess.run([tool('mkbrief'), 'group', gid, str(r), os.path.join(PD, gid + '.md')], cwd=M,
+                       env=env(WT=wt, BASE=g['base']), capture_output=True, text=True)
+    if p.returncode or not p.stdout.strip():
+        raise Stop('mkbrief group %s failed: %s' % (gid, (p.stderr or p.stdout).strip()[-300:]))
+    with open(group_check(g), 'w') as f:
+        f.write('%sSTART %s\n%sBRIEF %s\n' % (MARK, lib.now().isoformat(), MARK, p.stdout.strip().splitlines()[-1]))
+    spawn([sys.executable, SELF, '_job', gid, str(r), '--group'])
+
+
+def group_again(g, c, why):
+    """No verdict. Every reviewer out of quota: wait for the first reset, which is no failure. Anything else is a try."""
+    rv = os.path.join(OUT, 'review-%s-%s.txt' % (g['id'], g.get('round') or 1))
+    text = open(rv).read() if os.path.exists(rv) else ''
+    out, ready = named_out('blitz_review', [k + ':' + s for k, s in re.findall(r'^(\S+): (coordinator_reserve|account_cap)\b', text, re.M)])
+    tries = int(g.get('tries') or 0) + (0 if out else 1)
+    if tries > c['review_retries']:
+        group_stuck(g, 'no review verdict after %d tries (%s)' % (tries, why)); return
+    nxt = ready or lib.now() + dt.timedelta(minutes=float(c['retry_minutes']))
+    if os.path.exists(group_check(g)):
+        os.remove(group_check(g))
+    set_group(g['id'], 'review', tries=tries, next=nxt.isoformat())
+    log('%s: no verdict (%s) -> again at %s' % (g['id'], why, nxt.astimezone().strftime('%a %H:%M')))
+
+
+def group_voters(gid, r):
+    p = os.path.join(OUT, 'review-%s-%s.txt' % (gid, r))
+    return re.findall(r'^(\S+): \S+ -> (?:approve|changes)\b', open(p).read(), re.M) if os.path.exists(p) else []
+
+
+def on_group(st, g, c):
+    gid, r = g['id'], g.get('round') or 1
+    if g['stage'] == 'fix':
+        group_fix(st, g, c); return
+    ck = group_check(g)
+    if not os.path.exists(ck):
+        if not g.get('next') or lib.parse_time(g['next']) <= lib.now():
+            start_group(st, g, c)
+        return
+    mk = marks(ck)
+    if 'DONE' not in mk:
+        if not job_alive(gid, r) and time.time() - os.path.getmtime(ck) >= GRACE:
+            group_again(g, c, 'the review job died')
+        return
+    rc, by = mk.get('REVIEW_RC', ''), group_voters(gid, r)
+    if rc == '0':
+        reg = lib.load_reg(warn=False)
+        ident = lambda k: lib.model_identity(reg['models'][k]) if k in reg['models'] else k
+        own = {ident(k) for k in (st['blitz'].get('agents') or [])}
+        same = bool(by) and all(ident(k) in own for k in by)
+        if set_group(gid, 'review', stage='approved', by=by, same_model=same or None, next=None):
+            lib.resolve_alert(M, 'pipeline_stuck', gid)
+            log('%s: group APPROVED by %s%s' % (gid, ', '.join(by) or '?', ' (the model that wrote the code)' if same else ''))
+            lib.remove_worktree(M, wt_of(st, gid, {}))
+    elif rc == '1':
+        fp = os.path.join(OUT, '%s-findings-%s.md' % (gid, r))
+        if set_group(gid, 'review', stage='fix', by=by, findings=fp, next=None):
+            group_fix(st, dict(g, stage='fix', findings=fp), c)
+    elif rc == '3':
+        group_stuck(g, 'bin/review exit 3: a reviewer changed the history of %s, or the tree could not be restored' % wt_of(st, gid, {}))
+    else:
+        group_again(g, c, 'bin/review rc=%s' % rc)
+
+
+def group_fix(st, g, c):
+    """The blocking findings of a group become one ticket, first in the queue, in the milestone of the group, started now."""
+    gid = g['id']
+    fid = gid + 'f' if not g.get('fix') else g['fix']
+    if int(g.get('depth') or 1) >= BLITZ_DEPTH and not g.get('forced'):
+        group_stuck(g, '%d group reviews in a row still block on the fixes of the previous one; findings: %s' % (BLITZ_DEPTH, g['findings'])); return
+    body = open(g['findings']).read().strip() if os.path.exists(g['findings']) else ''
+    if not body or body == '(none)':
+        group_stuck(g, 'changes were asked for, and %s holds no finding' % g['findings']); return
+    files = sorted(set(re.findall(r'^- (?:\[[^\]]*\] ?)+([^\s:`]+[/.][^\s:`]*):', body, re.M)))
+    os.makedirs(os.path.dirname(ticket_file(fid)), exist_ok=True)
+    with open(ticket_file(fid), 'w') as f:
+        f.write('# %s Fix what the group review %s found\n\nThese tickets are already merged: %s. One review read them together '
+                'and blocks on the findings below. Fix each one at its root, in the code as it is now on the project branch, and '
+                'add or correct the test that should have caught it. A finding that is wrong: change nothing for it and say why '
+                'in the notes, with the file and line that prove it.\n\nTouches: %s\n\n## Findings\n\n%s\n\n**Acceptance**\n'
+                '- every finding above is fixed, or shown wrong with its evidence in the notes\n'
+                '- the behaviour the tickets of the group asked for still works\n'
+                % (fid, gid, ', '.join(g['tickets']), ', '.join('`%s`' % x for x in files) or '(see the findings)', body))
+
+    def fn(s):
+        x = next((x for x in groups_of(s) if x['id'] == gid), None)
+        if x is None or x.get('stage') != 'fix':
+            return False
+        x.update(stage='changes', fix=fid, stage_at=lib.now().isoformat())
+        s['done'] = [t for t in s.get('done') or [] if t != fid]
+        s['queue'] = [fid] + [t for t in s.get('queue') or [] if t != fid]
+        ms = s.get('milestones') or []
+        if not any(fid in m.get('issues', []) for m in ms):
+            home = [m for t in g['tickets'] for m in ms if t in m.get('issues', [])] or ms[-1:]
+            if home:
+                home[-1].setdefault('issues', []).append(fid)
+        return True
+    if lib.update_state(M, fn):
+        lib.resolve_alert(M, 'pipeline_stuck', gid)
+        log('%s: %d finding(s) -> fix ticket %s' % (gid, n_findings(body), fid))
+        lib.remove_worktree(M, wt_of(st, gid, {}))
+        launch(lib.load_state(M), fid, c)
+
+
+def blitz_groups(c):
+    if not (lib.load_state(M).get('blitz')):
+        return
+    try:
+        open_group(lib.load_state(M))
+    except Stop as e:
+        log('blitz: %s' % e)
+    st = lib.load_state(M)
+    for g in groups_of(st):
+        if g.get('stage') not in ('review', 'fix'):
+            continue
+        try:
+            on_group(st, g, c)
+        except Stop as e:
+            group_stuck(g, str(e))
+
+
+def cmd_group_job(gid, r):
+    """The background review of one group: every vendor the owner named, in parallel; one usable verdict is enough."""
+    st = lib.load_state(M)
+    g = next(g for g in groups_of(st) if g['id'] == gid)
+    ck = group_check(dict(g, round=r))
+    brief = marks(ck)['BRIEF']
+    reg, ad = lib.load_reg(warn=False), lib.adapters()
+    vendors = {lib.vendor_of(reg['models'][k], ad.get(reg['models'][k]['cli'])) for k in lib.candidates(reg, 'blitz_review', ad)}
+    with open(ck, 'a') as f:
+        f.write('%sPID %d\n' % (MARK, os.getpid())); f.flush()
+        with open(os.path.join(OUT, 'review-%s-%s.txt' % (gid, r)), 'w') as rv:
+            rc = subprocess.run([tool('review'), gid, str(r), brief, str(max(1, len(vendors)))], cwd=M,
+                                env=env(WT=wt_of(st, gid, {}), POOL='blitz_review', MIN_REVIEWS='1', WAIT='0'),
+                                stdin=subprocess.DEVNULL, stdout=rv, stderr=subprocess.STDOUT).returncode
+        f.write('%sREVIEW_RC %s\n%sDONE\n' % (MARK, rc, MARK))
 
 
 # ---------- the background job: checks, then one review ----------
@@ -1450,6 +1729,8 @@ def cmd_job(t, r, review_only, final=False):
         mark('CHECK_OK')
     if final:
         mark('DONE'); return
+    if lib.blitz(lib.load_state(M)):  # read again: it may have ended while the checks ran
+        mark('BLITZ'); mark('REVIEW_RC 0'); mark('DONE'); return
     fx = os.path.join(OUT, '%s-fix-%s.md' % (t, r))
     try:
         brief = mkbrief('review', t, r, wt, fx if os.path.exists(fx) else None)
@@ -1665,6 +1946,7 @@ def cmd_merge(t, subj, body):
     ahead = lib.git(wt, 'rev-list', '--count', '%s..HEAD' % br).stdout.strip()
     if ahead not in ('', '0'):
         lib.git(wt, 'reset', '-q', '--soft', br)  # one change on top of the branch: finish commits it once
+    before = lib.git(M, 'rev-parse', br).stdout.strip()
     f = subprocess.run([tool('finish'), t, subj, body], cwd=M, env=env(WT=wt), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     fo = (f.stdout + f.stderr).strip()
     print('\n'.join(fo.splitlines()[-4:]))
@@ -1678,9 +1960,16 @@ def cmd_merge(t, subj, body):
             transition(t, 'merging', None, stage='approved')
         sys.exit(f.returncode)
     drop_approved(t)
+    after = lib.git(M, 'rev-parse', br).stdout.strip()
 
     def done(s):
-        s.get('inflight', {}).pop(t, None)
+        e = s.get('inflight', {}).pop(t, None)
+        read = e.get('blitz') if isinstance(e, dict) else None  # False: a reviewer approved it
+        if read or (read is None and lib.blitz(s)):  # merged on its checks: its group owes the review
+            b = s['blitz']
+            if t not in b.setdefault('unreviewed', []):
+                b['unreviewed'].append(t)
+            b.setdefault('merged', {}).setdefault(t, {'before': before})['sha'] = after
         if t not in s.setdefault('done', []):
             s['done'].append(t)
         if t in s.get('queue', []):
@@ -1760,6 +2049,8 @@ def cmd_status():
     h = space_hold()
     if h:
         print(h['line'])
+    if lib.blitz_line(st):
+        print(lib.blitz_line(st))
     actions = lib.owner_actions(M, st)
     panel = lib.action_lines(actions)
     if lib.review_notice(actions):
@@ -1858,7 +2149,10 @@ def main(a):
     if cmd == 'run':
         cmd_run(a[1:])
     elif cmd == '_job' and len(a) >= 3:
-        cmd_job(a[1], int(a[2]), '--review-only' in a, '--final' in a)
+        if '--group' in a:
+            cmd_group_job(a[1], int(a[2]))
+        else:
+            cmd_job(a[1], int(a[2]), '--review-only' in a, '--final' in a)
     elif cmd == 'start' and len(a) >= 2:
         cmd_start(a[1], a[2:])
     elif cmd == 'wt':

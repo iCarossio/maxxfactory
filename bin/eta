@@ -558,7 +558,7 @@ if not os.environ.get('ETA_STATE'):
                       "drop each one the ticket does not need the output of (a decision), then bin/milestone recompute; "
                       "record a pair you keep in state.json needs_output ({ticket: [blockers]}) with its reason in the ticket file")
 # Idle lanes: fewer tickets in flight than the target while work is queued.
-target = int(S.get('parallel_target', 6))
+target = lib.pipeline_settings(S)['target_inflight'] if lib.blitz(S) else int(S.get('parallel_target', 6))
 cores = os.cpu_count() or 1
 load = os.getloadavg()[0] if hasattr(os, 'getloadavg') else 0.0
 if os.environ.get('ETA_LOAD'):  # tests
@@ -603,7 +603,7 @@ for t in sched_inflight:
 # What would shorten the run now (ACCELERATE), and what only the owner can decide (ASK OWNER).
 accelerate, ask_owner = [], []
 if not WHAT_IF and not WITH_MCP and (inflight or queue):
-    pcfg = S.get('pipeline') or {}
+    pcfg = lib.pipeline_settings(S)
     for key, on, what in (('auto_merge', False, 'approved tickets wait for the coordinator to merge them'),
                           ('auto_start', False, 'unblocked tickets wait for the coordinator to start them'),
                           ('stack', True, 'a ticket waits for the review and merge of its blocker before it starts')):
@@ -637,7 +637,7 @@ if not WHAT_IF and not WITH_MCP and (inflight or queue):
         return seen
     ready = [t for t in sched_queue if all(b in done or b not in open_set for b in blockers.get(t, []))]
     ready.sort(key=lambda t: -len(reach(t)))
-    if not os.environ.get('ETA_STATE'):
+    if not os.environ.get('ETA_STATE') and not lib.blitz(S):  # a Blitz decides who writes and who reviews, not the lanes
         fl = lib.faster_lanes(M, S)
         if fl:
             accelerate.append(f"{len(fl)} queued ticket(s) could run on a faster lane ("

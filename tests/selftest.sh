@@ -2477,4 +2477,11 @@ for cleanup_case in registered_scope_and_stale_base detached_queue_locked_and_op
   python3 -W ignore::ResourceWarning "$H/tests/cleanup_test.py" "CleanupTests.test_$cleanup_case" > "$SCR/cleanup-$cleanup_case.log" 2>&1
   check "cleanup: $cleanup_case" "$?" "0"
 done
+# Blitz (2026-12-23): each case has its own repo, config and fake CLI, so they run side by side.
+BLITZ_CASES="only_the_owner_turns_it_on named_agents_replace_the_tiers_until_the_end the_runner_accepts_named_keys_only the_coordinator_reserve_still_holds tickets_merge_on_their_checks_and_a_group_gets_one_review nothing_ships_before_the_review findings_become_a_ticket_and_the_chain_is_bounded the_coordinator_gives_the_findings_of_a_stuck_group a_dropped_fix_ticket_does_not_settle_its_group a_milestone_end_opens_its_group after_the_end_owed_reviews_are_given_and_tickets_get_their_own a_ticket_a_reviewer_approved_is_not_owed_again no_quota_waits_for_the_reset_and_credits_are_used agents_out_of_quota_do_not_make_tickets_stuck a_group_read_only_by_the_authors_model_is_named merges_recorded_out_of_order_stay_in_the_range"
+printf '%s\n' $BLITZ_CASES | xargs -P 5 -n 1 sh -c 'python3 -W ignore::ResourceWarning "$H/tests/blitz_test.py" "BlitzTests.test_$1" > "$SCR/blitz-$1.log" 2>&1; echo $? > "$SCR/blitz-$1.rc"' sh
+for blitz_case in $BLITZ_CASES; do
+  check "blitz: $blitz_case" "$(cat "$SCR/blitz-$blitz_case.rc")" "0"
+done
+check "blitz: every case of tests/blitz_test.py runs here" "$(grep -c 'def test_' "$H/tests/blitz_test.py")" "$(echo $BLITZ_CASES | wc -w | tr -d ' ')"
 echo "=== $PASS passed, $FAIL failed"

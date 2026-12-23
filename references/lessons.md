@@ -515,3 +515,20 @@ MaxxFactory now uses one module, one default configuration directory and the `MA
 One session planned on a strong flagship model, then wanted to coordinate the same work. Each roster entry held a single tier, so the phase gate refused one of the two phases whichever tier the entry was given.
 
 An entry now has a primary `level` and may hold more tiers in `also`, from the tier table or the roster. Phase checks and role draws accept any tier the model holds; an entry's own value wins over the table. Plan reviews still go to another vendor than the author's.
+
+## A run with plenty of quota is still slow: every ticket waits for its own review (2026-12-23)
+
+An owner had more quota than time for a few days. The process could not use it: ticket work was limited to one tier, one strong model could not take everything, and each ticket held a check slot for the whole length of its review, then came back for fix rounds one by one.
+
+The owner can now turn on a Blitz until a date (`bin/blitz on`). The agents they name take every ticket, a ticket merges to the project branch on its checks, and the reviewers they name read the combined diff of each group. Findings become one fix ticket.
+
+Decisions recorded with it:
+
+- "Nothing unreviewed reaches the project branch" and "approved before done" hold outside a Blitz. In a Blitz the line moves to the release gate and the delivery, which refuse while a review is owed. Tickets with a risk flag follow the same path and are read first.
+- The coordinator still never implements. Parallel sessions of its own model are faster than one session doing the work, and the coordinating session keeps its context.
+- The owner may name the authors' model as a reviewer, next to at least one other model. When only the authors' model had quota, the group passes and every status names it.
+- The mode ends by itself. A setting that lifts reviews and has no end date would become the normal process.
+
+Two traps found while building it. With a few named agents, a quota outage used up the retries of every ticket within the hour, so an outage now waits for the reset and costs no try. A reviewer that answers without a verdict also cools down, and that is a failure, not an outage: counting it as one would retry for ever.
+
+Running projects change nothing until their owner asks for it.

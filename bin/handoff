@@ -65,7 +65,7 @@ def parse(a):
 def gaps(repo, st):
     """[(key, what, fix)] for everything that stands between the run and a clean handoff."""
     out = []
-    pcfg = st.get('pipeline') or {}
+    pcfg = lib.pipeline_settings(st)
     inflight, _ = lib.open_tickets(st)
     plan = os.environ.get('MAXXFACTORY_PLAN') or os.path.join(repo, 'PLAN.md')
     if os.path.exists(plan):
@@ -102,6 +102,10 @@ def gaps(repo, st):
         elif stage not in lib.PIPELINE_DRIVEN and stage != 'approved':
             out.append((t, '%s is driven by hand (stage %s): nothing on disk says what it waits for' % (t, stage),
                         'put it back under the clock, or --carry %s "<what was done, what is left, where>"' % t))
+    for g in (st.get('blitz') or {}).get('groups') or []:
+        if g.get('stage') == 'stuck':
+            out.append((g['id'], 'the group review %s is stuck: %s' % (g['id'], str(g.get('why', ''))[:160]),
+                        'bin/blitz retry | fix | settle %s, or --carry %s "<what you found>"' % (g['id'], g['id'])))
     dirty = [l for l in lib.git(repo, 'status', '--porcelain').stdout.splitlines()
              if l.strip() and not l[3:].strip('"').startswith(lib.IGNORE_PREFIXES)]
     if dirty:
@@ -169,6 +173,8 @@ def prompt_text(repo, st, carried, notes, linear):
     L.append('')
     L.append('- Branch `%s`, last commit `%s`, push %s.' % (st.get('branch') or '?', head or '?', 'on' if st.get('push') else 'off'))
     L.append('- %d in flight, %d queued, %d done. Tier profile: %s.' % (len(inflight), len(queue), len(st.get('done') or []), st.get('tier_profile') or 'standard'))
+    if lib.blitz_line(st):
+        L.append('- ' + lib.blitz_line(st))
     if linear and linear != 'none':
         L.append('- Linear handoff comment: %s' % linear)
     elif st.get('project_id') and not str(st['project_id']).startswith('<'):

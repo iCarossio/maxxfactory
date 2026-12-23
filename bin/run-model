@@ -49,6 +49,9 @@ Hard rules enforced here:
   $MAXXFACTORY_COORDINATOR; else state.json `coordinator_account` recorded at setup) is used only when
   nothing else can run, and only while its quota keeps `coordinator_reserve` (default 30% of the 5-hour window, 20% of
   the weekly one); below it the run is refused (`coordinator_reserve`) and a CRITICAL alert is raised.
+- in a Blitz (state.json `blitz`, bin/blitz) the agents the owner named take every ticket role and the reviewers they
+  named take blitz_review, whatever their tier or `no_implement`: their words are the tier approval. Exclusions,
+  account caps and the coordinator's reserve still apply, and credits only where the owner declared them.
 
 Quota:
 - an account whose WEEKLY window is exhausted (fresh reading, `usage --apply` or a quota error in a run) gets its usage reset
@@ -412,6 +415,8 @@ def cmd_run(args):
     if kind == 'review' and role not in lib.PLAN_ROLES and repo:
         excluded -= lib.review_exemptions(repo, r)  # owner exception for a quota gap
     levels = lib.roles(r)[role]
+    # Blitz (2026-12-23): the keys the owner named for this role replace the tier rule while it lasts.
+    named = lib.blitz_named(role, lib.load_state(repo) if repo else {}) or []
     if '--fallback-tier1' in args:
         if kind != 'review' or role not in lib.REVIEW_FALLBACK or '--model' not in args:
             refuse(role, issue, '--fallback-tier1 is only for a ticket code review with --model (bin/review draws the backup reviewer)')
@@ -435,11 +440,13 @@ def cmd_run(args):
         exr = lib.excluded_reason(r, k, m, a)
         if exr: refuse(role, issue, '%s is excluded: %s' % (k, exr), model=k)
         lv = lib.level_for(r, m, a, levels)  # a model may hold two tiers: the one this role takes
-        if lv == 0 and 0 not in levels and '--allow-tier0' not in args:
+        if k not in named and lv == 0 and 0 not in levels and '--allow-tier0' not in args:
             refuse(role, issue, '%s is Tier 0: outside the plan roles it is never selected without the owner opt-in --allow-tier0' % k, model=k)
-        if lv == 0 and role not in lib.PLANNING_ROLES and (not repo or not policy.approved(repo, 'implementation', k, reg=r)):
+        if k not in named and lv == 0 and role not in lib.PLANNING_ROLES and (not repo or not policy.approved(repo, 'implementation', k, reg=r)):
             refuse(role, issue, '--allow-tier0 also needs explicit owner tier approval for this ticket model and session', status='approval_required', model=k)
-        if lv != 0 and lv not in levels:
+        if role == 'blitz_review' and k not in named:
+            refuse(role, issue, '%s is not a reviewer the owner named for this Blitz (bin/blitz status)' % k, model=k)
+        if k not in named and lv != 0 and lv not in levels:
             refuse(role, issue, '%s is Tier %s; role %s takes Tier %s only' % (k, lv, role, '/'.join(map(str, levels))), model=k)
         if k in excluded:
             print(json.dumps({'status': 'excluded', 'role': role, 'issue': issue, 'model': k,
@@ -456,13 +463,13 @@ def cmd_run(args):
         if k not in r['models'] or not lib.runnable(r, k, role, ad) or k in excluded:  # roster edited or cooled down while this run was going
             continue
         m = r['models'][k]; a = ad.get(m['cli'])
-        if role in lib.PLANNING_ROLES and 0 not in lib.levels_of(r, m, a):
+        if role in lib.PLANNING_ROLES and 0 not in lib.levels_of(r, m, a) and k not in named:
             if not repo or not policy.approved(repo, 'planning', k, reg=r):
                 tried.append(f'{k}:approval_required')
                 continue
         credits = lib.on_credits(r, k, role, ad)  # last resort: the owner's declared extra credits (lib "Extra credits")
         allowed = os.environ.get('ALLOW_IMPLEMENT', '').split(',')  # explicit per-session user exception
-        if kind == 'implement' and m.get('no_implement') and k not in allowed:
+        if kind == 'implement' and m.get('no_implement') and k not in allowed and k not in named:
             tried.append(f"{k}:no_implement"); continue
         okc, whyc = account_cap(r, ad, k)
         if not okc:
@@ -488,8 +495,8 @@ def cmd_run(args):
             lib.record_implementer(repo, issue, k, m, a or lib.adapter_of(m))
         acct = lib.account_key(m, a)
         if credits:
-            print('run-model: extra credits: %s by %s on %s (no healthy model of the role left; declared by the owner: %s)'
-                  % (role, k, acct, str(lib.credit_accounts(r).get(acct, {}).get('source') or '')[:120]), file=sys.stderr)
+            print('run-model: extra credits: %s by %s on %s (%s; declared by the owner: %s)'
+                  % (role, k, acct, 'agent named for the Blitz' if k in named else 'no healthy model of the role left', str(lib.credit_accounts(r).get(acct, {}).get('source') or '')[:120]), file=sys.stderr)
             if repo:
                 lib.update_state(repo, lambda st: st.setdefault('credit_runs', []).append(
                     {'at': now().isoformat(), 'role': role, 'issue': issue, 'model': k, 'account': acct}))
