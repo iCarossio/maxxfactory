@@ -97,15 +97,17 @@ class ReconcileTests(unittest.TestCase):
                 p.write_text('base')
             git(tmp, 'add', '.')
             git(tmp, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base')
-            for name in paths:
-                (root / name).write_text('changed')
-            restore = load_function('pipeline', 'restore_foreign_notes', {
-                'lib': types.SimpleNamespace(git=git), 'log': lambda *args: None,
-                'touches_named': lambda ticket: {'docs/notes/report.html', 'docs/notes/group/', 'docs/notes'},
-            })
-            restore('ENG-1', tmp)
-            self.assertEqual([(root / name).read_text() for name in paths],
-                             ['changed', 'changed', 'changed', 'base', 'base'])
+            # alone, then as the lead of a batch with ENG-2 (2026-12-23): the notes of every ticket of the batch are its own
+            for batch, last in ((['ENG-1'], 'base'), (['ENG-1', 'ENG-2'], 'changed')):
+                for name in paths:
+                    (root / name).write_text('changed')
+                restore = load_function('pipeline', 'restore_foreign_notes', {
+                    'lib': types.SimpleNamespace(git=git), 'log': lambda *args: None, 'members': lambda ticket: batch,
+                    'touches_named': lambda ticket: {'docs/notes/report.html', 'docs/notes/group/', 'docs/notes'},
+                })
+                restore('ENG-1', tmp)
+                self.assertEqual([(root / name).read_text() for name in paths],
+                                 ['changed', 'changed', 'changed', 'base', last])
 
 
 class PhasePolicyTests(unittest.TestCase):

@@ -532,3 +532,20 @@ Decisions recorded with it:
 Two traps found while building it. With a few named agents, a quota outage used up the retries of every ticket within the hour, so an outage now waits for the reset and costs no try. A reviewer that answers without a verdict also cools down, and that is a failure, not an outage: counting it as one would retry for ever.
 
 Running projects change nothing until their owner asks for it.
+
+## Every small ticket pays for a worktree, an agent and a check run of its own (2026-12-23)
+
+Symptom: a run with many small tickets fills every place and the machine, and finishes few tickets per hour. Each ticket creates a worktree, starts an agent that reads the same code again, runs the same checks and gets its own review. Tickets that touch the same files wait for each other through all of it.
+
+Cause: the worktree was the unit of work whatever the size of the ticket. Planning could merge small tickets into one, but only before the run started, and the commits per ticket were lost.
+
+What the runtime does now: `auto_start` puts small tickets of one area in one worktree with one agent (`bin/pipeline`, "Batches"). The agent records each finished ticket, and the merge makes one commit per ticket.
+
+Decisions recorded with it:
+
+- Batches replace waiting, not parallel work. With a free place for every ready ticket, tickets still run side by side.
+- A whole milestone is not one batch: tickets would run one after the other, and one blocked ticket would hold all of them. The limits are five tickets and 600 changed lines.
+- Large tickets and tickets with a risk flag keep their own worktree. Only the owner widens that. On a project whose tickets are mostly of 300 to 400 lines, or mostly flagged, few batches form: check the sizes and the flags before expecting a gain.
+- "Implementers never commit" has one exception, a command that commits only in the worktree of a batch and only for one of its tickets.
+
+Traps found while building it: a ticket that had just left a batch was grouped again in the same pass, because the settings were read at the start of the pass; and the time per ticket must be divided by the size of the batch, or the ETA counts the same hours several times.

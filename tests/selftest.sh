@@ -2484,4 +2484,11 @@ for blitz_case in $BLITZ_CASES; do
   check "blitz: $blitz_case" "$(cat "$SCR/blitz-$blitz_case.rc")" "0"
 done
 check "blitz: every case of tests/blitz_test.py runs here" "$(grep -c 'def test_' "$H/tests/blitz_test.py")" "$(echo $BLITZ_CASES | wc -w | tr -d ' ')"
+# Batches (2026-12-23): small tickets that share a worktree. Same harness as the Blitz cases.
+BATCH_CASES="small_tickets_of_one_area_share_a_worktree_and_get_a_commit_each free_places_for_all_keep_them_apart batch_1_turns_it_off a_ticket_that_waits_for_another_joins_it large_risky_foreign_and_held_tickets_run_alone the_owner_may_let_risky_tickets_in a_batch_has_at_most_so_many_tickets_and_lines lanes_do_not_mix_outside_a_blitz a_ticket_starts_on_the_unmerged_work_of_a_batch the_brief_holds_every_ticket_and_the_checks_run_once what_the_review_changes_is_a_commit_of_its_own a_branch_that_moved_keeps_a_commit_per_ticket a_refused_commit_leaves_the_batch_as_it_was the_hooks_of_the_project_see_the_change_of_each_ticket tickets_that_only_pass_together_become_one_commit without_records_one_commit_names_every_ticket a_ticket_left_out_runs_alone_later a_ticket_nobody_worked_on_is_never_done a_skipped_ticket_without_records_leaves_too a_blocked_round_keeps_the_recorded_tickets a_batch_nobody_can_do_goes_back_to_the_queue the_coordinator_takes_one_out a_member_whose_lead_is_gone_is_queued_again the_coordinator_starts_a_batch step_records_only_a_ticket_of_the_batch_of_this_worktree status_and_eta_count_the_batch_once a_blitz_owes_the_review_of_every_ticket"
+printf '%s\n' $BATCH_CASES | xargs -P 5 -n 1 sh -c 'python3 -W ignore::ResourceWarning "$H/tests/batch_test.py" "BatchTests.test_$1" > "$SCR/batch-$1.log" 2>&1; echo $? > "$SCR/batch-$1.rc"' sh
+for batch_case in $BATCH_CASES; do
+  check "batch: $batch_case" "$(cat "$SCR/batch-$batch_case.rc")" "0"
+done
+check "batch: every case of tests/batch_test.py runs here" "$(grep -c 'def test_' "$H/tests/batch_test.py")" "$(echo $BATCH_CASES | wc -w | tr -d ' ')"
 echo "=== $PASS passed, $FAIL failed"

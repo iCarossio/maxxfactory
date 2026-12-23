@@ -6,7 +6,7 @@ harnesses/ (adapter overrides), prompts/ (template overrides). Per project: <rep
 Python 3.9+ (no match statements, no nested same-quote f-strings).
 """
 from pathlib import Path
-import contextlib, datetime as dt, fcntl, fnmatch, glob, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, time
+import contextlib, datetime as dt, fcntl, fnmatch, glob, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOME = os.path.dirname(HERE)
@@ -1299,7 +1299,7 @@ def project_profile(repo=None):
 def ticket_history(repo, now_=None):
     """[{'ticket', 'minutes', 'rounds', 'start', 'end'}] of the tickets this project merged, and {ticket: start} of
     those started and not merged, read from the pipeline log (`<MM-DD HH:MM:SS> <ISSUE> r1: started`, `<ISSUE>: auto
-    start`, `<ISSUE> r<n>: MERGED`). The measured wall time of a whole ticket, every round included: the one
+    start`, `<ISSUE> r<n>: MERGED`). Tickets that ran as one batch share its wall time equally. The measured wall time of a whole ticket, every round included: the one
     duration an ETA can stand on. The log has no year: a line is read as the latest such date not in the future."""
     now_ = now_ or now()
     path = pdir(repo, 'pipeline', 'pipeline.log')
@@ -1308,13 +1308,13 @@ def ticket_history(repo, now_=None):
         lines = open(path, errors='ignore').read().splitlines()
     except OSError:
         return [], {}
-    rx = re.compile(r'^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) (\S+?):? (?:r(\d+): )?(started|auto start|MERGED)\b')
+    rx = re.compile(r'^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d) (\S+?):? (?:r(\d+): )?(started|auto start|left the batch|MERGED)\b(?: \(batch of (\d+))?')
     local = now_.astimezone()
     for line in lines:
         m = rx.match(line)
         if not m:
             continue
-        mo, d, h, mi, s, t, r, what = m.groups()
+        mo, d, h, mi, s, t, r, what, size = m.groups()
         try:
             at = local.replace(month=int(mo), day=int(d), hour=int(h), minute=int(mi), second=int(s), microsecond=0)
         except ValueError:
@@ -1323,8 +1323,10 @@ def ticket_history(repo, now_=None):
             at = at.replace(year=at.year - 1)
         if what == 'MERGED':
             if t in started:
-                done.append({'ticket': t, 'minutes': max(1.0, (at - started.pop(t)).total_seconds() / 60), 'rounds': int(r or 1),
+                done.append({'ticket': t, 'minutes': max(1.0, (at - started.pop(t)).total_seconds() / 60 / int(size or 1)), 'rounds': int(r or 1),
                              'end': at.isoformat()})
+        elif what == 'left the batch':
+            started.pop(t, None)
         else:
             started.setdefault(t, at)
     return done, started
@@ -2027,6 +2029,111 @@ def planned_tickets(repo):
     return out
 
 
+# ---------- batches: small tickets of one area that share a worktree and an agent (2026-12-23) ----------
+# state.json: the first ticket (the lead) drives the batch: `inflight.<lead>.batch` = [lead, ...] in the order of the
+# work. Every other member is in flight too, stage `batched`, `with`: <lead>, same `wt`. Rules: bin/pipeline "Batches".
+STEP_SUBJECT = 'maxxfactory-step '  # commit an implementer records per finished ticket (`pipeline step <ISSUE>`)
+
+
+def batch_of(st, t):
+    """The tickets that run together under `t`, itself first; [t] for a ticket that runs alone."""
+    v = ((st or {}).get('inflight') or {}).get(t)
+    b = v.get('batch') if isinstance(v, dict) else None
+    return list(b) if isinstance(b, list) and len(b) > 1 and b[0] == t else [t]
+
+
+def batch_lead(st, t):
+    """The ticket whose entry drives `t`: the lead of its batch, else itself."""
+    v = ((st or {}).get('inflight') or {}).get(t)
+    return v['with'] if isinstance(v, dict) and v.get('stage') == 'batched' and v.get('with') else t
+
+
+def flight_units(inflight):
+    """The entries that hold a worktree and an agent of their own: a batch counts once."""
+    return {t: v for t, v in (inflight or {}).items() if not (isinstance(v, dict) and v.get('stage') == 'batched')}
+
+
+def shell_ok(line):
+    return bool(line) and subprocess.run(['bash', '-n', '-c', line], capture_output=True).returncode == 0
+
+
+def ticket_checks(text, key):
+    """A ticket's `CHECKS:` or `CHECKS_FAST:` line when it parses as a shell command, else None."""
+    m = re.search(r'^%s:(.*)$' % key, text, re.M)
+    line = m.group(1).strip() if m else ''
+    return line if shell_ok(line) else None
+
+
+def batch_texts(repo, members):
+    out = {}
+    for t in members:
+        with open(pdir(repo, 'tickets', t + '.md')) as f:
+            out[t] = f.read()
+    return out
+
+
+def batch_checks(repo, st, members):
+    """{'CHECKS': line or None, 'CHECKS_FAST': line or None} of a batch: what each ticket would run alone, once each.
+    None when no ticket has a line of its own: the project's checks apply."""
+    texts = batch_texts(repo, members)
+    full, fast = ' && '.join(st.get('checks') or []), ' && '.join(st.get('checks_fast') or [])
+    own = {k: {t: ticket_checks(x, k) for t, x in texts.items()} for k in ('CHECKS', 'CHECKS_FAST')}
+
+    def join(parts):
+        parts = [p for p in dict.fromkeys(parts) if p]
+        if len(parts) < 2:
+            return parts[0] if parts else None
+        return ' && '.join('(%s)' % p if shell_ok('(%s)' % p) else 'bash -c ' + shlex.quote(p) for p in parts)
+    return {'CHECKS': join(own['CHECKS'][t] or full for t in members) if any(own['CHECKS'].values()) else None,
+            'CHECKS_FAST': join(own['CHECKS_FAST'][t] or fast or own['CHECKS'][t] or full for t in members)
+            if any(own['CHECKS_FAST'].values()) else None}
+
+
+def batch_ticket(repo, st, members, kind='impl'):
+    """The tickets of a batch as the one ticket text its briefs are made from. Read from the ticket files each time, so
+    what the coordinator or a grant adds to one of them reaches the next round."""
+    texts, body, touches, tails = batch_texts(repo, members), [], [], []
+    for i, t in enumerate(members, 1):
+        head, _, rest = texts[t].partition('\n')
+        rest, _, tail = rest.partition('\nCOMMON RULES')
+        tails.append(tail)
+        for l in re.findall(r'^\W*Touches[^:\n]*:(.*)$', rest, re.M | re.I)[:1]:
+            touches += re.findall(r'`([^`]+)`', l)
+        rest = re.sub(r'^CHECKS:', 'Checks of this ticket:', rest, flags=re.M)
+        rest = re.sub(r'^CHECKS_FAST:', 'Fast checks of this ticket:', rest, flags=re.M)
+        rest = re.sub(r'^(\W*)Touches([^:\n]*):', r'\1Files of this ticket\2:', rest, flags=re.M | re.I)
+        title = head.lstrip('# ').strip()
+        title = title[len(t):].lstrip(' :-') if title.startswith(t) else title
+        body.append(['## Ticket %d of %d: %s %s' % (i, len(members), t, title), rest.strip()])
+    if len(set(tails)) > 1:  # rules that differ stay with their ticket
+        body = [[h, b + ('\n\nCOMMON RULES' + x.rstrip() if x else '')] for (h, b), x in zip(body, tails)]
+        tails = ['']
+    checks = batch_checks(repo, st, members)
+    if kind == 'review':
+        how = ('The change holds %d small tickets of one area, implemented together in one worktree. Check every ticket below '
+               'against its own acceptance criteria, and name the ticket in each finding.' % len(members))
+    else:
+        step = 'MAXXFACTORY_REPO=%s %s step' % (shlex.quote(os.path.realpath(repo)), shlex.quote(os.path.join(HERE, 'pipeline')))
+        how = ('These %d small tickets of one area are yours, in this one worktree. Read them all first, then do them one '
+               'after the other, in this order:\n'
+               '1. Implement the ticket and run the tests that cover it (quick ones only).\n'
+               '2. Record it: `%s <ISSUE>` in the working directory. This command is the one exception to "do not commit": '
+               'each ticket becomes a commit of its own. `git log --oneline %s..HEAD` lists the recorded ones as '
+               '`%s<ISSUE>`.\n'
+               'Run the checks of the whole batch once, after the last ticket. Leave what you change after that '
+               'uncommitted: do not record a ticket twice.\n'
+               'A later round (findings below): a recorded ticket is implemented, change it only for a finding.\n'
+               'A ticket that cannot be done (a missing decision, access or file) does not stop the others: undo its '
+               'changes, do not record it, go on, and add one line per such ticket to your final message, next to '
+               '`STATUS: done`: `LEFT OUT: <ISSUE>: <what is missing>`. It then runs again on its own.' % (
+                   len(members), step, st.get('branch') or 'HEAD', STEP_SUBJECT))
+    lines = ['# ' + ' + '.join(members), '', how, '']
+    lines += ['%s: %s' % (k, v) for k, v in checks.items() if v]
+    lines += ['Touches: ' + ', '.join('`%s`' % p for p in dict.fromkeys(touches)), '']
+    text = '\n'.join(lines) + '\n' + '\n\n'.join(h + '\n\n' + b for h, b in body) + '\n'
+    return text + ('\nCOMMON RULES' + tails[0].rstrip() + '\n' if tails[0] else '')
+
+
 def faster_lanes(repo, st):
     """[(issue, lane recorded, faster lane, why)] for the queued tickets (never one in flight) whose plan file gives
     them a faster lane than state.json `lanes` records. A ticket no plan file knows is not listed: it has no size."""
@@ -2523,7 +2630,7 @@ def gc_stashes(repo, keep_ids=(), dry=False):
 # ETA that moved forward at every reading. Nothing said "stuck" or "waiting on you". The verdict is computed here,
 # from facts (state.json, the clock's lock, live jobs and processes), never from what the coordinator believes.
 
-PIPELINE_DRIVEN = ('starting', 'implement', 'merge', 'rebase', 'review', 'final', 'stacked')
+PIPELINE_DRIVEN = ('starting', 'implement', 'merge', 'rebase', 'review', 'final', 'stacked', 'batched')
 RUN_STATES = ('RUNNING', 'DONE', 'STUCK', 'WAITING ON OWNER', 'STOPPED')
 
 
@@ -2746,6 +2853,10 @@ def run_state(repo, st=None, procs=None):
         if t in owner:
             continue
         stage = v.get('stage', '?') if isinstance(v, dict) else '?'
+        if stage == 'batched':  # the line of the ticket it runs with says how the batch is doing
+            if t not in batch_of(st, batch_lead(st, t)):
+                stuck.append('%s batched: the ticket it ran with is not in flight' % t)
+            continue
         if stage in ('triage', 'stuck'):
             stuck.append('%s %s: waits for the coordinator' % (t, stage))
         elif stage == 'approved' and not pcfg.get('auto_merge'):

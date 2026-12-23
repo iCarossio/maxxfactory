@@ -366,9 +366,9 @@ log = subprocess.run(['git', '-C', M, 'log', '--format=%ct %s', S['branch']], ca
 commits = []
 for line in log.splitlines():  # newest first
     ts, subject = line.split(' ', 1)
-    m = re.search(r'\[([A-Z]+-\d+[a-z]?\d?)\]', subject)
-    if m and m.group(1) in done:
-        commits.append((int(ts), m.group(1)))
+    for t in re.findall(r'\[([A-Z]+-\d+[a-z]?\d?)\]', subject):
+        if t in done:
+            commits.append((int(ts), t))
 GAP, WINDOW = 3600, 8 * 3600
 active, work, prev = 0.0, 0.0, now.timestamp()
 for ts, t in commits:
@@ -388,15 +388,20 @@ EMP = sorted(h['minutes'] / max(size(h['ticket']), 0.25) for h in HIST_DONE) if 
 EMP_MEAN = sum(EMP) / len(EMP) if EMP else None
 
 
+def batch(t):
+    """The tickets that share a worktree with `t` (bin/pipeline "Batches"), itself included."""
+    return lib.batch_of(S, lib.batch_lead(S, t))
+
+
 def elapsed(t):
-    """Minutes since the ticket first started (pipeline log), else since it entered its stage."""
+    """Minutes since the ticket first started (pipeline log), else since it entered its stage; its share of them in a batch."""
     at = HIST_OPEN.get(t)
     if at is None:
         try:
             at = lib.parse_time(inflight[t]['stage_at'])
         except (KeyError, TypeError, ValueError):
             return 0.0
-    return max(0.0, (now - at).total_seconds() / 60)
+    return max(0.0, (now - at).total_seconds() / 60 / len(batch(t)))
 
 
 def measured(t):
@@ -416,15 +421,20 @@ def planned(t):
     if e and t not in inflight:  # not started yet: the full estimate, no countdown
         return float(e['min'])
     if e:
-        left = float(e['min']) - (now - dt.datetime.fromisoformat(e['at'])).total_seconds() / 60
+        left = float(e['min']) - (now - dt.datetime.fromisoformat(e['at'])).total_seconds() / 60 / len(batch(t))
         return max(left, 0.15 * float(e['min']))
     frac = float(inflight[t].get('remaining', 0.5)) if t in inflight else 1.0
     return size(t) * frac * per_unit
 
 
-def minutes(t):
+def alone(t):
     m = measured(t)
     return max(planned(t), m) if m is not None else planned(t)
+
+
+def minutes(t):
+    """Minutes until the ticket ends. A batch works on one ticket after the other and merges them together."""
+    return sum(alone(x) for x in batch(t))
 
 
 stages, seen = [], set()
@@ -566,8 +576,8 @@ if os.environ.get('ETA_LOAD'):  # tests
 if load > 2 * cores:
     replan.append(f"machine load {load:.0f} on {cores} cores (over 2x): do not add work; serialise the full "
                   "suites (implementers run focused tests only) before starting more tickets")
-elif sched_queue and len(inflight) < target:
-    replan.append(f"{len(inflight)} in flight, target {target}, {len(sched_queue)} queued: "
+elif sched_queue and len(lib.flight_units(inflight)) < target:
+    replan.append(f"{len(lib.flight_units(inflight))} in flight, target {target}, {len(sched_queue)} queued: "
                   "start an independent ticket, or the independent part of one")
 # A ticket the coordinator drives by hand (a stage outside the clock: hold, plan, ...) has no rounds to count: without
 # `est` its duration is a constant, so the ETA moves forward at every reading and never arrives.
@@ -595,7 +605,7 @@ for t in [t for t in guess if t not in stale]:
 for t in sched_inflight:
     e = est.get(t)
     if e:
-        over = (now - dt.datetime.fromisoformat(e['at'])).total_seconds() / 60 - float(e['min'])
+        over = (now - dt.datetime.fromisoformat(e['at'])).total_seconds() / 60 - sum(float((est.get(x) or e)['min']) for x in batch(t))
         if over > 30:
             replan.append(f"{t} is {over:.0f} min past its estimate: find out why (the date no longer rests on it: a ticket never counts for less than this project measured)")
 

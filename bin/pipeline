@@ -23,6 +23,10 @@ session verification. Continue through delivery, checks and bin/gate session --c
   pipeline fix <ISSUE> <findings.md>             # the coordinator's own next round (after triage, or instead of a stuck step)
   pipeline retry <ISSUE>                         # a stuck ticket: redo the step that got stuck
   pipeline merge <ISSUE> "<subject>" "<body>"    # merge an approved ticket: rebase, squash, bin/finish (exit 3: conflict)
+  pipeline batch <ISSUE> <ISSUE> ...             # start these queued tickets now as one batch, in this order (see "Batches")
+  pipeline unbatch <ISSUE> ["<why>"]             # a batch in triage or stuck: this ticket goes back to the queue to run
+                                                  # alone, and the next round takes its change out of the batch
+  pipeline step <ISSUE>                          # the implementer of a batch, in its worktree: this ticket is done, record it
 Machine (2026-12-03): every command that moves a ticket (run, start, fix, retry, merge) is refused (exit 2) on a
 machine other than state.json `run_host`; `run` takes the lock when no machine holds it. See `bin/remote move`.
   pipeline status                                # the RUN verdict, one line per in-flight ticket, then the ETA lines of bin/eta
@@ -68,6 +72,18 @@ The ticket's own diff (review base, changed files) starts at that commit. Nothin
 branch (except in a Blitz, below): the ticket is never approved nor merged before its blocker is merged, the stack
 commit is dropped then, and what the blocker's fix rounds changed meets the ticket's work in that rebase (a conflict is a
 merge round).
+Batches (2026-12-23; every lane, and a Blitz): a worktree, an agent that reads the code from scratch, a check run and a
+review per ticket is the wrong price for small tickets. `auto_start` puts up to `batch` (5; 1: off) queued tickets of one
+area in one worktree, with one implementer: each is small and has no risk flag, together at most `batch_lines` (600)
+changed lines; same milestone, same lane (in a Blitz: any, the heaviest one counts), files in the same directory. A
+ticket joins only when it would wait anyway: it needs the files or the result of a ticket of the batch, or more tickets
+are ready than places are free. With free places for all of them, they run side by side as before. The first ticket (the
+lead) drives the batch: rounds, briefs, checks and review carry its name; the others are at stage `batched`. The
+implementer records each finished ticket (`pipeline step`), and the merge makes one commit per ticket (plus one for
+what the checks and the review changed). A ticket that cannot be done leaves the batch (`LEFT OUT:` in the final
+message, a blocked round, or no trace of it in the tree) and runs alone; the others go on. `target_inflight` counts worktrees, so a batch takes one
+place. `batch_solo` lists tickets that never join one. Two limits are the owner's to widen: `batch_risk` true lets
+tickets with a risk flag in, and `batch_lines` sets the size.
 Direct lane (2026-11-29, the owner's choice for a change that qualifies for Express; state.json `lanes` = `direct`):
 most of the work stays with one Tier 1 model. It implements; one Tier 1 reviewer of another vendor reads the diff
 once; if that review asks for changes, the same implementer applies them, and the fix is not reviewed again: the
@@ -107,7 +123,7 @@ Express review fallback (2026-12-05): when no Tier 1 reviewer is eligible for an
 gives the round to the Standard review at once (one Tier 2 code reviewer, never an implementer's model), see bin/review.
 Settings: state.json `pipeline` {interval 60, max_jobs 3, max_rounds 5, max_rounds_hard 8, max_merges 3,
 review_retries 3, impl_retries 3, retry_minutes 10, check_timeout_minutes 60, check_silence_minutes 25, max_full_jobs 2,
-final_per_ticket false, ticket_check_budget_minutes 10, auto_merge false, auto_start false, target_inflight 0, setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20}. With the worktree garbage
+final_per_ticket false, ticket_check_budget_minutes 10, auto_merge false, auto_start false, target_inflight 0, batch 5, batch_lines 600, batch_risk false, batch_solo [], setup "", merge_prefix "feat", min_free_gb 10, min_free_percent 20}. With the worktree garbage
 collection (`gc_minutes`) the loop also runs the `bin/ci` check: a CI run on a push of the draft project branch is a CRITICAL alert. Log: .maxxfactory/pipeline/pipeline.log.
 Tests: PIPELINE_SYNC=1 runs every dispatch in the foreground; PIPELINE_RUN_MODEL, PIPELINE_REVIEW, PIPELINE_FINISH
 (any bin script name) replace that script.
@@ -124,7 +140,11 @@ DEFAULTS = {'interval': 60, 'max_jobs': 3, 'max_rounds': 5, 'max_merges': 3, 're
             # The coordinator stops being the clock (all opt-in):
             'auto_merge': False,      # approved (after the full checks) -> `pipeline merge` by the loop itself
             'auto_start': False,      # queued tickets whose blockers are merged start by themselves, up to target_inflight
-            'target_inflight': 0,     # 0: 2 x max_jobs
+            'target_inflight': 0,     # worktrees in flight; 0: 2 x max_jobs
+            'batch': 5,               # small tickets of one area that share a worktree and an agent, at most; 1: never
+            'batch_lines': 600,       # changed lines of a batch, at most; a ticket above half of it runs alone
+            'batch_risk': False,      # owner's choice: tickets with a risk flag may join a batch
+            'batch_solo': [],         # tickets that never join a batch (the loop adds those that left one)
             'setup': '',              # command run in a new worktree before round 1 (e.g. `npm ci --prefer-offline`)
             'max_full_jobs': 2,       # full check suites at once (two-level checks), on top of max_jobs
             # Rule (2026-12-17): runs optimize for wall time. A ticket runs its own checks (the fast ones: the tests of
@@ -304,7 +324,24 @@ def ticket_file(t):
     return lib.pdir(M, 'tickets', t + '.md')
 
 
+_STATE = [None, {}]
+
+
+def members(t):
+    """The tickets that run together under `t`, itself first ([t]: alone). The state is read again only when it changed."""
+    try:
+        x = os.stat(lib.state_path(M)); key = (x.st_mtime_ns, x.st_size, x.st_ino)
+    except OSError:
+        return [t]
+    if _STATE[0] != key:
+        _STATE[:] = [key, lib.load_state(M)]
+    return lib.batch_of(_STATE[1], t)
+
+
 def ticket_line(t, key):
+    b = members(t)
+    if len(b) > 1:
+        return lib.batch_checks(M, _STATE[1], b).get(key)
     tf = ticket_file(t)
     mt = re.search(r'^%s:(.*)$' % key, open(tf).read(), re.M) if os.path.exists(tf) else None
     return mt.group(1).strip() if mt and mt.group(1).strip() else None
@@ -410,7 +447,15 @@ def round_changed(wt, v, branch):
 
 
 def touches_of(t):
-    """Paths of the ticket's `Touches` line (backticked), without the shared test and docs paths."""
+    """Paths of the ticket's `Touches` line (backticked), without the shared test and docs paths. For the lead of a
+    batch: those of all its tickets."""
+    b = members(t)
+    if len(b) > 1:
+        return set().union(*(touches_of(x) for x in b[1:]), own_touches(t))
+    return own_touches(t)
+
+
+def own_touches(t):
     tf = ticket_file(t)
     if not os.path.exists(tf):
         return set()
@@ -422,10 +467,22 @@ def touches_of(t):
 
 
 def touches_named(t):
-    """Every path the ticket's `Touches` line names, the shared test and docs paths included."""
+    """Every path the ticket's `Touches` line names (a batch: of all its tickets), the shared test and docs paths included."""
+    return set().union(*(named_touches(x) for x in members(t)))
+
+
+def named_touches(t):
     tf = ticket_file(t)
     mt = re.search(r'^\W*Touches[^:\n]*:(.*)$', open(tf).read(), re.M | re.I) if os.path.exists(tf) else None
     return {os.path.normpath(p.strip()) for p in re.findall(r'`([^`]+)`', mt.group(1)) if p.strip() and ' ' not in p.strip()} if mt else set()
+
+
+def do_not_touch(t):
+    """The paths of the ticket's `Do not touch:` lines."""
+    out = set()
+    for l in re.findall(r'^.*do not touch[^:\n]*:(.*)$', open(ticket_file(t)).read(), re.M | re.I):
+        out |= {p.strip().rstrip('/') for p in re.findall(r'`([^`]+)`', l)}
+    return out
 
 
 def changed_files(wt, branch):
@@ -467,9 +524,7 @@ def grant(t, v, st, c, need):
         return False, 'max_grants %s reached' % c['max_grants']
     tf = ticket_file(t)
     body = open(tf).read()
-    dnt = set()
-    for l in re.findall(r'^.*do not touch[^:\n]*:(.*)$', body, re.M | re.I):
-        dnt |= {p.strip().rstrip('/') for p in re.findall(r'`([^`]+)`', l)}
+    dnt = set().union(*(do_not_touch(x) for x in members(t)))
     need = [os.path.normpath(p) for p in need]
     for p in need:
         if os.path.isabs(p) or p.startswith('..') or ' ' in p or lib.reserved_dir(M, p.split('/', 1)[0]):
@@ -478,7 +533,7 @@ def grant(t, v, st, c, need):
             return False, '%s matches reserved_paths' % p
         if overlaps({p}, dnt):
             return False, '%s is on the ticket\'s "Do not touch" line' % p
-    for o, ov in st.get('inflight', {}).items():
+    for o, ov in lib.flight_units(st.get('inflight')).items():
         # `grant_claim: changed` (owner choice): only files the other ticket really changed count as claimed, not the
         # files its Touches line merely allows; the default keeps both.
         claim = changed_files(wt_of(st, o, ov), st['branch']) if isinstance(ov, dict) else set()
@@ -559,6 +614,13 @@ def lane_of(st, t):
     return (st.get('lanes') or {}).get(t)
 
 
+def unit_lane(st, ts):
+    """The lane a batch runs on: the heaviest one of its tickets (None, the standard one, is the heaviest)."""
+    order = ('direct', 'express')
+    ls = [lane_of(st, t) for t in ts]
+    return ls[0] if len(ls) == 1 else None if any(l not in order for l in ls) else max(ls, key=order.index)
+
+
 # ---------- stacked starts and cloned dependencies ----------
 
 def stack_of(v):
@@ -580,6 +642,7 @@ def rb_env(st, v):
 
 def stackable(st, p):
     """True when ticket `p` is in flight with the checks of its current round passed: a ticket it blocks may start on it."""
+    p = lib.batch_lead(st, p)
     v = (st.get('inflight') or {}).get(p)
     if not isinstance(v, dict) or not os.path.isdir(wt_of(st, p, v)):
         return False
@@ -591,6 +654,7 @@ def stackable(st, p):
 def stack_snapshot(st, p):
     """A commit that holds the whole working state of ticket `p` (committed, uncommitted and untracked work), on top
     of its branch, made without touching its worktree or index. Returns the sha."""
+    p = lib.batch_lead(st, p)
     v = st['inflight'][p]; wt = wt_of(st, p, v)
     idx = os.path.join(PD, 'stack-%s-%d.index' % (p, os.getpid()))
     e = dict(env(), GIT_INDEX_FILE=idx, GIT_AUTHOR_NAME='maxxfactory', GIT_AUTHOR_EMAIL='maxxfactory@localhost',
@@ -620,6 +684,11 @@ def stacked_on(st, wt):
 def open_blockers(st, t):
     done = set(st.get('done', []))
     return [b for b in (st.get('blockers') or {}).get(t, []) if b not in done]
+
+
+def waits_on(st, ts):
+    """The open blockers of these tickets outside themselves; a blocker that runs in a batch counts as its lead."""
+    return list(dict.fromkeys(lib.batch_lead(st, b) for t in ts for b in open_blockers(st, t) if b not in ts))
 
 
 def clone_deps(wt, c):
@@ -1032,8 +1101,22 @@ def on_run(t, v, st, c):
         # Dead rounds never reach the checks and the review (2026-11-20: three tickets came back `STATUS: blocked` or
         # with an empty diff, and each still paid a full check + review, about an hour, to learn nothing).
         status, notes = impl_report(res, name)
+        ok, why = grant(t, v, st, c, needs_of(res, name)) if status == 'blocked' else (False, '')
+        if len(members(t)) > 1 and not ok:
+            gone, reason = left_out(t, wt, st, r, res, name, status, notes)
+            if gone is None:
+                status, notes = 'blocked', ('%s. %s' % (reason, notes)).strip()
+            elif gone:
+                t = leave_batch(t, gone, reason)
+                if t is None:
+                    drop_worktree(wt); return
+                st = lib.load_state(M); v = st['inflight'][t]
+                status = 'done' if status == 'blocked' else status
+                if not round_changed(wt, v, st['branch']):
+                    if transition(t, stage, r, stage='triage', why='%s left the batch and the rest of it changed nothing' % ', '.join(gone), findings=res.get('out')):
+                        log('%s r%s: the rest of the batch changed nothing -> coordinator' % (t, r))
+                    return
         if status == 'blocked':
-            ok, why = grant(t, v, st, c, needs_of(res, name))
             if ok and transition(t, stage, r, grants=int(v.get('grants') or 0) + 1):
                 log('%s r%s: implementer blocked on files -> granted %s' % (t, r, why))
                 fix_round(t, dict(v, grants=int(v.get('grants') or 0) + 1), st, c,
@@ -1085,6 +1168,303 @@ def on_run(t, v, st, c):
     if transition(t, stage, r, tries=tries + (0 if out else 1), waits=None, stage_at=lib.now().isoformat()):
         log('%s r%s: %s %s -> dispatched again (%d/%d)' % (t, r, name, status, tries + 1, c['impl_retries']))
         dispatch(t, wt, name, extra)
+
+
+# ---------- batches: several small tickets in one worktree (docstring, "Batches") ----------
+
+def recorded(wt, branch, ts):
+    """(tickets of a batch with a recorded change, tickets recorded without one): a step of the implementer, or a commit
+    of the merge."""
+    base = lib.stack_commit(wt, branch) or lib.git(wt, 'merge-base', branch, 'HEAD').stdout.strip()
+    prev, full, empty = lib.git(wt, 'rev-parse', base + '^{tree}').stdout.strip(), set(), set()
+    for l in lib.git(wt, 'log', '--reverse', '--first-parent', '--format=%T%x09%s', base + '..HEAD').stdout.splitlines():
+        tree, _, subj = l.partition('\t')
+        (full if tree != prev else empty).update(step_ids(subj, ts))
+        prev = tree
+    return full, empty - full
+
+
+def step_ids(subj, ts):
+    if subj.startswith(lib.STEP_SUBJECT):
+        x = subj[len(lib.STEP_SUBJECT):].strip()
+        return [x] if x else []
+    return [x for x in re.findall(r'\[([^\[\]\s]+)\]', subj) if x in ts]
+
+
+def left_out(t, wt, st, r, res, name, status, notes):
+    """(tickets that leave the batch after this round, why). A ticket leaves when the implementer says so, or when round 1
+    or a blocked round left no trace of it: no recorded change and no other change in its `Touches`. So a ticket nobody
+    worked on is never merged as done. The answer is None instead of a list when the coordinator has to look: unfinished
+    work in a blocked round, or another ticket was started on this worktree."""
+    b, br = members(t), st['branch']
+    full, empty = recorded(wt, br, b)
+    p = res.get('out') or os.path.join(OUT, name + '.md')
+    text = open(p, errors='ignore').read() if os.path.exists(p) else ''
+    said = dict(re.findall(r'^\W*LEFT OUT:\W*([\w.-]*\w)\W*(.*)$', text, re.M))
+    loose = set(lib.git(wt, 'diff', '--name-only', 'HEAD').stdout.splitlines()) | set(lib.git(wt, 'ls-files', '-o', '--exclude-standard').stdout.splitlines())
+    if status == 'blocked' and loose:
+        return None, 'unfinished work'
+    base = lib.stack_commit(wt, br) or lib.git(wt, 'merge-base', br, 'HEAD').stdout.strip()
+    every = loose | set(lib.git(wt, 'diff', '--name-only', base).stdout.splitlines())
+
+    def worked(x):
+        named = named_touches(x)
+        return x in full or not named or overlaps(every if x in empty else loose, named)
+    gone = [x for x in b if x not in full and (x in said or ((r == 1 or status == 'blocked') and not worked(x)))]
+    if gone and any((stack_of(o) or {}).get('on') == t for o in st['inflight'].values() if isinstance(o, dict)):
+        return None, '%s left out, and another ticket was started on this worktree' % ', '.join(gone)
+    return gone, '; '.join('%s: %s' % (x, said.get(x, '').strip() or 'no change was made for it') for x in gone)[:300]
+
+
+def leave_batch(t, gone, why):
+    """`gone` go back to the queue, alone from now on. The rest runs on, under its first ticket. Returns the ticket that
+    drives it, or None when nobody is left."""
+    def fn(s):
+        inf = s['inflight']; v = inf[t]
+        rest = [x for x in lib.batch_of(s, t) if x not in gone]
+        solo = s.setdefault('pipeline', {}).setdefault('batch_solo', [])
+        solo += [x for x in gone if x not in solo]
+        for x in gone:
+            inf.pop(x, None)
+            if x not in s.setdefault('queue', []):
+                s['queue'].insert(0, x)
+        if not rest:
+            return None
+        inf.pop(t, None)
+        v = {k: x for k, x in v.items() if k != 'batch'}
+        if len(rest) > 1:
+            v['batch'] = rest
+        inf[rest[0]] = v
+        for x in rest[1:]:
+            inf[x]['with'] = rest[0]
+        copy_implementers(s, t, rest)
+        return rest[0]
+    new = lib.update_state(M, fn)
+    for x in gone:
+        log('%s: left the batch, runs alone later: %s' % (x, why or '(no reason given)'))
+    if new and new != t:
+        log('%s: drives the batch now (%s left it)' % (new, t))
+        drop_approved(t); lib.resolve_alert(M, 'pipeline_stuck', t)
+    return new
+
+
+def copy_implementers(s, t, ts):
+    """Who wrote the code of a batch is recorded under its lead: every ticket of it gets the same record."""
+    for k in ('implementers', 'implementer_ids', 'implementer_log'):
+        have = (s.get(k) or {}).get(t)
+        for x in ts:
+            if have and x != t:
+                s[k][x] = list(have)
+
+
+def drop_worktree(wt):
+    """The worktree of a batch nobody runs in any more. Only an unchanged one gets here."""
+    br = lib.git(wt, 'branch', '--show-current').stdout.strip()
+    lib.reap_worktree(wt)
+    if lib.remove_worktree(M, wt).returncode == 0 and br.startswith(lib.BRANCH_PREFIX):
+        lib.git(M, 'branch', '-q', '-D', br)
+
+
+def heal_batches():
+    """A ticket whose lead is not in flight any more (dropped or merged by hand) is back in the queue."""
+    def lost(s):
+        return [t for t, v in (s.get('inflight') or {}).items()
+                if isinstance(v, dict) and v.get('stage') == 'batched' and t not in lib.batch_of(s, lib.batch_lead(s, t))]
+    if not lost(lib.load_state(M)):
+        return
+
+    def fn(s):
+        out = lost(s)
+        for t in out:
+            s['inflight'].pop(t)
+            if t not in s.get('done', []) and t not in s.setdefault('queue', []):
+                s['queue'].insert(0, t)
+        return out
+    for t in lib.update_state(M, fn):
+        log('%s: left the batch, the ticket it ran with is not in flight: back in the queue' % t)
+
+
+def small_lines(st, t, c, planned):
+    """The changed lines a ticket counts for in a batch, or None when it runs alone: a risk flag, too big, no size at
+    all, no `Touches`, a merge the coordinator holds, a fix ticket of a Blitz, or a worktree or branch it already has."""
+    p = st.get('pipeline') or {}  # not `c`: a ticket may have left its batch earlier in this pass
+    if BLITZ_FIX.match(t) or t in (p.get('batch_solo') or []) or t in (p.get('hold_merge') or []) or not own_touches(t):
+        return None
+    if os.path.lexists(os.path.join(lib.worktrees_dir(M), t)) \
+            or lib.git(M, 'rev-parse', '-q', '--verify', 'refs/heads/' + lib.ticket_branch(M, t)).returncode == 0:
+        return None
+    if risky(t, planned) and not c.get('batch_risk'):
+        return None
+    p = planned[t][0] if t in planned else {}
+    ns = [p.get(k) for k in ('lines', 'mechanical_lines') if isinstance(p.get(k), int) and not isinstance(p.get(k), bool)]
+    if ns:
+        n = sum(ns)
+    else:  # no size in lines: the estimate (S, M)
+        x = (st.get('sizes') or {}).get(t)
+        x = lib.TICKET_SIZES.get(x.strip().upper()) if isinstance(x, str) else x
+        if not isinstance(x, (int, float)):
+            return None
+        n = 150 if x <= 1 else 300 if x <= 2 else 10 ** 6
+    return n if n * 2 <= int(c['batch_lines']) else None
+
+
+def risky(t, planned):
+    if t in planned:
+        return lib.ticket_risk(*planned[t])
+    text = open(ticket_file(t)).read()
+    return lib.ticket_risk({'title': ticket_title(t), 'description': text.split('\nCOMMON RULES')[0]}, {})
+
+
+def area_of(t):
+    """The directories a ticket works in, four levels deep at most."""
+    return {'/'.join(os.path.dirname(p).split('/')[:4]) for p in own_touches(t) if os.path.dirname(p)}
+
+
+def batch_mates(st, c, lead, pool, busy, share, planned):
+    """The queued tickets that run with `lead` in one worktree, in the order of the work ([]: it runs alone). `share`: how
+    many tickets each free place has to take for all the ready ones to start; beyond it a ticket joins only when it
+    could not run beside the batch anyway (it needs a file or the result of one of its tickets)."""
+    most = int(c['batch'] or 1)
+    total = small_lines(st, lead, c, planned) if most > 1 else None
+    if total is None:
+        return []
+    b, files, area, dnt = [lead], own_touches(lead), area_of(lead), do_not_touch(lead)
+    for t in pool:
+        if len(b) >= most:
+            break
+        ob, tt = open_blockers(st, t), own_touches(t)
+        if t == lead or not tt or not set(ob) <= set(b) or overlaps(tt, busy) or milestone_of(st, t) != milestone_of(st, lead):
+            continue
+        if not lib.blitz(st) and lane_of(st, t) != lane_of(st, lead):
+            continue
+        same = overlaps(tt, files)
+        if not (same or area_of(t) & area) or (len(b) >= share and not ob and not same):
+            continue
+        n = small_lines(st, t, c, planned)
+        if n is None or total + n > int(c['batch_lines']) or overlaps(files, do_not_touch(t)) or overlaps(tt, dnt):
+            continue
+        b.append(t); total += n; files |= tt; area |= area_of(t); dnt |= do_not_touch(t)
+    return b[1:]
+
+
+def batch_commits(st, t, wt, br, subj, body):
+    """Turns the work of a batch, already rebased onto `br`, into its commits: one per recorded ticket, in order, and
+    one for what came after (the checks, the review). A ticket with no change of its own is named on the last one. Every
+    commit is made from its own tree, so the hooks of the project see the change of each ticket; when one refuses a
+    ticket that only passes with the next one, all of them become one commit. Returns [ids of the commit, ...], oldest
+    first. Raises Stop, the worktree as it was, when that is refused too."""
+    b = members(t)
+
+    def g(*a):
+        q = lib.git(wt, *a)
+        if q.returncode:
+            raise Stop('git %s failed in %s: %s' % (a[0], wt, (q.stderr or q.stdout).strip()[-300:]))
+        return q.stdout.strip()
+    g('add', '-A')
+    was, last, prev = g('rev-parse', 'HEAD'), g('write-tree'), g('rev-parse', br + '^{tree}')
+    steps, out, at = [], [], prev
+    for l in g('log', '--reverse', '--first-parent', '--format=%T%x09%s', '%s..HEAD' % br).splitlines():
+        tree, _, s = l.partition('\t')
+        ids = step_ids(s, b)
+        if ids and (tree != at or set(ids) <= set(b)):  # an empty record of a ticket that left says nothing
+            steps.append((ids, tree))
+        at = tree
+    if any(x not in b for ids, _ in steps for x in ids):
+        steps = []  # the record of a ticket that was taken out again: one commit for what is left
+    for ids, tree in steps:
+        if tree != prev:
+            out.append((list(ids), tree)); prev = tree
+    left = [x for x in b if not any(x in ids for ids, _ in out)]
+    if last != prev:
+        out.append((left, last))
+    elif left and out:
+        out[-1][0].extend(left)
+    if not out:
+        raise Stop('nothing to integrate for the batch %s' % ', '.join(b))
+    kind = (re.match(r'\w+(\([^)]*\))?!?(?=:)', subj) or [cfg(st)['merge_prefix']])[0]
+
+    def commit(units):
+        """None, or why a commit was refused (the worktree is then as it was)."""
+        g('reset', '-q', '--soft', br)
+        for ids, tree in units:
+            head = (subj if ids == [t] else '%s: %s' % (kind, '; '.join(ticket_title(x) for x in ids)) if ids
+                    else 'fix: what the checks and the review of %s asked for' % ', '.join(b))
+            head += ''.join(' [%s]' % x for x in ids if '[%s]' % x not in head)
+            m = subprocess.run([sys.executable, os.path.join(lib.HERE, 'commit_message.py'), 'ticket', '--', lib.state_path(M), head,
+                                '%s\n\nBatch: %s.' % (body, ', '.join(b))], capture_output=True, text=True)
+            q = lib.git(wt, 'read-tree', '-u', '--reset', tree) if m.returncode == 0 else m
+            q = lib.git(wt, 'commit', '-q', '-m', m.stdout) if q.returncode == 0 else q
+            if q.returncode:
+                g('read-tree', '-u', '--reset', last); g('reset', '-q', '--soft', was)
+                return (q.stderr or q.stdout).strip()[-300:] or 'git exit %d' % q.returncode
+    why = commit(out)
+    if why and len(out) > 1:
+        log('%s: one commit for the whole batch: a commit per ticket was refused (%s)' % (t, why))
+        out = [(list(b), last)]
+        why = commit(out)
+    if why:
+        raise Stop('git commit refused: %s' % why)
+    return [ids for ids, _ in out]
+
+
+def cmd_step(t):
+    """Run by the implementer of a batch: commits the tree as the work of one ticket. Never on another branch or worktree."""
+    st = lib.load_state(M)
+    lead = lib.batch_lead(st, t)
+    wt = wt_of(st, lead)
+    top = lib.git(os.getcwd(), 'rev-parse', '--show-toplevel').stdout.strip()
+    if len(lib.batch_of(st, lead)) < 2 or not top or os.path.realpath(top) != os.path.realpath(wt):
+        sys.exit('pipeline step: %s is not a ticket of the batch of this directory: do not commit' % t)
+    if lib.git(wt, 'rev-parse', '-q', '--verify', 'REBASE_HEAD').returncode == 0:
+        sys.exit('pipeline step: a rebase is in progress in %s: finish it first' % wt)
+    restore_foreign_notes(lead, wt)
+    ident = [] if lib.git(wt, 'config', 'user.email').returncode == 0 else ['-c', 'user.name=maxxfactory', '-c', 'user.email=maxxfactory@localhost']
+    lib.git(wt, 'add', '-A')
+    q = lib.git(wt, *ident, 'commit', '-q', '--no-verify', '--allow-empty', '-m', lib.STEP_SUBJECT + t)
+    if q.returncode:
+        sys.exit('pipeline step: git commit failed: %s' % (q.stderr or q.stdout).strip()[-300:])
+    print('RECORDED %s' % t)
+
+
+def cmd_batch(a):
+    st = lib.load_state(M); c = cfg(st)
+    ts = list(a)
+    h = space_guard(c)
+    planned = lib.planned_tickets(M)
+    out = lib.open_tickets(st)[1]
+    for i, t in enumerate(ts):
+        flags = risky(t, planned) if os.path.exists(ticket_file(t)) and not c.get('batch_risk') else []
+        why = ('named twice' if t in ts[:i] else 'not queued' if t not in out else 'no ticket file' if not os.path.exists(ticket_file(t))
+               else 'waits for the owner' if t in lib.owner_waits(st) else 'has a worktree already' if os.path.isdir(wt_of(st, t, {}))
+               else 'waits for %s' % ', '.join(set(open_blockers(st, t)) - set(ts[:i])) if set(open_blockers(st, t)) - set(ts[:i])
+               else 'risk flag: %s (it runs alone, unless the owner sets pipeline.batch_risk)' % ', '.join(flags) if flags else None)
+        if why:
+            sys.exit('pipeline batch: %s: %s' % (t, why))
+    if len(ts) < 2 or h:
+        sys.exit('pipeline batch: %s' % (h or 'name at least two queued tickets'))
+    if not launch(st, ts[0], c, mates=ts[1:]):
+        sys.exit('pipeline batch: not started, see the last line of %s' % os.path.join(PD, 'pipeline.log'))
+    print('STARTING %s in one worktree (%s)' % (', '.join(ts), lib.load_state(M)['inflight'][ts[0]]['wt']))
+
+
+def cmd_unbatch(t, why):
+    st = lib.load_state(M)
+    lead = lib.batch_lead(st, t)
+    b, v = lib.batch_of(st, lead), (st.get('inflight') or {}).get(lead) or {}
+    if t not in b or len(b) < 2:
+        sys.exit('pipeline unbatch: %s is not in a batch' % t)
+    if v.get('stage') not in ('triage', 'stuck'):
+        sys.exit('pipeline unbatch: the batch of %s is at stage %s: only one in triage or stuck is split' % (lead, v.get('stage')))
+    if any((stack_of(o) or {}).get('on') == lead for o in st['inflight'].values() if isinstance(o, dict)):
+        sys.exit('pipeline unbatch: another ticket was started on this worktree: settle the batch as it is (pipeline fix)')
+    new = leave_batch(lead, [t], why)
+    s2 = lib.load_state(M); v = s2['inflight'][new]
+    title = ticket_title(t)
+    fix_round(new, v, s2, cfg(s2), '- [coordinator] %s (%s) leaves this worktree and runs on its own later. Take every change made for it out '
+              'again, and nothing else: the tickets that stay keep working.%s' % (t, title, (' Why: ' + why) if why else ''),
+              'coordinator split', expect=v.get('stage'), forced=True)
+    sync_attention(lib.load_state(M))
+    print('%s is back in the queue; %s goes on with round %s' % (t, ', '.join(members(new)), rnd(lib.load_state(M)['inflight'][new])))
 
 
 def named_out(role, tried=()):
@@ -1155,6 +1535,7 @@ def space_guard(c):
 def tick():
     global _PROCS
     _PROCS, STARTED[0], STARTED[1] = None, 0, 0
+    heal_batches()
     st = lib.load_state(M)
     c = cfg(st)
     if space_guard(c):
@@ -1260,7 +1641,7 @@ def measure_churn(c):
     if not every or (os.path.exists(path) and time.time() - os.path.getmtime(path) < every):
         return
     st, gb = lib.load_state(M), {}
-    for t, v in list(st.get('inflight', {}).items()):
+    for t, v in lib.flight_units(st.get('inflight')).items():
         if isinstance(v, dict) and os.path.isdir(wt_of(st, t, v)):
             n = lib.worktree_generated_gb(wt_of(st, t, v))
             if n is not None:
@@ -1288,7 +1669,7 @@ def watch_spotlight(c):
         pats = c.get('cache_paths') or []
         if pats:
             st = lib.load_state(M)
-            for t, v in list(st.get('inflight', {}).items()):
+            for t, v in lib.flight_units(st.get('inflight')).items():
                 if not isinstance(v, dict):
                     continue
                 wt = wt_of(st, t, v)
@@ -1353,7 +1734,7 @@ def auto_merge(st, c):
     for t, v in list(st.get('inflight', {}).items()):
         if not isinstance(v, dict) or v.get('stage') != 'approved' or stack_waits(st, v):
             continue
-        if t in ((st.get('pipeline') or {}).get('hold_merge') or []):
+        if set(members(t)) & set((st.get('pipeline') or {}).get('hold_merge') or []):
             continue  # the coordinator merges it after a look (UI tickets: screenshots vs the design bar)
         subj = '%s: %s [%s]' % ('fix' if BLITZ_FIX.match(t) else c['merge_prefix'], ticket_title(t), t)
         body = ('Checks passed in round %s; reviewed with its group after the merge. Merged by the pipeline (auto_merge).'
@@ -1363,7 +1744,8 @@ def auto_merge(st, c):
         out = (p.stdout + p.stderr).strip()
         if p.returncode in (0, 4):
             with open(os.path.join(PD, 'merged.txt'), 'a') as f:
-                f.write('%s %s r%s %s\n' % (lib.now().isoformat(), t, rnd(v), (out.splitlines() or [''])[-1][:120]))
+                f.write(''.join('%s %s r%s %s\n' % (lib.now().isoformat(), x, rnd(v), (out.splitlines() or [''])[-1][:120])
+                                for x in lib.batch_of(st, t)))
         elif p.returncode != 3:
             k = int(v.get('merge_fails') or 0) + 1
             if k >= 2:
@@ -1375,11 +1757,12 @@ def auto_merge(st, c):
 
 def auto_start(st, c):
     """`auto_start`: queued tickets whose blockers are all merged (state.json `done`) and whose `Touches` overlap
-    neither the `Touches` nor the really changed files of a ticket in flight start by themselves, in queue order, up to `target_inflight`. The worktree is created
+    neither the `Touches` nor the really changed files of a ticket in flight start by themselves, in queue order, up to
+    `target_inflight` worktrees; small ones of one area share a worktree (docstring, "Batches"). The worktree is created
     from the project branch; `setup` runs in it before round 1, in the background. With `stack` (default), a ticket
     whose one open blocker is in flight with its checks passed starts on a snapshot of that blocker's worktree (see
     "Stacked starts"); the blocker's own files do not count as busy for it."""
-    inf = st.get('inflight', {})
+    inf = lib.flight_units(st.get('inflight'))
     target = int(c['target_inflight'] or 2 * int(c['max_jobs']))
     room = target - len(inf)
     if room <= 0:
@@ -1388,42 +1771,68 @@ def auto_start(st, c):
     owner = lib.owner_waits(st)  # a ticket that waits on the owner never starts by itself
     own = {t: touches_of(t) | changed_files(wt_of(st, t, inf[t]), st['branch']) for t in inf}
     busy = set().union(*own.values()) if own else set()
-    for t in st.get('queue', []):
+    pool = [t for t in dict.fromkeys(st.get('queue', [])) if t not in (st.get('inflight') or {}) and t not in done and t not in blocked
+            and t not in owner and os.path.exists(ticket_file(t))]
+    planned = lib.planned_tickets(M) if int(c['batch'] or 1) > 1 and len(pool) > 1 else {}
+
+    def blocker(t):
+        """(may start as far as its blockers go, the ticket it is stacked on)"""
+        ob = waits_on(st, [t])
+        ok = not ob or (c.get('stack') and len(ob) == 1 and stackable(st, ob[0]) and not os.path.isdir(wt_of(st, t, {})))
+        return ok, ob[0] if ob else None
+
+    def free(t):
+        return not open_blockers(st, t) and not overlaps(own_touches(t), busy)
+    for t in list(pool):
         if room <= 0:
             break
-        if t in inf or t in done or t in blocked or t in owner or not os.path.exists(ticket_file(t)):
+        if t not in pool:
+            continue  # started with an earlier one
+        ok, on = blocker(t)
+        tt = own_touches(t)
+        if not ok or overlaps(tt, set().union(*([f for k, f in own.items() if k != on] or [set()])) if on else busy):
             continue
-        ob = open_blockers(st, t)
-        on = None
-        if ob:
-            if not (c.get('stack') and len(ob) == 1 and stackable(st, ob[0]) and not os.path.isdir(wt_of(st, t, {}))):
-                continue
-            on = ob[0]
-        tt = touches_of(t)
-        if overlaps(tt, set().union(*([f for k, f in own.items() if k != on] or [set()])) if on else busy):
+        ready = sum(free(x) for x in pool) if planned or int(c['batch'] or 1) > 1 else 0
+        mates = [] if on else batch_mates(st, c, t, [x for x in pool if x != t], busy, -(-ready // room), planned)
+        if not launch(st, t, c, on, mates):
             continue
-        if not launch(st, t, c, on):
-            continue
-        busy |= tt
+        pool = [x for x in pool if x != t and x not in mates]
+        busy |= set().union(tt, *(own_touches(x) for x in mates))
         room -= 1
 
 
-def launch(st, t, c, on=None):
-    """Worktree, `setup`, then `pipeline start`, in the background. False when the worktree could not be created."""
-    wt = wt_of(st, t, {})
+def launch(st, t, c, on=None, mates=()):
+    """Worktree, `setup`, then `pipeline start`, in the background. False when the worktree could not be created. With
+    `mates`: one worktree for all of them, `batch-<ISSUE>`, never one that exists."""
+    name, k = t, 1
+    while mates:
+        name, k = 'batch-%s%s' % (t, '-%d' % k if k > 1 else ''), k + 1
+        if not os.path.lexists(wt_of(st, name, {})) and lib.git(M, 'rev-parse', '-q', '--verify', 'refs/heads/' + lib.ticket_branch(M, name)).returncode:
+            break
+    wt = wt_of(st, name, {})
     cloned = []
     if not os.path.isdir(wt):
         try:
-            wt, err, cloned = add_worktree(st, t, c, on=on)
+            wt, err, cloned = add_worktree(st, name, c, on=on)
         except Stop as e:
             err = str(e)
         if err:
             log('%s: auto start: worktree add failed: %s' % (t, err[-200:]))
             return False
     entry = {'wt': wt, 'round': 1, 'stage': 'starting', 'stage_at': lib.now().isoformat()}
-    lib.update_state(M, lambda s: s.setdefault('inflight', {}).__setitem__(t, entry))
+    if mates:
+        entry['batch'] = [t] + list(mates)
+
+    def fn(s):
+        inf = s.setdefault('inflight', {})
+        inf[t] = entry
+        for x in mates:
+            inf[x] = {'wt': wt, 'round': 1, 'stage': 'batched', 'with': t, 'stage_at': entry['stage_at']}
+    lib.update_state(M, fn)
     cmd = '%s"%s" start %s' % (('(%s) && ' % c['setup']) if c['setup'] else '', SELF, t)
-    log('%s: auto start (%s)%s%s' % (t, wt, (' stacked on %s' % on) if on else '', (' deps cloned: %s' % ', '.join(cloned)) if cloned else ''))
+    for x in mates:
+        log('%s: auto start (%s) in the batch of %s' % (x, wt, t))
+    log('%s: auto start (%s)%s%s%s' % (t, wt, (' in a batch with %s' % ', '.join(mates)) if mates else '', (' stacked on %s' % on) if on else '', (' deps cloned: %s' % ', '.join(cloned)) if cloned else ''))
     spawn(['bash', '-c', 'cd "%s" && %s' % (wt, cmd)], out=os.path.join(OUT, t + '-start.log'),
           extra_env={'MAXXFACTORY_DEPS_CLONED': '1'} if cloned else None)
     return True
@@ -1501,7 +1910,8 @@ def open_group(st):
             ', RISK: ' + ', '.join(risk) if risk else '', ticket_file(t)))
     with open(os.path.join(PD, gid + '.md'), 'w') as f:
         f.write('# %d ticket(s) merged without a review of their own\n\nTickets of this group, in merge order:\n%s\n\n'
-                'A commit of the range that is not listed came from elsewhere: read it as context.\n' % (len(pend), '\n'.join(rows)))
+                'A commit `fix: what the checks and the review of <tickets> asked for` belongs to those tickets. Any other commit '
+                'of the range that is not listed came from elsewhere: read it as context.\n' % (len(pend), '\n'.join(rows)))
 
     def fn(s):
         bl = s['blitz']
@@ -1827,7 +2237,9 @@ def cmd_start(t, a):
                  % (wt, lib.worktrees_dir(M), t))
     if not os.path.exists(ticket_file(t)):
         sys.exit('pipeline start: no ticket file %s' % ticket_file(t))
-    miss = open_blockers(st, t)
+    if lib.batch_lead(st, t) != t:
+        sys.exit('pipeline start: %s runs in the batch of %s' % (t, lib.batch_lead(st, t)))
+    miss = waits_on(st, members(t))
     on = stacked_on(st, wt)  # the worktree was created on an unmerged blocker (pipeline wt --on, auto_start)
     if miss and miss != [on] and '--force' not in a:
         hint = ('; once its checks pass: pipeline wt %s --on %s' % (t, miss[0])) if len(miss) == 1 else ''
@@ -1838,8 +2250,8 @@ def cmd_start(t, a):
     entry = dict(cur, wt=os.path.abspath(wt), round=1, stage='implement', stage_at=lib.now().isoformat(), tries=0)
     if on:
         entry['stack'] = {'on': on, 'at': lib.now().isoformat()}
-    if lane_of(st, t):
-        entry['lane'] = lane_of(st, t)
+    if unit_lane(st, members(t)):
+        entry['lane'] = unit_lane(st, members(t))
     if '--pool' in a:
         entry['pool'] = a[a.index('--pool') + 1]
     try:
@@ -1848,7 +2260,8 @@ def cmd_start(t, a):
         sys.exit('pipeline start: %s' % e)
     lib.update_state(M, lambda s: s.setdefault('inflight', {}).__setitem__(t, entry))
     log('%s r1: started (%s)' % (t, entry['wt']))
-    linear_in_progress(t)
+    for x in members(t):
+        linear_in_progress(x)
     dispatch(t, entry['wt'], *run_args(t, entry))
     print('STARTED %s round 1 in %s%s%s' % (t, entry['wt'], (' (stacked on %s)' % on) if on else '',
                                           ' (%s lane)' % entry['lane'].capitalize() if entry.get('lane') in lib.FAST_LANES else ''))
@@ -1857,6 +2270,8 @@ def cmd_start(t, a):
 def cmd_fix(t, findings):
     st = lib.load_state(M)
     v = st.get('inflight', {}).get(t) or sys.exit('pipeline fix: %s is not in flight' % t)
+    if lib.batch_lead(st, t) != t:
+        sys.exit('pipeline fix: %s runs in the batch of %s: name that one' % (t, lib.batch_lead(st, t)))
     try:
         fix_round(t, v, st, cfg(st), open(findings).read(), 'coordinator findings', expect=v.get('stage'), forced=True)
     except Stop as e:
@@ -1902,7 +2317,7 @@ def restore_foreign_notes(t, wt):
     committed evidence of earlier tickets (docs/notes/<OTHER>/*.png) in every tree they run in; on 2026-11-21 one
     ticket's tree held 166 such files, and the squash would have committed them as this ticket's change."""
     out = lib.git(wt, 'diff', '--name-only', 'HEAD', '--', 'docs/notes').stdout.split()
-    own = ('docs/notes/%s/' % t, 'docs/notes/%s.' % t, 'docs/notes/%s-' % t)
+    own = tuple('docs/notes/%s%s' % (x, e) for x in members(t) for e in '/.-')
     # A docs/notes path the ticket's own Touches line names is its work (a generated sheet), not another ticket's evidence.
     named = tuple(p.rstrip('/') for p in touches_named(t) if p.startswith('docs/notes/') and p.rstrip('/') != 'docs/notes')
     foreign = [f for f in out if not f.startswith(own) and not any(f == p or f.startswith(p + '/') for p in named)]
@@ -1915,6 +2330,9 @@ def cmd_merge(t, subj, body):
     """Rebase, squash, finish. A conflict sends the ticket back to a merge round and exits 3."""
     st = lib.load_state(M)
     br, v = st['branch'], st.get('inflight', {}).get(t)
+    if lib.batch_lead(st, t) != t:
+        sys.exit('pipeline merge: %s runs in the batch of %s and is merged with it' % (t, lib.batch_lead(st, t)))
+    b = members(t)
     wt = wt_of(st, t, v)
     if not os.path.isdir(wt):
         sys.exit('pipeline merge: no worktree %s' % wt)
@@ -1944,10 +2362,17 @@ def cmd_merge(t, subj, body):
             transition(t, 'merging', None, stage='approved')
         sys.exit(p.returncode)
     ahead = lib.git(wt, 'rev-list', '--count', '%s..HEAD' % br).stdout.strip()
-    if ahead not in ('', '0'):
+    commits = [[t]]
+    if len(b) > 1:
+        try:
+            commits = batch_commits(st, t, wt, br, subj, body)
+        except Stop as e:
+            print('pipeline merge: %s' % e)
+            transition(t, 'merging', None, stage='approved'); sys.exit(1)
+    elif ahead not in ('', '0'):
         lib.git(wt, 'reset', '-q', '--soft', br)  # one change on top of the branch: finish commits it once
     before = lib.git(M, 'rev-parse', br).stdout.strip()
-    f = subprocess.run([tool('finish'), t, subj, body], cwd=M, env=env(WT=wt), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    f = subprocess.run([tool('finish'), t, subj, body], cwd=M, env=env(WT=wt, BATCH='1' if len(b) > 1 else None), capture_output=True, text=True, stdin=subprocess.DEVNULL)
     fo = (f.stdout + f.stderr).strip()
     print('\n'.join(fo.splitlines()[-4:]))
     if f.returncode == 3:
@@ -1961,21 +2386,29 @@ def cmd_merge(t, subj, body):
         sys.exit(f.returncode)
     drop_approved(t)
     after = lib.git(M, 'rev-parse', br).stdout.strip()
+    sha = {x: after for x in b}
+    if len(b) > 1:
+        for ids, h in zip(commits, lib.git(M, 'rev-list', '--reverse', '%s..%s' % (before, after)).stdout.split()):
+            sha.update({x: h for x in ids})
 
     def done(s):
         e = s.get('inflight', {}).pop(t, None)
         read = e.get('blitz') if isinstance(e, dict) else None  # False: a reviewer approved it
-        if read or (read is None and lib.blitz(s)):  # merged on its checks: its group owes the review
-            b = s['blitz']
-            if t not in b.setdefault('unreviewed', []):
-                b['unreviewed'].append(t)
-            b.setdefault('merged', {}).setdefault(t, {'before': before})['sha'] = after
-        if t not in s.setdefault('done', []):
-            s['done'].append(t)
-        if t in s.get('queue', []):
-            s['queue'].remove(t)
+        copy_implementers(s, t, b)
+        for x in b:
+            s.get('inflight', {}).pop(x, None)
+            if read or (read is None and lib.blitz(s)):  # merged on its checks: its group owes the review
+                bl = s['blitz']
+                if x not in bl.setdefault('unreviewed', []):
+                    bl['unreviewed'].append(x)
+                bl.setdefault('merged', {}).setdefault(x, {'before': before})['sha'] = sha[x]
+            if x not in s.setdefault('done', []):
+                s['done'].append(x)
+            if x in s.get('queue', []):
+                s['queue'].remove(x)
     lib.update_state(M, done)
-    log('%s r%s: MERGED (%s)' % (t, r, fo.splitlines()[-1] if fo else ''))
+    for x in b:
+        log('%s r%s: MERGED %s(%s)' % (x, r, '(batch of %d) ' % len(b) if len(b) > 1 else '', fo.splitlines()[-1] if fo else ''))
     sys.exit(f.returncode)
 
 
@@ -1989,6 +2422,8 @@ def milestone_of(st, t):
 def who(st, t, v):
     """The model of the current step with its tier: the reviewer while a review runs, else the implementer."""
     r = rnd(v)
+    if v.get('stage') == 'batched':
+        return '-'
     try:
         reg, ad = lib.load_reg(warn=False), lib.adapters()
     except Exception:
@@ -2033,6 +2468,8 @@ def detail(t, v):
         return 'full checks' if mk and 'DONE' not in mk else ('final (slot)' if not mk else 'final done')
     if s == 'stacked':
         return 'waits for %s' % (stack_of(v) or {}).get('on', '?')
+    if s == 'batched':
+        return 'with %s' % v.get('with', '?')
     return s
 
 
@@ -2135,7 +2572,7 @@ def main(a):
     # One machine drives a project's run (state.json `run_host`, lib.run_host_problem). `run` takes the lock when
     # nobody holds it; every command that moves a ticket is refused on another machine. `status`, `wt` and
     # `wait-approval` only read and stay allowed everywhere.
-    if cmd in ('run', 'start', 'fix', 'retry', 'merge', '_job'):
+    if cmd in ('run', 'start', 'fix', 'retry', 'merge', 'batch', 'unbatch', '_job'):
         # 2026-12-19: a planning session cannot silently become the run coordinator.
         why = policy.guard_coordinate(M)
         if why:
@@ -2163,6 +2600,12 @@ def main(a):
         cmd_retry(a[1])
     elif cmd == 'merge' and len(a) == 4:
         cmd_merge(a[1], a[2], a[3])
+    elif cmd == 'step' and len(a) == 2:
+        cmd_step(a[1])
+    elif cmd == 'batch' and len(a) >= 2:
+        cmd_batch(a[1:])
+    elif cmd == 'unbatch' and len(a) in (2, 3):
+        cmd_unbatch(a[1], a[2] if len(a) == 3 else '')
     elif cmd == 'status':
         cmd_status()
     elif cmd == 'wait-approval':

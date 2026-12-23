@@ -6,6 +6,7 @@
 # cherry-pick could take the commits only partly or leave the worktree diverged. Prints `COMMITTED <sha> <ISSUE>`.
 # Set NO_WT=1 to commit directly in the repo (a ticket worked on without a worktree); otherwise a missing worktree is an
 # error, never a silent fallback.
+# BATCH=1 (set by `pipeline merge` for a batch, 2026-12-23): the worktree already holds the commits, one per ticket: all are picked.
 # Exit 3 on a cherry-pick conflict: resolve in the repo (package.json/lockfiles: take the union of both sides' scripts and
 # deps, then reinstall), `git add`, `GIT_EDITOR=true git cherry-pick --continue`, then remove the worktree and branch
 # yourself; or `git cherry-pick --abort`, `rebase-wt <wt>` (it rebases the committed ticket) and run finish again.
@@ -39,10 +40,12 @@ import json, os, sys
 m = sys.argv[1]; s = json.load(open(sys.argv[3]))
 # Worktree of the ticket (no apostrophe in this heredoc: bash rejects one inside <(...)): the one recorded when it went in flight, else <repo>-wt/<ISSUE> (always next to the repo).
 v = (s.get('inflight') or {}).get(sys.argv[2])
+if isinstance(v, dict) and len(v.get('batch') or []) > 1 and os.environ.get('BATCH') != '1': sys.exit('finish: %s leads the batch %s: use pipeline merge, it makes one commit per ticket' % (sys.argv[2], ', '.join(v['batch'])))
 wt = (v.get('wt') if isinstance(v, dict) else None) or os.path.join(os.path.abspath(m).rstrip('/') + '-wt', sys.argv[2])
 print('\t'.join([s['branch'], 'yes' if s.get('push') else 'no', wt]))
 PY
 )
+[ -n "$BRANCH" ] || exit 1
 WT="${WT:-$WTDEF}"  # WT= overrides when the worktree is named after a parent ticket (e.g. ENG-101a for step a1)
 # Append the ticket id once: a subject that already ends with it keeps it as is.
 case "$SUBJ" in *"[$ID]"|*"[${ID%[a-z]}]") FULL="$SUBJ" ;; *) FULL="$SUBJ [$ID]" ;; esac
@@ -58,13 +61,18 @@ if [ -d "$WT" ]; then
     echo "CONFLICT $ID (the worktree has a rebase in progress or unresolved files: resolve them first)"; git diff --name-only --diff-filter=U; exit 3
   fi
   git add -A; BASE=$(git merge-base "$BRANCH" HEAD); OWN=$(git rev-list --count "$BASE..HEAD")
-  if [ "$OWN" -gt 1 ] || { [ "$OWN" = 1 ] && ! git diff --cached --quiet; }; then
+  if [ "${BATCH:-}" = 1 ]; then
+    git diff --cached --quiet || { echo "finish: uncommitted work in the batch of $ID"; exit 1; }
+  elif [ "$OWN" -gt 1 ] || { [ "$OWN" = 1 ] && ! git diff --cached --quiet; }; then
     git reset -q --soft "$BASE"; commit                # squash: the ticket's commits plus the new changes, one commit
   elif ! git diff --cached --quiet; then commit; fi    # a ticket already committed once with nothing new keeps its commit
   RANGE=$(git rev-list --count "$BASE..HEAD")
   [ "$RANGE" -gt 0 ] || { echo "finish: nothing to integrate for $ID (no changes, no commits ahead of $BRANCH)"; exit 1; }
-  [ "$RANGE" = 1 ] || { echo "finish: expected a single ticket commit"; exit 1; }
-  SOURCE=$(message pick "$BASE")
+  if [ "${BATCH:-}" = 1 ]; then SOURCE="$BASE..$(git rev-parse HEAD)"  # several tickets of one worktree, one commit each (pipeline merge)
+  else
+    [ "$RANGE" = 1 ] || { echo "finish: expected a single ticket commit"; exit 1; }
+    SOURCE=$(message pick "$BASE")
+  fi
   cd "$M"; git cherry-pick "$SOURCE" >/dev/null || { echo "CONFLICT $ID"; git diff --name-only --diff-filter=U; exit 3; }
   # Stop what the ticket's checks left running in the worktree (servers, browsers, test runners) before removing it:
   # a removed worktree must not leave processes behind (2026-11-20: 13 leaked next-server processes).
